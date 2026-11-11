@@ -194,7 +194,10 @@ call to `face-extra-mode-require'."
 PLIST must contain:
   :pass   Integer 0, 1, 2, or 3 (pipeline pass number).
           Pass 0: bare-text fontification; :apply called as (fn beg end).
-          Passes 1–3: :apply called with a list of (beg end value) triples.
+          Passes 1–2: inline dispatch; :apply called as (fn beg end value)
+          once per span.
+          Pass 3: linewise batch; :apply called as (fn spans) where spans
+          is a list of (beg end value) triples, one per visual line.
   :apply  Function — see :pass above for call signature.
   :mode   The minor-mode symbol that owns this property (e.g.
           `variable-spacing-mode').  Required.  The dispatcher checks
