@@ -653,6 +653,15 @@ owns pass 3 (right-margin expansion).  Both are managed here."
   (if horizontal-layout-mode
       (progn
         (face-extra-mode-require)
+        ;; Tell font-lock to clear our display text properties on every
+        ;; unfontify-region call — same mechanism as variable-spacing-mode.
+        ;; cl-pushnew is idempotent; if variable-spacing-mode enabled first,
+        ;; line-prefix/wrap-prefix are already present and the pushes are no-ops.
+        (make-local-variable 'font-lock-extra-managed-props)
+        (cl-pushnew 'line-prefix font-lock-extra-managed-props)
+        (cl-pushnew 'wrap-prefix font-lock-extra-managed-props)
+        (cl-pushnew horizontal-layout--prop font-lock-extra-managed-props)
+        (cl-pushnew horizontal-layout--hang-prop font-lock-extra-managed-props)
         (face-extra--invalidate-cache)
         (font-lock-flush))
     (face-extra-mode-release)

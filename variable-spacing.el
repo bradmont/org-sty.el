@@ -238,6 +238,18 @@ carries a `variable-spacing-ratio'."
         ;; Register spacer-cache cleanup so font/scale changes clear it.
         (add-hook 'face-extra-invalidate-cache-functions
                   #'variable-spacing--clear-spacer-cache nil t)
+        ;; Tell font-lock to clear our display text properties on every
+        ;; unfontify-region call.  This is what clears stale stamps when a
+        ;; face changes on a region (e.g. body → org-quote after wrapping
+        ;; text in #+begin_quote): font-lock-unfontify-region removes
+        ;; line-prefix, wrap-prefix, and our sentinel before re-fontifying,
+        ;; then our :after advice re-applies correct stamps for the new face.
+        ;; cl-pushnew is idempotent; make-local-variable is a no-op if
+        ;; already buffer-local (e.g. if horizontal-layout-mode enabled first).
+        (make-local-variable 'font-lock-extra-managed-props)
+        (cl-pushnew 'line-prefix font-lock-extra-managed-props)
+        (cl-pushnew 'wrap-prefix font-lock-extra-managed-props)
+        (cl-pushnew variable-spacing--prop font-lock-extra-managed-props)
         ;; Invalidate the face cache so the new buffer-local remaps
         ;; are picked up immediately.
         (face-extra--invalidate-cache)
