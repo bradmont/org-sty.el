@@ -395,15 +395,28 @@ which then propagates `text-align`, `variable-spacing-ratio`, and any other
 `body`-inherited property to that position.  The fix is to add the face
 to the appropriate list.
 
-**Mid-paragraph spacing goes crazy** (UNFIXED, needs diagnosis):
+**Mid-paragraph spacing goes crazy** (UNFIXED — ⚑ HIGH PRIORITY, root cause updated):
 When editing in the middle of a paragraph (not on the final line), spacing
 stamps from `variable-spacing-mode` become erratic — line spacing gets very
-large or inconsistent.  Suspected cause: the pass-1 spacing stamps for
-lines near point are being cleared and re-applied out of sync with the
-pass-3 narrow-path walk, possibly because the point-line narrowing in
-`face-extra--dispatch` (passes 1–2) clips the spacing pass differently
-than what the spacing measurements expect.  Use `text-align-justify-debug-mode`
-and instrument `variable-spacing--apply-ratio` to diagnose.
+large or inconsistent.
+
+**Root cause is now understood and more urgent.**  The logical-line narrowing
+in `face-extra--dispatch` (passes 1–2) only re-stamps the current logical
+line during typing commands.  Before the `font-lock-extra-managed-props` fix,
+this was benign: other lines in the paragraph quietly retained their existing
+stamps.  After that fix, `font-lock-unfontify-region` clears `line-prefix`,
+`wrap-prefix`, and sentinels for the **full** font-lock chunk (typically the
+full Org paragraph element) before our `:after` advice fires — but the
+narrowing means only the current line is re-stamped.  All other lines in the
+paragraph have cleared stamps until the next full (non-typing) fontification.
+
+**Fix:** remove the logical-line narrowing from `face-extra--dispatch`.  The
+comment in the code already anticipates this removal; the
+`font-lock-extra-managed-props` change is effectively the trigger.  The full
+walk is fast enough without narrowing because Org's paragraph fontification
+produces a small number of face spans.  After removal, update ARCHITECTURE.org
+§2.4 to remove the mention of narrowing, and remove `face-extra--typing-commands`
+from the public API if it is no longer used.
 
 **Right-margin measurement in quote/verse blocks** (UNFIXED):
 `window-text-pixel-size` for `text-px` includes the after-string overlay
@@ -542,52 +555,10 @@ Possible approaches:
   how often the paragraph-level extension fires, or deferring specific
   expensive keywords (e.g. `org-activate-links`) to idle.
 
-- **Cite-block visual replacement (`org-cite-appear-mode`).** Replace the
-  raw `[cite:@smith2024]` markup in the buffer display with a rendered
-  citation string (e.g. `(Smith, 2024)` or `Smith (2024, p. 5)`), similar
-  to how `org-block-appear-mode` hides `#+begin_`/`#+end_` delimiters.
-
-  **Motivation:** two independent benefits:
-  1. **WP readability** — the user reads prose, not markup.  Rendered
-     citations integrate naturally with surrounding text.
-  2. **Face-extra performance** — citar's activator applies faces
-     (`mouse-face`, `keymap`, `help-echo`, `org-cite`, `org-cite-key`) with
-     different extents per syntactic sub-element, producing O(citation_length)
-     face boundaries per cite block.  `face-extra--collect-spans` walks every
-     boundary; even though most resolve to empty cache entries (immediate
-     skip), the iteration is O(N_cite_chars) per jit-lock cycle.  Replacing
-     the markup with a single display overlay makes the entire cite block
-     O(1) to face-extra: one span, one cache lookup, one skip.
-
-  **Implementation sketch (`org-cite-appear.el`, new standalone minor mode):**
-  - On enable: walk the buffer (and hook into jit-lock) to find all
-    `[cite:...]` spans.  For each, place an overlay covering the full span
-    with:
-    - `display`: the rendered citation string (computed from citar's entry
-      data — author last name + year, formatted per document style).
-    - `invisible`: the underlying raw text (so the markup is hidden).
-    - `org-cite-appear--hidden`: sentinel property (same pattern as
-      `org-block-appear`) so the mode can find and remove exactly its own
-      overlays on disable.
-  - **Near-point reveal:** when point enters a cite overlay, make it
-    temporarily visible (remove `invisible`, restore display) so the user
-    can see and edit the raw syntax.  Restore on point-exit.  Same
-    `post-command-hook` pattern as `org-block-appear-mode`.
-  - **Citation format:** configurable via a defcustom or driven by the
-    org-sty style plist.  Minimum viable format: `(Author Year)`.  Full
-    format with page locators: read from the cite's `:suffix` slot in the
-    org-element parse.
-  - **citar integration:** use `citar-get-entry` to look up author/year
-    from the bibliography.  Cache results per cite key in a buffer-local
-    hash table; invalidate on bibliography file change.
-  - **Wire-in via `:eval`** in the WP style, not a new plist key.
-
-  **Known remaining face fragmentation (if org-cite-appear not active):**
-  The coalesce-empty-spans optimisation in `face-extra--collect-spans` is
-  still worth implementing as a fallback: when stepping face boundaries,
-  if the next face resolves to an empty cache entry, jump directly to the
-  next non-empty boundary via repeated `next-single-property-change` rather
-  than processing each character individually.
+- **~~Cite-block visual replacement (`org-cite-appear-mode`).~~** DONE —
+  `org-cite-appear.el` is implemented as a standalone minor mode.  See that
+  file for the current implementation.  The face-extra performance motivation
+  (O(citation_length) → O(1) per span) is realised.
 
 - **~~Live justify — zero-measurement keystroke path.~~** DONE — see
   "Pre-command hook infrastructure" and "Live justify" in the Optimisations
