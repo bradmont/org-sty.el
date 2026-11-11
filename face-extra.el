@@ -655,94 +655,46 @@ Returns the entry plist, which is also stored in `face-extra--face-cache'."
            (gethash face face-extra--face-cache))
       (face-extra--build-cache-entry face)))
 
+;;;; ------ Pass-3 batch dispatch ------
+
+(defun face-extra--run-pass3 (spans-table)
+  "Run all registered pass-3 properties using SPANS-TABLE.
+
+Called exclusively by `face-extra--dispatch-pass3' after its linewise
+visual-line walk has built the per-property span table.  Passes 1 and 2
+use the inline walk in `face-extra--dispatch' instead.
+
+For each pass-3 property in topological order, calls its :apply function
+with the full list of (beg end value) triples.  Properties absent from
+SPANS-TABLE are skipped with zero overhead."
+  (dolist (prop (gethash 3 face-extra--pass-order))
+    (let* ((spans (gethash prop spans-table))
+           (entry (and spans (gethash (cons prop 3) face-extra--registry)))
+           (mode  (and entry (plist-get entry :mode))))
+      (when (and mode (symbol-value mode))
+        (funcall (plist-get entry :apply) (nreverse spans))))))
+
 ;;;; ------ Dispatch ------
 
-(defun face-extra--collect-spans (beg end)
-  "Scan BEG..END and return a hash table of per-property span lists.
 
-Returns a hash table mapping property-symbol → list of (beg end value)
-triples.  Only properties that appear at least once in the region are
-present in the table.
-
-Scans by face-boundary steps (minimum of `face' and `font-lock-face'
-change points), looks up each leading face in the cache, and collects
-triples for any properties found.
-
-Suppressor-wins semantics: if ANY face in the face list at a position
-has an explicit local suppressor (value 0 in
-`face-extra--local-properties') for a property, that property is NOT
-collected from any face at that position.  This prevents a stale
-`body' stamp alongside a suppressed face (e.g. `org-quote') from
-leaking the `body' ratio through."
-  (let ((spans (make-hash-table :test #'eq))
-        (pos beg))
-    (while (< pos end)
-      (let* ((next-face    (next-single-property-change pos 'face nil end))
-             (next-fl-face (next-single-property-change pos 'font-lock-face nil end))
-             (next         (min (or next-face end) (or next-fl-face end)))
-             ;; Use font-lock-face preferentially (set by Org regexp keywords);
-             ;; fall back to face (set by Org anchor functions).
-             (f            (or (get-text-property pos 'font-lock-face)
-                               (get-text-property pos 'face))))
-        ;; For lists of faces use all symbols; for single-face spans wrap.
-        (let ((faces (cond
-                      ((null f)      nil)
-                      ((symbolp f)   (list f))
-                      ((and (consp f) (keywordp (car f))) nil) ; anon plist
-                      ((listp f)     (cl-remove-if-not #'symbolp f))
-                      (t             nil))))
-          (when faces
-            ;; Build a set of properties explicitly suppressed (value = 0 in
-            ;; local-properties) by ANY face in the list at this position.
-            ;; A suppressor on one face cancels contributions from all others.
-            (let ((suppressed
-                   (when face-extra--local-properties
-                     (let (supp)
-                       (dolist (face faces)
-                         (maphash
-                          (lambda (key val)
-                            (when (and (eq (car key) face) (eql val 0))
-                              (cl-pushnew (cdr key) supp)))
-                          face-extra--local-properties))
-                       supp))))
-              (dolist (face faces)
-                (let ((entry (face-extra--get-cache-entry face)))
-                  (dolist (pass-key '(:pass1 :pass2))
-                    (dolist (triple (plist-get entry pass-key))
-                      (let ((prop (nth 0 triple))
-                            (val  (nth 1 triple)))
-                        (unless (memq prop suppressed)
-                          (push (list pos next val)
-                                (gethash prop spans)))))))))))
-        (setq pos next)))
-    spans))
-
-(defun face-extra--run-pass (pass-num spans-table)
-  "Run all registered properties for PASS-NUM using SPANS-TABLE.
-
-For each property in `face-extra--pass-order' for PASS-NUM, calls its
-:apply function with the full list of (beg end value) triples collected
-for that property.  Properties not present in SPANS-TABLE are skipped
-with zero overhead."
-  (dolist (prop (gethash pass-num face-extra--pass-order))
-    (let ((spans (gethash prop spans-table)))
-      (when spans
-        (let* ((entry    (gethash (cons prop pass-num) face-extra--registry))
-               (mode     (plist-get entry :mode))
-               (apply-fn (plist-get entry :apply)))
-          (when (and mode (symbol-value mode))
-            (funcall apply-fn (nreverse spans))))))))
 
 (defun face-extra--dispatch (beg end &optional _loudly)
-  "After-fontify dispatch: add body face to bare text; run pass-1/2/3 properties.
+  "After-fontify dispatch: add body face to bare text; run pass-1/2 properties.
 
 Advises `font-lock-fontify-keywords-region' with :after.  Active while
 `face-extra-mode' is on (i.e. while the registry is non-empty).
 
 Steps:
   1. Call every registered pass-0 :apply function with (beg end).
-  2. Scan BEG..END once, building per-property span lists.
-  3. Run pass-1, pass-2, pass-3 properties in order."
+  2. Walk BEG..END by face-change boundaries.  At each span, for each
+     pass-1 then pass-2 property (in topological order), resolve the
+     effective value from the face at that position and call the
+     property's :apply function directly with (beg end value).
+     Properties whose mode is inactive, or for which no face in the
+     span carries a value, are skipped with minimal overhead.
+  3. Pass-3 is deferred to `face-extra--dispatch-pass3' (jit-lock
+     registered), which runs after the display engine has settled so
+     `vertical-motion' and `window-text-pixel-size' are safe."
   ;; Run pass-0 and passes 1-2 when dispatch is active (face-extra-mode is on
   ;; iff the registry is non-empty, i.e. some mode has defined properties).
   (when face-extra-mode
@@ -762,51 +714,89 @@ Steps:
                 (cons (min beg (car face-extra--pass3-pending))
                       (max end (cdr face-extra--pass3-pending)))
               (cons beg end)))
-      ;; Passes 1–2: scan once, then dispatch.
-      ;; Pass 3 runs separately via jit-lock-register (face-extra--dispatch-pass3)
-      ;; after the display engine has settled, so vertical-motion is safe there.
+      ;; Passes 1–2: inline walk — no intermediate span collection.
+      ;; At each face-boundary position all pass-1 properties fire first (in
+      ;; topological order), then all pass-2 properties.  Each property's
+      ;; :apply is called directly with (pos span-end value); no hash table or
+      ;; span list is allocated.
       ;;
-      ;; During active typing, narrow beg/end to point's visual line before
-      ;; running passes 1–2.  Stamps on other lines are already correct for
-      ;; their unchanged content and faces, so re-running them is pure waste.
-      ;; Adjacent blocks (e.g. a quote block right after the paragraph) are
-      ;; swept into the jit-lock region by Org's font-lock-extend-region-functions
-      ;; and would otherwise trigger expensive margin + text-align work on every
-      ;; keystroke.  The full region is handled by the pass-3 flush on idle.
+      ;; Pass 3 runs separately via jit-lock-register
+      ;; (face-extra--dispatch-pass3) after the display engine has settled,
+      ;; so vertical-motion and window-text-pixel-size are safe there.
+      ;;
+      ;; The logical-line narrowing below is a performance heuristic for
+      ;; filled-paragraph workflows where Org extends the jit-lock region to
+      ;; the full paragraph on every keystroke.  It is redundant once the
+      ;; stored-value / skip-if-equal mechanism is implemented (which will
+      ;; naturally skip unchanged spans) and should be removed then.
       (let ((passes-beg beg)
             (passes-end end))
-        ;; Narrow to point's logical line only during rapid character entry.
-        ;; Non-typing events (initial load, scroll, fontified=nil
-        ;; re-fontification from org-cite-appear) get the full region so
-        ;; passes 1–2 always run on freshly-dirtied chunks.
         (when (and (null (current-idle-time))
                    (memq this-command face-extra--typing-commands))
           (let ((pt (point)))
             (if (and (>= pt beg) (< pt end))
-                ;; Narrow to point's logical line (line-beginning-position /
-                ;; line-end-position).  This covers all visual wraps of the
-                ;; same logical line, so when word-wrap pushes a character
-                ;; onto a new visual line, that character — still part of the
-                ;; same logical line — receives pass-1/2 stamps.  Narrowing to
-                ;; the visual line (via vertical-motion) left new wrap
-                ;; characters unstamped, causing missing variable-spacing
-                ;; heights on newly created visual lines.
-                ;;
-                ;; Adjacent blocks (quote, verse, etc.) are separate logical
-                ;; lines and remain excluded.  Pass-1/2 work in face-span
-                ;; steps with O(1) put-text-property per span, so a long
-                ;; logical line is still fast — no vertical-motion, no
-                ;; window-text-pixel-size.
                 (save-excursion
                   (goto-char pt)
                   (setq passes-beg (line-beginning-position)
                         passes-end (line-end-position)))
-              ;; Point outside region: skip passes 1–2 entirely.
               (setq passes-beg passes-end))))
         (unless (= passes-beg passes-end)
-          (let ((spans-table (face-extra--collect-spans passes-beg passes-end)))
-            (face-extra--run-pass 1 spans-table)
-            (face-extra--run-pass 2 spans-table))))))
+          ;; Walk by face-change boundaries and dispatch each property
+          ;; inline.  Suppressor-wins: if any face at a position has an
+          ;; explicit local 0-value for a property, that property is
+          ;; skipped for all faces at that position.
+          (let ((pos passes-beg))
+            (while (< pos passes-end)
+              (let* ((next-face    (next-single-property-change
+                                    pos 'face nil passes-end))
+                     (next-fl-face (next-single-property-change
+                                    pos 'font-lock-face nil passes-end))
+                     (span-end     (min (or next-face passes-end)
+                                        (or next-fl-face passes-end)))
+                     (f            (or (get-text-property pos 'font-lock-face)
+                                       (get-text-property pos 'face)))
+                     (faces        (cond
+                                    ((null f)      nil)
+                                    ((symbolp f)   (list f))
+                                    ((and (consp f) (keywordp (car f))) nil)
+                                    ((listp f)     (cl-remove-if-not #'symbolp f))
+                                    (t             nil))))
+                (when faces
+                  (let ((suppressed
+                         (when face-extra--local-properties
+                           (let (supp)
+                             (dolist (face faces)
+                               (maphash
+                                (lambda (key val)
+                                  (when (and (eq (car key) face) (eql val 0))
+                                    (cl-pushnew (cdr key) supp)))
+                                face-extra--local-properties))
+                             supp))))
+                    (dolist (pass-num '(1 2))
+                      (dolist (prop (gethash pass-num face-extra--pass-order))
+                        (unless (memq prop suppressed)
+                          (let ((reg-entry (gethash (cons prop pass-num)
+                                                    face-extra--registry)))
+                            (when reg-entry
+                              (let ((mode (plist-get reg-entry :mode)))
+                                (when (and mode (symbol-value mode))
+                                  (let* ((pass-key (if (= pass-num 1)
+                                                       :pass1 :pass2))
+                                         (val
+                                          (cl-some
+                                           (lambda (face)
+                                             (nth 1 (cl-find
+                                                     prop
+                                                     (plist-get
+                                                      (face-extra--get-cache-entry
+                                                       face)
+                                                      pass-key)
+                                                     :key #'car)))
+                                           faces)))
+                                    (when val
+                                      (funcall (plist-get reg-entry :apply)
+                                               pos span-end val))))))))))))
+              (setq pos span-end))))))))
 
 ;;;; ------ Advice wiring ------
 
@@ -1290,7 +1280,7 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
                             (gethash (car pair) line-spans)))))
                 (when (zerop moved)
                   (goto-char rend)))))
-          (face-extra--run-pass 3 line-spans)
+          (face-extra--run-pass3 line-spans)
           ;; Record the completed region so `face-extra--window-scroll'
           ;; can suppress re-scheduling for the same on-screen content.
           ;; This is needed for inline (non-idle) runs too: when pass 3

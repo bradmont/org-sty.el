@@ -213,21 +213,21 @@ present."
 ;;;; Section 3 — Apply and clear callbacks for face-extra
 ;;;; ================================================================
 
-(defun horizontal-layout--apply-margin-left (spans)
-  "Apply left-margin character-width spacers for SPANS collected by face-extra.
+(defun horizontal-layout--apply-margin-left (beg end value)
+  "Apply a left-margin character-width spacer for VALUE on BEG..END.
 
-SPANS is a list of (beg end value) triples where VALUE is the left
-margin width in canonical character widths (N = N × space-char width,
-scales with `text-scale-mode').  Called once per dispatch cycle.
+VALUE is the left margin width in canonical character widths (N = N ×
+space-char width, scales with `text-scale-mode').  Called once per span
+by the face-extra inline dispatcher.
 
 Stale margins are cleared before re-application.  For each character
-position in a span, the existing `line-prefix' (from pass 1) is read
-and its `:height' preserved in the composed spec.  See
+position within BEG..END, the existing `line-prefix' (from pass 1) is
+read and its `:height' preserved in the composed spec.  See
 `horizontal-layout--compose-prefix'.
 
-Block-start detection: when the character immediately before the span's
-BEG is an invisible \\n (hidden by `org-block-appear-mode'), BEG is not
-at a screen-line start when the block is hidden, so `line-prefix' on BEG
+Block-start detection: when the character immediately before BEG is an
+invisible \\n (hidden by `org-block-appear-mode'), BEG is not at a
+screen-line start when the block is hidden, so `line-prefix' on BEG
 would not fire.  An overlay `before-string' is used instead: it fires
 unconditionally and appears as the leading visible content on the screen
 line.  BEG is excluded from the `line-prefix' loop to avoid double-indent
@@ -238,15 +238,9 @@ characters that separate paragraphs within the block — receive
 Mode guard enforced by dispatcher via :mode \\='horizontal-layout-mode."
   ;; Mode guard enforced by dispatcher via :mode 'horizontal-layout-mode.
   (with-silent-modifications
-      ;; Clear stale margins before re-applying.
-      (dolist (span spans)
-        (horizontal-layout-clear (nth 0 span) (nth 1 span)))
-      ;; Apply, composing with any pass-1 line-prefix at each position.
-      (dolist (span spans)
-        (let ((beg   (nth 0 span))
-              (end   (nth 1 span))
-              (width (nth 2 span)))
-          (when (and (numberp width) (> width 0))
+    (horizontal-layout-clear beg end)
+    (let ((width value))
+      (when (and (numberp width) (> width 0))
             ;; Detect block-start: the char immediately before beg is an
             ;; invisible \n (hidden by org-block-appear).  In that case beg
             ;; is not at a screen-line start when the block is hidden, so
@@ -291,7 +285,7 @@ Mode guard enforced by dispatcher via :mode \\='horizontal-layout-mode."
                       (put-text-property pos next 'wrap-prefix  prefix)
                       (put-text-property pos next
                                          horizontal-layout--prop t))
-                    (setq pos next))))))))))
+                    (setq pos next)))))))))
 
 (defun horizontal-layout--clear-margin-left (_cookie)
   "No-op `:clear' callback for `horizontal-layout-margin-left'.
@@ -328,42 +322,37 @@ on mode disable or the next dispatch cycle."
   "Marker text-property set on positions where a hanging wrap was stamped.
 Used by `horizontal-layout-clear' to find and restore those positions.")
 
-(defun horizontal-layout--apply-hanging-wrap (spans)
-  "Apply hanging-wrap to SPANS: widen wrap-prefix by VALUE, leave line-prefix.
-SPANS is a list of (beg end value) triples where VALUE is the extra
-indent width for continuation lines, in canonical character widths.
-Runs after `horizontal-layout-margin-left' (pass 2), so `wrap-prefix'
-already carries the left-margin width; this adds VALUE on top of it.
+(defun horizontal-layout--apply-hanging-wrap (beg end value)
+  "Apply hanging-wrap for VALUE on BEG..END: widen wrap-prefix, leave line-prefix.
+VALUE is the extra indent width for continuation lines in canonical
+character widths.  Called once per span by the face-extra inline
+dispatcher.  Runs after `horizontal-layout-margin-left' (pass 2), so
+`wrap-prefix' already carries the left-margin width; this adds VALUE on
+top of it.
 Mode guard enforced by dispatcher via :mode \\='horizontal-layout-mode."
   (with-silent-modifications
-      ;; Clear stale hang stamps before re-applying.
-      (dolist (span spans)
-        (horizontal-layout--clear-hang-region (nth 0 span) (nth 1 span)))
-      (dolist (span spans)
-        (let ((beg   (nth 0 span))
-              (end   (nth 1 span))
-              (hang  (nth 2 span)))
-          (when (and (numberp hang) (> hang 0))
-            (let ((pos beg))
-              (while (< pos end)
-                (let* ((next     (min end (or (next-single-property-change
-                                               pos 'wrap-prefix nil end)
-                                              end)))
-                       (existing (get-text-property pos 'wrap-prefix))
-                       (cur-w    (or (and (consp existing)
-                                          (eq (car existing) 'space)
-                                          (plist-get (cdr existing) :width))
-                                     0))
-                       (height   (and (consp existing)
-                                      (eq (car existing) 'space)
-                                      (plist-get (cdr existing) :height)))
-                       (new-w    (+ cur-w hang))
-                       (prefix   (if height
-                                     `(space :width ,new-w :height ,height)
-                                   `(space :width ,new-w))))
-                  (put-text-property pos next 'wrap-prefix prefix)
-                  (put-text-property pos next horizontal-layout--hang-prop t)
-                  (setq pos next)))))))))
+    (horizontal-layout--clear-hang-region beg end)
+    (when (and (numberp value) (> value 0))
+      (let ((pos beg))
+        (while (< pos end)
+          (let* ((next     (min end (or (next-single-property-change
+                                         pos 'wrap-prefix nil end)
+                                        end)))
+                 (existing (get-text-property pos 'wrap-prefix))
+                 (cur-w    (or (and (consp existing)
+                                    (eq (car existing) 'space)
+                                    (plist-get (cdr existing) :width))
+                               0))
+                 (height   (and (consp existing)
+                                (eq (car existing) 'space)
+                                (plist-get (cdr existing) :height)))
+                 (new-w    (+ cur-w value))
+                 (prefix   (if height
+                               `(space :width ,new-w :height ,height)
+                             `(space :width ,new-w))))
+            (put-text-property pos next 'wrap-prefix prefix)
+            (put-text-property pos next horizontal-layout--hang-prop t)
+            (setq pos next)))))))
 
 
 
@@ -417,51 +406,44 @@ or removes it if line-prefix is absent."
 ;;     (b) The face at lbeg has a non-nil `text-align' — alignment takes
 ;;         ownership of the right boundary (see NEXT.md for geometry).
 
-(defun horizontal-layout--apply-margin-right-pass2 (spans)
+(defun horizontal-layout--apply-margin-right-pass2 (beg end value)
   "Narrow text area for right margin — pass-2 apply for margin-right.
 
-SPANS is a list of (beg end value) triples where VALUE is the right
-margin in canonical character widths.  Runs after margin-left (:after
-constraint) so the left-margin `line-prefix' is already stamped.
+VALUE is the right margin in canonical character widths.  Called once
+per span by the face-extra inline dispatcher.  Runs after margin-left
+(:after constraint) so the left-margin `line-prefix' is already stamped.
 Reads `(space :width left :height H)' and replaces `:width' with
 `left+right', narrowing the display text area so word-wrap fires at
 `avail - left - right'.
 
 Mode guard enforced by dispatcher via :mode \\='horizontal-layout-mode."
-  (with-silent-modifications
-      (dolist (span spans)
-        (let ((beg   (nth 0 span))
-              (end   (nth 1 span))
-              (right (nth 2 span)))
-          (when (and (numberp right) (> right 0))
-            ;; Skip beg when org-block-appear has hidden the block
-            ;; delimiter: beg is not at a screen-line start, but the
-            ;; block-start overlay (from margin-left) already provides
-            ;; the indent via before-string.  Stamping line-prefix on
-            ;; beg as well would double the indent.
-            (let ((pos (if (horizontal-layout--block-start-p beg)
-                           (1+ beg)
-                         beg)))
-              (while (< pos end)
-                (let* ((next     (min end
-                                      (or (next-single-property-change
-                                           pos 'line-prefix nil end)
-                                          end)))
-                       (existing (get-text-property pos 'line-prefix))
-                       (left     (and (consp existing)
-                                      (eq (car existing) 'space)
-                                      (plist-get (cdr existing) :width)))
-                       (height   (and (consp existing)
-                                      (eq (car existing) 'space)
-                                      (plist-get (cdr existing) :height)))
-                       (combined (+ (or left 0) right))
-                       (prefix   (if height
-                                     `(space :width ,combined :height ,height)
-                                   `(space :width ,combined))))
-                  (put-text-property pos next 'line-prefix  prefix)
-                  (put-text-property pos next 'wrap-prefix  prefix)
-                  (put-text-property pos next horizontal-layout--prop t)
-                  (setq pos next)))))))))
+  (when (and (numberp value) (> value 0))
+    (with-silent-modifications
+      ;; Skip beg when org-block-appear has hidden the block delimiter:
+      ;; beg is not at a screen-line start, but the block-start overlay
+      ;; (from margin-left) already provides the indent via before-string.
+      ;; Stamping line-prefix on beg as well would double the indent.
+      (let ((pos (if (horizontal-layout--block-start-p beg) (1+ beg) beg)))
+        (while (< pos end)
+          (let* ((next     (min end
+                                (or (next-single-property-change
+                                     pos 'line-prefix nil end)
+                                    end)))
+                 (existing (get-text-property pos 'line-prefix))
+                 (left     (and (consp existing)
+                                (eq (car existing) 'space)
+                                (plist-get (cdr existing) :width)))
+                 (height   (and (consp existing)
+                                (eq (car existing) 'space)
+                                (plist-get (cdr existing) :height)))
+                 (combined (+ (or left 0) value))
+                 (prefix   (if height
+                               `(space :width ,combined :height ,height)
+                             `(space :width ,combined))))
+            (put-text-property pos next 'line-prefix  prefix)
+            (put-text-property pos next 'wrap-prefix  prefix)
+            (put-text-property pos next horizontal-layout--prop t)
+            (setq pos next)))))))
 
 (defun horizontal-layout--clear-margin-right (_cookie)
   "No-op `:clear' callback for `horizontal-layout-margin-right'.

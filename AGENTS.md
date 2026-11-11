@@ -935,12 +935,27 @@ A logical line's pixel height is derived entirely from text properties
 already in the buffer — no window or `window-text-pixel-size` call is needed:
 
 ```
-line_height_px = spacer_px + char_height_px
+per_vis_px      = max(spacer_px, char_height_px)
+line_height_px  = n_visual_lines × per_vis_px
 ```
 
-where `spacer_px` is the `:height` value inside the `line-prefix` display
-spec stamped by pass 1, and `char_height_px` is `font-info` index 2 for the
+`spacer_px` is the `:height` value inside the `line-prefix` display spec
+stamped by pass 1.  `char_height_px` is `font-info` index 2 for the
 effective face at that position.  Both are readable off-screen.
+
+**Why `max`, not `+`.**  Variable-spacing sets the `line-prefix` space to
+`ratio × char_height` — the *total* desired line height, not the extra space
+above the character.  Emacs renders each visual line at
+`max(line-prefix-height, char-height)`, so the two heights compete rather
+than stack.  Adding them would approximately double the measured line height
+and produce page breaks at roughly half the correct frequency.
+
+**Invisible lines (metadata) have height 0.**  `page-layout--measure-line`
+checks `(invisible-p lbeg)` before measuring; if the line is invisible under
+any active fold spec (Org drawer fold, `org-title-fold`, etc.) it returns 0.
+This ensures that hidden drawers and `#+KEYWORD:` lines never shift page
+break positions — they are transparent to the page engine regardless of
+whether they are currently revealed by a posframe or any other mechanism.
 
 A multi-visual-line (wrapped) logical line contributes one spacer per
 visual sub-line (each visual BOL carries the `line-prefix` stamp), so the
@@ -1124,19 +1139,148 @@ for the near term.  Do not design the `page-metrics` API in a way that
 forecloses either path — keep physical measurements as first-class
 values rather than deriving everything through Emacs pixel coordinates.
 
+### Visual page chrome — design decisions
+
+This section records the agreed design for the full visual page layout: the
+"desktop" gap around each page, physical top/bottom margins with a page
+number footer, and the treatment of metadata (drawers, keywords) that does
+not appear in print.
+
+#### Page break overlay structure
+
+Each between-page break is a single zero-width overlay at the visual BOL of
+the first line of the new page.  Its `after-string` encodes the complete
+visual gap between the two pages:
+
+```
+"\n"                         ← close the last text line of page N
+[bottom margin space]        ← blank, page-metrics-margin-bottom-px tall,
+                               break face, full text-area width
+[footer line]                ← page N number, centred in text area,
+                               footer face; omitted on page N = 0
+[desktop bar]                ← the coloured separator, 1 char-cell tall
+[header line]                ← optional; currently unused
+[top margin space]           ← blank, page-metrics-margin-top-px tall,
+                               break face, full text-area width
+```
+
+Each of the blank margin spaces is a `(space :width (W) :height (H))`
+display spec in the break face — the same pixel-space technique used for the
+bar itself.  `W` = `window-text-width` (pixelwise); `H` =
+`page-metrics-margin-{bottom,top}-px` converted via `page-metrics-mm-to-px`.
+
+The footer string is right-aligned (or centred) within the text area using
+the same `(space :align-to ...)` technique as Pass 3 alignment.
+
+#### Top-of-document overlay
+
+The very first page has no preceding break overlay, so no top margin or
+desktop gap appears above it by default.  A dedicated overlay at
+`(point-min)` with a `before-string` supplies this:
+
+```
+[desktop bar]                ← same bar as between pages
+[top margin space]           ← page-metrics-margin-top-px
+```
+
+`before-string` at position 1 appears above the first character of the
+buffer — no buffer modification required.  This overlay is stored under
+key `0` in `page-layout--overlays` and is placed unconditionally when
+`page-layout-mode` is enabled, not driven by the height accumulator.
+
+#### End-of-document overlay
+
+The last page needs a bottom margin and footer below its final text line.
+A dedicated overlay near `(point-max)` with an `after-string` supplies:
+
+```
+"\n"
+[bottom margin space]        ← page-metrics-margin-bottom-px
+[footer line]                ← last page number
+[desktop bar]                ← trailing desktop
+```
+
+This overlay is stored under a reserved key (e.g. `page-layout--eod-key`
+= `-1`) in `page-layout--overlays`.  It is repositioned whenever the last
+page break moves (i.e. whenever `page-layout--max-page` changes).
+
+#### Margin space pixel height
+
+`page-metrics-margin-{top,bottom}-px` are not exposed by `page-metrics.el`
+directly; derive them via:
+
+```elisp
+(page-metrics-mm-to-px page-metrics-margin-top)
+(page-metrics-mm-to-px page-metrics-margin-bottom)
+```
+
+These values change with the document's page-size setting and must be read
+at overlay-construction time (not at file load).
+
+#### Metadata visibility and page height
+
+Drawers (`:PROPERTIES:`, `:LOGBOOK:`, etc.) and `#+KEYWORD:` lines below
+`#+TITLE:` do not appear in print and must not affect page break positions.
+
+**Hiding:**
+- `#+KEYWORD:` lines are already handled by `org-title-fold-mode`.
+- Drawers are folded via `(org-fold-hide-drawer-all)` when `page-layout-mode`
+  enables; restored via `(org-fold-show-all '(drawers))` on disable.
+
+**Height accounting:**
+- `page-layout--measure-line` returns 0 for any line where `(invisible-p
+  lbeg)` is non-nil (any active Org fold spec).
+- This is a hard invariant: hidden content is always height 0 from the page
+  engine's perspective, regardless of how it is revealed.
+
+**Revealing metadata without disrupting layout — posframe (planned):**
+- When point enters a hidden region, a child frame (`posframe`) appears
+  positioned just below (or at) the last visible buffer position before the
+  hidden block.
+- The posframe displays an indirect buffer narrowed to the hidden lines plus
+  a small context window (N lines above and below), so the user sees where
+  in the document the metadata lives.
+- Edits in the posframe are live edits to the main buffer (indirect buffer
+  semantics).
+- The posframe is dismissed on `C-g`, on `post-command-hook` detecting point
+  has left the trigger region, or on `page-layout-mode` disable.
+- The main buffer's page geometry is unaffected: the hidden lines remain 0
+  height throughout.
+- **Open question:** should `org-block-appear` also migrate to posframe for
+  `#+begin_/#+end_` delimiter reveal?  Arguments for: consistent model,
+  delimiter lines are also height 0 so page breaks never shift near blocks.
+  Arguments against: block bodies *are* visible in the main buffer so inline
+  reveal is less surprising; posframe for a single delimiter line may feel
+  heavyweight.  Decision deferred; both modes remain independent for now.
+- **Dependency:** `posframe` package.  Soft-required (`require 'posframe nil
+  t`); graceful fallback to inline reveal if not available.
+
 ### Implementation order
 
 1. ~~`page-metrics.el` — physical unit conversions, font-metric px/pt~~  DONE
 2. ~~`variable-spacing--spacer` off-screen fix — `face-font` + `font-info`
    on `selected-frame`; no `frame-char-height`~~  DONE
-3. Pass 4 height cache (`page-layout.el`) — per-line text-property cache,
-   chunk vector with markers + chunk totals, idle rechunking, idle-timer
-   pagination driver; see "Pass 4 — height cache architecture" above
-4. Page break overlays — thin separator with header/footer chrome
-5. Footnote zone — monolithic overlay first; ephemeral anchors if needed
-6. Page background and chrome — desktop colour, page-white overlay, border
-7. Pixel-accurate geometry — fringe-based layout, fork/override
-   `olivetti-set-window`; prerequisite for print correspondence
+3. ~~Pass 4 height cache (`page-layout.el`) — per-line text-property cache,
+   idle-timer pagination driver, break overlay placement~~  DONE (chunk-vector
+   optimisation deferred)
+4. ~~`per-vis` formula fix — `max(spacer, char-h)` not `spacer + char-h`~~  DONE
+5. **Top-of-document overlay** — `before-string` at `(point-min)` with
+   desktop bar + top margin; stored as page 0 in `page-layout--overlays`.
+6. **Full page-break overlay** — expand `page-layout--place-break` to
+   emit bottom margin + footer + desktop bar + top margin instead of the
+   current single-line bar.
+7. **End-of-document overlay** — trailing desktop bar + bottom margin +
+   footer for the last page; repositioned when `page-layout--max-page` changes.
+8. **Invisible-line height guard** — `page-layout--measure-line` returns 0
+   for lines where `(invisible-p lbeg)` is non-nil.
+9. **Drawer and keyword hiding** — `page-layout-mode` enable/disable calls
+   `org-fold-hide-drawer-all` / `org-fold-show-all`.
+10. Metadata posframe reveal (`org-metadata-fold.el` or extension of
+    `org-title-fold.el`) — planned, not yet designed in detail.
+11. Footnote zone — monolithic overlay first; ephemeral anchors if needed.
+12. Page background and chrome — desktop colour, page-white overlay, border.
+13. Pixel-accurate geometry — fringe-based layout, fork/override
+    `olivetti-set-window`; prerequisite for print correspondence.
 
 ---
 
@@ -1335,3 +1479,179 @@ of the right-margin after-string was narrowed to center/right only: for
 justify, the after-string must be present during `window-text-pixel-size`
 measurement so `text-px = left + body + right` (all in face-character-width
 units), giving `slack = underfill` with no unit-system mixing.
+
+---
+
+## Footnote portability — design notes (unimplemented, ideas only)
+
+### The copy-paste key-collision problem
+
+Org footnotes are keyed by name or number (`[fn:2]`, `[fn:smith]`).  When
+text containing an inline footnote *reference* is copied from document A into
+document B that already has a footnote with the same key, the result is
+ambiguous: the reference in B silently binds to B's existing definition
+rather than the intended one from A.  The pasted definition (if any) is
+either a duplicate or is never inserted at all.
+
+This is a latent data-loss hazard in any workflow that assembles documents
+from fragments (e.g. pulling sections from a notes file into a paper).
+
+### Approach 1 — transient inline conversion on cut, migrate on paste
+
+**Cut side:**
+- Advise the cut/kill family of functions (at minimum `kill-region`,
+  `evil-delete`, `evil-yank`; ideally via `interprogram-cut-function` or
+  a `kill-ring-filter-functions` hook once one exists).
+- Before the text is placed in the kill ring, scan it for `[fn:KEY]`
+  references.  For each, look up its definition in the current buffer and
+  splice it inline: `[fn:KEY]` → `[fn:: DEFINITION TEXT]`.  Store the
+  transformed text in the kill ring instead of the raw text.
+
+**Paste side:**
+- Advise `yank` / `evil-paste-*`.  After insertion, call
+  `org-footnote-normalize` or a custom `-migrate` function that:
+  - Finds all anonymous inline footnotes `[fn:: ...]` in the pasted region.
+  - Assigns each a fresh key (auto-numbered or UUID-based; see Approach 2).
+  - Moves the definition to the document's footnote section with the new key.
+
+**Risks and open questions:**
+- Enumerating all cut/yank entry points reliably across Emacs, Evil, and
+  third-party modes (e.g. `vterm`, `corfu` completion) is fragile.
+  `interprogram-cut-function` only fires for system-clipboard writes, not
+  kill-ring-only kills.
+- Inline footnote definitions can themselves contain markup, links, or even
+  nested footnote references — the splice must be recursive or it silently
+  loses nested depth.
+- The round-trip is lossy for named footnotes (`[fn:smith]`) where the name
+  carries semantic meaning; the paste side would assign a new anonymous key.
+- Large definitions (multi-paragraph footnotes) produce unwieldy inline
+  form; Org's parser handles it, but the kill-ring text becomes hard to read
+  and may break tools that inspect kill-ring strings as plain text.
+
+### Approach 2 — UUID keys with display-property numbering
+
+**Core idea:** never use bare integers as footnote keys.  Instead:
+
+- Each footnote is assigned a UUID at creation time:
+  `[fn:b3d4f1a2-8e7c-4b9d-a3f1-0c2d5e6f7890]`.
+- The displayed number (`¹`, `2`, `[3]`, etc.) is a pure display property
+  computed at render time from the footnote's document-order position — not
+  stored in the buffer text.
+- A buffer-local `org-sty--footnote-order` list maps UUID → display index;
+  rebuilt on every `org-element-parse-buffer` cycle (or lazily via an
+  after-change hook).
+
+**Copy-paste becomes safe by construction:**
+- Copying `[fn:b3d4f1a2-...]` into another document carries the UUID
+  verbatim.  If B already has that UUID (essentially impossible), the
+  references naturally share a definition — which is the correct semantic.
+  In all realistic cases the UUID is globally unique and no collision occurs.
+- The definition block travels with the fragment or is absent in B; either
+  way the reference is unambiguous.
+
+**Costs and open questions:**
+- UUID keys are ugly in raw buffer text.  `org-block-appear`-style hiding
+  (show only the display number, reveal UUID on point) is needed for
+  authoring comfort — a non-trivial overlay management task.
+- Org's own footnote machinery (`org-footnote-action`,
+  `org-footnote-normalize`, `org-export-*`) all operate on the raw key
+  string.  Export backends will emit the UUID unless intercepted; every
+  export path needs a pre-processing step that substitutes display indices.
+- `org-footnote-normalize` would destructively rename UUIDs to integers if
+  called naively.  It must be either advised to skip UUID-keyed footnotes or
+  replaced entirely.
+- Interop with vanilla Org users (who share the `.org` file) degrades: they
+  see UUID keys everywhere and Org's built-in commands work correctly but
+  display raw UUIDs in the minibuffer and in exported output.
+- The display-index list must be kept consistent with buffer edits
+  (footnotes added/deleted/reordered).  This is the same bookkeeping problem
+  as citation numbering in `org-cite`; a similar after-change + idle-recompute
+  pattern should work.
+
+### Desired semantics (copy vs cut)
+
+- **Copy** (`kill-ring-save`): the definition travels with the copied text.
+  The original definition stays in the source buffer untouched.
+- **Cut** (`kill-region`): the definition travels with the cut text.
+  Additionally, if the source buffer has **no other reference** to that key
+  (i.e. the cut region contained the only reference), the definition block is
+  also deleted from the source buffer.  If other references remain, the
+  definition is left in place.
+
+### Chosen approach — inline splice on copy/cut, normalize on paste
+
+**Rationale:** this is the minimum-scope path that satisfies the semantics
+above without new key management infrastructure.
+
+**Copy/cut side — advise `kill-ring-save` and `kill-region`:**
+
+1. Scan the region text for `[fn:KEY]` references (both named and numeric).
+2. For each KEY, look up its definition in the current buffer via
+   `org-footnote-get-definition` (or equivalent).
+3. Build a modified copy of the region string where every `[fn:KEY]`
+   reference is replaced by its inline form `[fn:: DEFINITION TEXT]`.
+4. Place the modified string in the kill ring instead of the raw text.
+5. **Cut only:** for each KEY where the buffer now has zero remaining
+   references (the cut region contained the only one), delete the
+   `[fn:KEY] DEFINITION` block from the source buffer.  If other references
+   remain, leave the definition in place.
+
+**Paste side — no custom hook required:**
+
+The pasted text is valid Org.  Inline footnotes (`[fn:: ...]`) are a
+first-class Org construct; the document is fully readable and exportable
+immediately after paste without any further action.
+
+Optionally, advise `yank` to call `org-footnote-normalize` after insertion,
+which demotes all inline footnotes in the buffer to numbered definitions at
+the bottom.  This can also be left as a manual step (`M-x
+org-footnote-normalize`) since it is non-destructive and idempotent.
+
+**Why this avoids key collision:**
+
+Inline footnotes have no key at all in the kill-ring text — the definition is
+embedded.  `org-footnote-normalize` assigns fresh sequential numbers when it
+promotes them to definition blocks, so there is no risk of clashing with keys
+already present in the destination buffer.
+
+**Hook surface:**
+
+`kill-ring-save` and `kill-region` are the canonical Emacs copy/cut
+primitives.  Evil's `evil-yank` and `evil-delete` call through to
+`kill-new` (and for region operations, to `kill-region`) so advising these
+two functions covers both vanilla Emacs and Evil without enumerating every
+Evil operator.  The system clipboard path (`interprogram-cut-function`) only
+fires for clipboard writes; cross-application paste will not carry
+definitions, which is acceptable — this is an Org-buffer-to-Org-buffer
+feature.
+
+### Edge cases to handle
+
+- **Nested footnotes:** a definition that itself contains `[fn:KEY2]` refs.
+  The splice must recurse; otherwise the pasted definition silently refers
+  to a key that may not exist in the destination buffer.
+- **Multi-paragraph definitions:** `[fn:: paragraph one\n\nparagraph two]`
+  is valid Org but rarely tested.  Verify `org-footnote-normalize` handles
+  it correctly before relying on it.
+- **Multiple refs to the same key within the copied region:** the splice
+  converts every occurrence to inline form; `org-footnote-normalize`
+  will create one definition and update all refs to the same new key.
+- **Named footnotes (`[fn:smith]`):** the name is lost after splice +
+  normalize (the paste site gets a numeric key).  This is acceptable; named
+  keys are typically author-assigned for cross-references, and a
+  cross-reference that survives copy-paste into a different document is
+  unusual.
+
+### Comparison
+
+| | Inline splice (chosen) | UUID keys |
+|---|---|---|
+| Safe cross-doc paste | Yes (no keys in kill ring) | Yes, by construction |
+| Raw buffer readability | Good (numeric keys in dest) | Poor (UUID noise) |
+| Export compatibility | Transparent | Requires pre-processing |
+| Vanilla Org interop | Transparent | Degrades |
+| Implementation scope | Small (2 advices + normalize) | Large (overlay mgmt + export hooks) |
+| Named footnotes preserved | No (splice → anonymous) | Yes (UUID is permanent identity) |
+
+No implementation is planned yet.  Record this section so the design space
+is not re-explored from scratch when the time comes.

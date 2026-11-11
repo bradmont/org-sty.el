@@ -31,6 +31,35 @@
 (defvar-local org-sty-config--inline-quote-keyword nil)
 
 ;; ---------------------------------------------------------------------------
+;; Theme-change refresh
+;; ---------------------------------------------------------------------------
+;; The `org-sty-remap' calls for block/quote/verse backgrounds and the
+;; inline-quote font-lock keyword all derive colours from the current theme
+;; via `face-background' / `color-darken-name'.  When the theme changes those
+;; values become stale.  The advice below re-applies the full org-sty style
+;; in every live buffer where `org-sty-mode' is active so that the `:eval'
+;; block re-runs with fresh theme colours.
+;;
+;; `load-theme' is advised rather than `enable-theme' because it performs the
+;; actual face recalculation; `enable-theme' may be called on an already-loaded
+;; theme and would fire before faces are updated.  The advice is idempotent
+;; (advice-add with the same symbol is a no-op if already installed).
+
+(defun org-sty-config--on-theme-change (&rest _)
+  "Refresh `org-sty-mode' in all live buffers after a theme load.
+Called as after-advice on `load-theme'.  Iterates all buffers and calls
+`org-sty-refresh' in each one where `org-sty-mode' is active, so that
+theme-derived colours in `:eval' (block/quote/verse backgrounds, inline
+quote font-lock keyword) are recalculated with the new theme."
+  (dolist (buf (buffer-list))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (bound-and-true-p org-sty-mode)
+          (org-sty-refresh))))))
+
+(advice-add 'load-theme :after #'org-sty-config--on-theme-change)
+
+;; ---------------------------------------------------------------------------
 ;; Default style (applies to all Org buffers as a base layer)
 ;; ---------------------------------------------------------------------------
 ;; `org-sty-default' is always applied first; tag-specific styles stack on
