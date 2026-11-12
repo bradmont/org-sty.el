@@ -93,9 +93,13 @@ without assuming every `invisible' property in the buffer is ours.")
 (defvar-local org-block-appear--revealed nil
   "Plist describing the currently revealed block, or nil. Keys:
 
-  :range      (BEG . END), the block's own `org-element' :begin/:end --
-              used for the cheap \"is point still inside\" check in
-              `org-block-appear--post-command'.
+  :id         (BEG . END) from `org-element' :begin/:end -- used only
+              to detect when point has moved to a different block.
+  :range      (BEG . END) tight bounds for the cheap \"still inside?\"
+              check: BEG is the #+begin_ line start, END is the first
+              position after the #+end_ line's trailing newline.  Does
+              NOT include trailing blank lines after #+end_, so that
+              j/k across the end tag triggers re-evaluation immediately.
   :begin-pos  Buffer position of the #+begin_ line's first character.
   :end-pos    Buffer position of the #+end_ line's first character, or
               nil if none was found in range (shouldn't normally
@@ -105,34 +109,85 @@ without assuming every `invisible' property in the buffer is ours.")
 ;; Hiding (font-lock side)
 ;; ------------------------------------------------------------------
 
+(defun org-block-appear--find-matching-end (begin-pos)
+  "Return the buffer position of the #+end_ line that directly closes
+BEGIN-POS, or nil.  Searches forward for the first occurrence of
+either #+begin_KEYWORD or #+end_KEYWORD: if #+end_KEYWORD comes first
+it is the match; if another #+begin_KEYWORD comes first, the block is
+unmatched and nil is returned."
+  (save-excursion
+    (goto-char begin-pos)
+    (when (looking-at "^[ \t]*#\\+begin_\\([a-zA-Z_-]+\\)")
+      (let* ((keyword  (downcase (match-string-no-properties 1)))
+             (combined (concat "^[ \t]*#\\+\\(begin\\|end\\)_"
+                               (regexp-quote keyword) "\\b")))
+        (forward-line 1)
+        (when (re-search-forward combined nil t)
+          (let ((hit-begin (string= (downcase (match-string-no-properties 1))
+                                    "begin")))
+            (unless hit-begin
+              (match-beginning 0))))))))
+
+(defun org-block-appear--find-matching-begin (end-pos)
+  "Return the buffer position of the #+begin_ line that directly opens
+END-POS, or nil.  Searches backward for the first occurrence of
+either #+begin_KEYWORD or #+end_KEYWORD: if #+begin_KEYWORD comes
+first (i.e. is found first searching backwards) it is the match; if
+another #+end_KEYWORD comes first, the block is unmatched and nil is
+returned."
+  (save-excursion
+    (goto-char end-pos)
+    (when (looking-at "^[ \t]*#\\+end_\\([a-zA-Z_-]+\\)")
+      (let* ((keyword  (downcase (match-string-no-properties 1)))
+             (combined (concat "^[ \t]*#\\+\\(begin\\|end\\)_"
+                               (regexp-quote keyword) "\\b")))
+        (when (re-search-backward combined nil t)
+          (let ((hit-begin (string= (downcase (match-string-no-properties 1))
+                                    "begin")))
+            (when hit-begin
+              (match-beginning 0))))))))
+
+(defun org-block-appear--maybe-hide-begin (limit)
+  "Font-lock search function: match #+begin_ lines that have a paired #+end_."
+  (let (found)
+    (while (and (not found)
+                (re-search-forward org-block-appear--begin-re limit t))
+      (let ((mbeg (match-beginning 0))
+            (mend (match-end 0)))
+        (when (org-block-appear--find-matching-end mbeg)
+          (put-text-property mbeg mend 'invisible 'org-block-appear)
+          (put-text-property mbeg mend org-block-appear--hidden-prop t)
+          (put-text-property mbeg mend 'font-lock-multiline t)
+          (setq found t))))
+    found))
+
+(defun org-block-appear--maybe-hide-end (limit)
+  "Font-lock search function: match #+end_ lines that have a paired #+begin_."
+  (let (found)
+    (while (and (not found)
+                (re-search-forward org-block-appear--end-re limit t))
+      (let ((mbeg (match-beginning 0))
+            (mend (match-end 0)))
+        (when (org-block-appear--find-matching-begin mbeg)
+          (put-text-property mbeg mend 'invisible 'org-block-appear)
+          (put-text-property mbeg mend org-block-appear--hidden-prop t)
+          (put-text-property mbeg mend 'font-lock-multiline t)
+          (setq found t))))
+    found))
+
 (defun org-block-appear--install-font-lock ()
   (font-lock-add-keywords
    nil
-   `((,org-block-appear--begin-re
-      (0 (progn
-           (put-text-property (match-beginning 0) (match-end 0)
-                               'invisible 'org-block-appear)
-           (put-text-property (match-beginning 0) (match-end 0)
-                               org-block-appear--hidden-prop t)
-           (put-text-property (match-beginning 0) (match-end 0)
-                               'font-lock-multiline t)
-           nil)))
-     (,org-block-appear--end-re
-      (0 (progn
-           (put-text-property (match-beginning 0) (match-end 0)
-                               'invisible 'org-block-appear)
-           (put-text-property (match-beginning 0) (match-end 0)
-                               org-block-appear--hidden-prop t)
-           (put-text-property (match-beginning 0) (match-end 0)
-                               'font-lock-multiline t)
-           nil))))
+   '((org-block-appear--maybe-hide-begin (0 nil))
+     (org-block-appear--maybe-hide-end   (0 nil)))
    'append)
   (font-lock-flush))
 
 (defun org-block-appear--remove-font-lock ()
   (font-lock-remove-keywords
    nil
-   `((,org-block-appear--begin-re) (,org-block-appear--end-re)))
+   '((org-block-appear--maybe-hide-begin (0 nil))
+     (org-block-appear--maybe-hide-end   (0 nil))))
   (org-block-appear--clear (point-min) (point-max))
   (font-lock-flush))
 
@@ -215,14 +270,16 @@ normally happen for a well-formed block."
 (defun org-block-appear--post-command ()
   (when (derived-mode-p 'org-mode)
     (let ((range (plist-get org-block-appear--revealed :range)))
-      (unless (and range (>= (point) (car range)) (<= (point) (cdr range)))
-        ;; Point left the cached block's range (or there wasn't one) --
+      (unless (and range
+                   (>= (point) (car range))
+                   (<  (point) (cdr range)))  ; < not <=: cdr is first pos AFTER block
+        ;; Point left the tight cached range (or there wasn't one) --
         ;; only now do we pay for `org-element-at-point'.
-        (let* ((block (org-block-appear--find-block-at-point))
-               (new-range (when block
-                            (cons (org-element-property :begin block)
-                                  (org-element-property :end block)))))
-          (unless (equal new-range range)
+        (let* ((block  (org-block-appear--find-block-at-point))
+               (new-id (when block
+                         (cons (org-element-property :begin block)
+                               (org-element-property :end block)))))
+          (unless (equal new-id (plist-get org-block-appear--revealed :id))
             (when org-block-appear--revealed
               (org-block-appear--hide-line-at
                (plist-get org-block-appear--revealed :begin-pos))
@@ -230,10 +287,23 @@ normally happen for a well-formed block."
                (plist-get org-block-appear--revealed :end-pos)))
             (setq org-block-appear--revealed
                   (when block
-                    (let ((positions (org-block-appear--reveal-block block)))
-                      (list :range new-range
-                            :begin-pos (car positions)
-                            :end-pos (cdr positions)))))))))))
+                    (let* ((positions  (org-block-appear--reveal-block block))
+                           (bpos       (car positions))
+                           (epos       (cdr positions))
+                           ;; Tight range end: first position after #+end_ newline.
+                           ;; Falls back to org-element :end if epos is nil (malformed).
+                           (tight-end  (if epos
+                                           (save-excursion
+                                             (goto-char epos)
+                                             (forward-line 1)
+                                             (point))
+                                         (org-element-property :end block))))
+                      (list :id        new-id
+                            :range     (cons (or bpos
+                                                 (org-element-property :begin block))
+                                             tight-end)
+                            :begin-pos bpos
+                            :end-pos   epos))))))))))))
 
 ;; ------------------------------------------------------------------
 ;; Minor mode
