@@ -153,6 +153,16 @@ tracks bracket depth to handle `]' characters inside affixes.")
 (defconst org-cite-appear--needs-format-prop 'org-cite-appear--needs-format
   "Overlay property: non-nil means display is still a placeholder.")
 
+;; Properties used to link sub-overlays to their sentinel and vice versa.
+(defconst org-cite-appear--type-prop     'org-cite-appear--type
+  "Overlay property: `open', `key', or `close' on sub-overlays; nil on sentinel.")
+(defconst org-cite-appear--sentinel-prop 'org-cite-appear--sentinel
+  "Overlay property on sub-overlays: points back to the sentinel overlay.")
+(defconst org-cite-appear--subs-prop     'org-cite-appear--subs
+  "Overlay property on sentinels: ordered list (open-ov key-ov... close-ov).")
+(defconst org-cite-appear--key-prop      'org-cite-appear--key
+  "Overlay property on key sub-overlays: the bare key string (no `@').")
+
 ;; Forward declaration: `define-minor-mode' generates this variable, but it
 ;; is referenced in functions above the `define-minor-mode' form.
 (defvar org-cite-appear-mode)
@@ -249,6 +259,48 @@ LOCATOR is nil when the reference has no suffix."
 
 
 ;;; ----------------------------------------------------------------
+;;; Structural scanning helpers (synchronous, no citar)
+;;; ----------------------------------------------------------------
+
+(defun org-cite-appear--find-open-end (beg)
+  "Return the position just after the opening colon of citation at BEG.
+Handles optional citation styles: `[cite:', `[cite/t:', `[cite/noauthor:', etc.
+Returns nil when BEG does not look like a valid citation opener."
+  (save-excursion
+    (goto-char beg)
+    (when (looking-at "\\[cite[^:]*:")
+      (match-end 0))))
+
+(defun org-cite-appear--find-key-spans (open-end close-beg)
+  "Return a list of (KEY-BEG . KEY-END) cons cells for each @KEY token.
+Spans cover the full `@key' token (@ included).  Scans only the region
+OPEN-END to CLOSE-BEG (i.e. inside the brackets, after the colon)."
+  (let (spans)
+    (save-excursion
+      (goto-char open-end)
+      (while (re-search-forward "@\\([^][ \t\n;,@]+\\)" close-beg t)
+        (push (cons (match-beginning 0) (match-end 0)) spans)))
+    (nreverse spans)))
+
+(defun org-cite-appear--delete-subs (sentinel-ov)
+  "Delete all sub-overlays belonging to SENTINEL-OV and clear the subs list."
+  (dolist (sub (overlay-get sentinel-ov org-cite-appear--subs-prop))
+    (when (overlayp sub) (delete-overlay sub)))
+  (overlay-put sentinel-ov org-cite-appear--subs-prop nil))
+
+(defun org-cite-appear--sentinels-for-overlays (ovs)
+  "Return the de-duplicated set of sentinel overlays containing OVS.
+For each overlay in OVS that is a sub-overlay, follow its
+`org-cite-appear--sentinel' back-pointer to find the parent sentinel.
+Overlays that are already sentinels are included as-is."
+  (let (sentinels)
+    (dolist (ov ovs)
+      (let ((s (or (overlay-get ov org-cite-appear--sentinel-prop) ov)))
+        (cl-pushnew s sentinels :test #'eq)))
+    sentinels))
+
+
+;;; ----------------------------------------------------------------
 ;;; Default formatter
 ;;; ----------------------------------------------------------------
 
@@ -273,11 +325,13 @@ LOCATOR is nil when the reference has no suffix."
           (car (split-string raw "[, ]" t)))))))
 
 (defun org-cite-appear--format-ref (key locator)
-  "Format a single KEY + LOCATOR as \"Author, Year[, locator]\"."
+  "Format a single KEY + LOCATOR as \"Author,\\N{NO-BREAK SPACE}Year[, locator]\".
+The no-break space between author and year prevents word-wrap from
+splitting the author name from the year on a visual line boundary."
   (let ((author (org-cite-appear--author-for-key key))
         (year   (org-cite-appear--year-for-key key)))
     (concat (or author key)
-            ", "
+            ",\u00a0"
             (or year "?")
             (when locator (concat ", " locator)))))
 
@@ -292,9 +346,39 @@ Produces e.g. \"(Smith, 2020)\" or \"(Smith, 2020, p. 3; Jones, 2019)\"."
            ")")
    'face 'org-cite-appear))
 
-(defun org-cite-appear--placeholder ()
-  "Return the placeholder display string shown before idle formatting."
-  (propertize "(…)" 'face 'org-cite-appear))
+(defcustom org-cite-appear-format-key-function
+  #'org-cite-appear--format-key-default
+  "Function to format a single citation key into a display string.
+Called with two arguments: KEY (a string) and LOCATOR (always nil in
+the split-overlay design — locator text remains visible in the buffer).
+Must return a propertized or plain string.
+Default produces \"Author,\\N{NO-BREAK SPACE}Year\"."
+  :group 'org-cite-appear
+  :type 'function)
+
+(defun org-cite-appear--format-key-default (key _locator)
+  "Format KEY as a propertized \"Author,\\N{NO-BREAK SPACE}Year\" display string."
+  (propertize (org-cite-appear--format-ref key nil)
+              'face 'org-cite-appear))
+
+(defun org-cite-appear--key-placeholder (key)
+  "Return a placeholder display string for KEY pending idle citar lookup.
+Shows the author-name prefix of KEY (up to the first digit or the first
+uppercase character that is not at position 0), followed by an ellipsis.
+Falls back to the first three characters when KEY begins with a digit."
+  (let* ((len (length key))
+         ;; Find the first position that is a digit or an internal uppercase.
+         (stop (cl-loop for i from 0 below len
+                        when (let ((c (aref key i)))
+                               (or (and (>= c ?0) (<= c ?9))
+                                   (and (> i 0)
+                                        (>= c ?A) (<= c ?Z))))
+                        return i))
+         (prefix (cond
+                  ((and stop (> stop 0)) (substring key 0 stop))
+                  ;; Key starts with a digit or stop=0: show first 3 chars.
+                  (t (substring key 0 (min 3 len))))))
+    (propertize (concat prefix "…") 'face 'org-cite-appear)))
 
 
 ;;; ----------------------------------------------------------------
@@ -322,23 +406,77 @@ Returns the position after the closing `]', or nil if LIMIT is reached."
     (when (zerop depth)
       (point))))
 
-(defun org-cite-appear--make-overlay (beg end)
-  "Create a citation overlay at BEG..END with a placeholder display.
-The overlay's `face' property is set to `org-cite' so that the raw
-markup receives the correct colour when the citation is revealed
-(display nil) -- no extra work is needed in the reveal/re-hide path.
-The new overlay is pushed onto `org-cite-appear--pending' for the
-idle formatter to process."
+(defun org-cite-appear--make-sub (beg end type sentinel display)
+  "Create a sub-overlay at BEG..END, record TYPE and back-pointer to SENTINEL.
+DISPLAY is set as the `display' property immediately.
+Returns the new overlay."
   (let ((ov (make-overlay beg end nil t nil)))
-    (overlay-put ov org-cite-appear--hidden-prop       t)
-    (overlay-put ov org-cite-appear--needs-format-prop t)
-    (overlay-put ov 'display   (org-cite-appear--placeholder))
-    (overlay-put ov 'face      'org-cite)
-    (overlay-put ov 'keymap      org-cite-appear--overlay-map)
-    (overlay-put ov 'mouse-face  'highlight)
-    (overlay-put ov 'help-echo   "RET/C-c C-c: reveal  mouse-1: edit")
-    (push ov org-cite-appear--pending)
+    (overlay-put ov org-cite-appear--hidden-prop    t)
+    (overlay-put ov org-cite-appear--type-prop      type)
+    (overlay-put ov org-cite-appear--sentinel-prop  sentinel)
+    (overlay-put ov 'display display)
     ov))
+
+(defun org-cite-appear--make-overlay (beg end)
+  "Create a sentinel overlay at BEG..END and immediately build sub-overlays.
+
+The sentinel (full span) carries the keymap, face, and state; it has no
+`display' property of its own.  Sub-overlays handle the visual transformation
+synchronously in this call (no citar needed):
+
+  [cite[/style]:  →  `('   (open sub-overlay)
+  @key            →  key-prefix… placeholder   (key sub-overlay, one per ref)
+  ]               →  `)'   (close sub-overlay)
+
+Visible buffer text between overlays (locators, semicolons, spaces) is left
+untouched and editable inline.  The sentinel is pushed onto
+`org-cite-appear--pending' so the idle formatter can resolve the key
+placeholders to `Author,\\N{NO-BREAK SPACE}Year' strings via citar."
+  (let ((sentinel (make-overlay beg end nil t nil)))
+    (overlay-put sentinel org-cite-appear--hidden-prop       t)
+    (overlay-put sentinel org-cite-appear--needs-format-prop t)
+    (overlay-put sentinel 'face       'org-cite)
+    (overlay-put sentinel 'keymap     org-cite-appear--overlay-map)
+    (overlay-put sentinel 'mouse-face 'highlight)
+    (overlay-put sentinel 'help-echo  "RET/C-c C-c: reveal  mouse-1: edit")
+    ;; Build sub-overlays synchronously.
+    (let* ((open-end  (org-cite-appear--find-open-end beg))
+           (close-beg (1- end))
+           ;; Guard: close-beg must be strictly greater than open-end for a
+           ;; valid forward search bound; equal means empty cite interior (no
+           ;; key possible); less means malformed span (treat as no open-end).
+           (key-spans (when (and open-end (< open-end close-beg))
+                        (org-cite-appear--find-key-spans open-end close-beg)))
+           subs)
+      (if (null open-end)
+          ;; Malformed citation: a single fallback sub covering the interior.
+          (push (org-cite-appear--make-sub
+                 beg end 'open sentinel
+                 (propertize "…" 'face 'org-cite-appear))
+                subs)
+        ;; Open: `[cite[/style]:' → `('
+        (push (org-cite-appear--make-sub
+               beg open-end 'open sentinel
+               (propertize "(" 'face 'org-cite-appear))
+              subs)
+        ;; Keys: `@key' → author-prefix placeholder (one per ref)
+        (dolist (span key-spans)
+          (let* ((kbeg (car span))
+                 (kend (cdr span))
+                 (key  (buffer-substring-no-properties (1+ kbeg) kend))
+                 (kv   (org-cite-appear--make-sub
+                        kbeg kend 'key sentinel
+                        (org-cite-appear--key-placeholder key))))
+            (overlay-put kv org-cite-appear--key-prop key)
+            (push kv subs)))
+        ;; Close: `]' → `)'
+        (push (org-cite-appear--make-sub
+               close-beg end 'close sentinel
+               (propertize ")" 'face 'org-cite-appear))
+              subs))
+      (overlay-put sentinel org-cite-appear--subs-prop (nreverse subs)))
+    (push sentinel org-cite-appear--pending)
+    sentinel))
 
 (defun org-cite-appear--scan-and-create (beg end)
   "Scan BEG..END for `[cite:...]' patterns and create overlays.
@@ -359,42 +497,78 @@ Existing overlays in the region are deleted first."
 ;;; Idle formatter (one citation per timer firing)
 ;;; ----------------------------------------------------------------
 
-(defun org-cite-appear--do-format (ov)
-  "Format the citation under OV and update its display string.
+(defun org-cite-appear--do-format (sentinel)
+  "Resolve citar metadata for SENTINEL's key sub-overlays and update their display.
 
-After updating the display string, marks the overlay's logical line(s)
-as needing jit-lock refontification by setting `fontified' to nil.
-This is the standard jit-lock \"dirty region\" primitive: it causes
-jit-lock to re-run face-extra passes 1–3 on those lines lazily — on
-the next idle cycle if the lines are already visible, or when the user
-scrolls to them otherwise.  Only the affected lines are marked; the
-rest of the buffer is untouched."
-  (let* ((beg (overlay-start ov))
-         (end (overlay-end   ov)))
+The structural transformation (`[cite:' → `(', `@key' → placeholder,
+`]' → `)') was already applied synchronously by `org-cite-appear--make-overlay'.
+This function only replaces the key placeholder strings with the citar-resolved
+\"Author,\\N{NO-BREAK SPACE}Year\" display strings.  The overlay `display'
+change triggers an immediate redisplay cycle; face-extra re-justifies the line
+at the next idle pass (face-extra--pass3-flush-delay, typically 50 ms) without
+any explicit jit-lock dirty-marking from this function.
+
+If SENTINEL's sub-overlay list is absent (e.g. called on a re-revealed citation
+that was edited), it rebuilds the sub-overlays from scratch first."
+  (let* ((beg (overlay-start sentinel))
+         (end (overlay-end   sentinel)))
     (when (and beg end)
-      (let* ((refs    (org-cite-appear--refs-in-region beg end))
-             (display (when refs
-                        (funcall org-cite-appear-format-function refs)))
-             ;; Build help-echo from raw refs list for tooltip.
-             (echo    (when refs
-                        (mapconcat (lambda (r)
-                                     (concat "@" (car r)
-                                             (when (cdr r)
-                                               (concat " " (cdr r)))))
-                                   refs "; "))))
-        (when display
-          (overlay-put ov 'display   display)
-          (overlay-put ov 'help-echo (or echo "RET/C-c C-c: reveal  mouse-1: edit"))
-          ;; Mark the overlay's line(s) dirty so jit-lock re-justifies them.
-          ;; Expanding to line boundaries gives jit-lock a clean chunk to
-          ;; process; with-silent-modifications suppresses undo and
-          ;; modification hooks so this is invisible to the buffer state.
-          (with-silent-modifications
-            (put-text-property
-             (save-excursion (goto-char beg) (line-beginning-position))
-             (save-excursion (goto-char end) (line-end-position))
-             'fontified nil)))
-        (overlay-put ov org-cite-appear--needs-format-prop nil)))))
+      ;; If subs were lost (e.g. deleted by an edit + rehide cycle), rebuild.
+      (unless (overlay-get sentinel org-cite-appear--subs-prop)
+        (let* ((open-end  (org-cite-appear--find-open-end beg))
+               (close-beg (1- end))
+               (key-spans (when (and open-end (< open-end close-beg))
+                            (org-cite-appear--find-key-spans open-end close-beg)))
+               subs)
+          (when open-end
+            (push (org-cite-appear--make-sub
+                   beg open-end 'open sentinel
+                   (propertize "(" 'face 'org-cite-appear))
+                  subs)
+            (dolist (span key-spans)
+              (let* ((kbeg (car span))
+                     (kend (cdr span))
+                     (key  (buffer-substring-no-properties (1+ kbeg) kend))
+                     (kv   (org-cite-appear--make-sub
+                            kbeg kend 'key sentinel
+                            (org-cite-appear--key-placeholder key))))
+                (overlay-put kv org-cite-appear--key-prop key)
+                (push kv subs)))
+            (push (org-cite-appear--make-sub
+                   close-beg end 'close sentinel
+                   (propertize ")" 'face 'org-cite-appear))
+                  subs)
+            (overlay-put sentinel org-cite-appear--subs-prop (nreverse subs)))))
+      ;; Update each key sub-overlay with the citar-resolved display string.
+      ;; The citar call is wrapped in condition-case: if citar is not ready
+      ;; (e.g. bibliography not yet loaded) or errors for any reason, we
+      ;; leave the existing placeholder display intact and re-queue the
+      ;; sentinel so it is retried on the next idle cycle.
+      (let (echo-parts
+            (citar-error nil))
+        (dolist (sub (overlay-get sentinel org-cite-appear--subs-prop))
+          (when (eq (overlay-get sub org-cite-appear--type-prop) 'key)
+            (let* ((key     (overlay-get sub org-cite-appear--key-prop))
+                   (display (condition-case err
+                                (funcall org-cite-appear-format-key-function key nil)
+                              (error
+                               (setq citar-error err)
+                               nil))))
+              (when display
+                (overlay-put sub 'display display))
+              (push (concat "@" key) echo-parts))))
+        ;; If a citar error occurred, re-queue for retry rather than
+        ;; marking the sentinel as fully formatted.
+        (when citar-error
+          (push sentinel org-cite-appear--pending)
+          (org-cite-appear--schedule-format))
+        ;; Update help-echo on sentinel with resolved key list.
+        (when echo-parts
+          (overlay-put sentinel 'help-echo
+                       (mapconcat #'identity (nreverse echo-parts) "; ")))
+        ;; Only mark fully formatted when citar succeeded.
+        (unless citar-error
+          (overlay-put sentinel org-cite-appear--needs-format-prop nil))))))
 
 (defun org-cite-appear--format-one ()
   "Pop one overlay from the pending queue, format it, schedule the next.
@@ -482,18 +656,12 @@ not abruptly interrupted."
                                  (lambda (ov)
                                    (overlay-get ov org-cite-appear--hidden-prop))
                                  (overlays-in cite-beg cite-end))))
-                  (let ((ov (org-cite-appear--make-overlay cite-beg cite-end)))
+                  (let ((sentinel (org-cite-appear--make-overlay cite-beg cite-end)))
                     (if (and (>= (point) cite-beg) (< (point) cite-end))
                         ;; Point is still inside — reveal silently so the
                         ;; user is not interrupted; rehide fires naturally
                         ;; when they navigate away.
-                        (progn
-                          (overlay-put ov 'display     nil)
-                          (overlay-put ov 'mouse-face  nil)
-                          (overlay-put ov 'keymap      nil)
-                          (setq org-cite-appear--revealed
-                                (list :ov    ov
-                                      :range (cons cite-beg cite-end))))
+                        (org-cite-appear--do-reveal sentinel)
                       (org-cite-appear--schedule-format))))))))))))
 
 
@@ -525,24 +693,29 @@ position is examined."
            (overlays-in beg check-end))))
     (if overlapping
         ;; --- Change directly touched existing citation overlay(s) ------
-        ;; IMPORTANT: exclude the currently revealed overlay.  When the
-        ;; user is actively editing inside a revealed citation its overlay
-        ;; must not be deleted and recreated — that destroys `revealed'
-        ;; state, causes the snapshot range to become stale, and makes
-        ;; post-command-hook immediately re-hide the citation.  The overlay
-        ;; stays in place with display=nil; --do-rehide will reformat it
-        ;; (reading the updated buffer text) when point eventually exits.
-        (let* ((revealed-ov  (and org-cite-appear--revealed
+        ;; Expand any sub-overlays in `overlapping' to their sentinel so the
+        ;; rescan range always covers the full [cite:...] span, not just the
+        ;; sub-span that was physically touched (e.g. the @key region alone).
+        ;;
+        ;; IMPORTANT: exclude the currently revealed sentinel.  When the user
+        ;; is actively editing inside a revealed citation its overlays must
+        ;; not be deleted and recreated — that destroys `revealed' state,
+        ;; causes the snapshot range to become stale, and makes
+        ;; post-command-hook immediately re-hide the citation.  The sentinel
+        ;; stays in place with sub-overlays display=nil; --do-rehide rebuilds
+        ;; them (reading the updated buffer text) when point eventually exits.
+        (let* ((sentinels    (org-cite-appear--sentinels-for-overlays overlapping))
+               (revealed-ov  (and org-cite-appear--revealed
                                   (plist-get org-cite-appear--revealed :ov)))
                (to-rescan    (if revealed-ov
-                                 (delq revealed-ov (copy-sequence overlapping))
-                               overlapping)))
+                                 (delq revealed-ov (copy-sequence sentinels))
+                               sentinels)))
           (when to-rescan
             (let ((scan-beg (apply #'min beg (mapcar #'overlay-start to-rescan)))
                   (scan-end (apply #'max end (mapcar #'overlay-end to-rescan))))
-              (dolist (ov to-rescan)
+              (dolist (sentinel to-rescan)
                 (setq org-cite-appear--pending
-                      (delq ov org-cite-appear--pending)))
+                      (delq sentinel org-cite-appear--pending)))
               (org-cite-appear--scan-and-create scan-beg scan-end)
               (org-cite-appear--schedule-format))))
       ;; --- Change is outside all existing citations -------------------
@@ -567,43 +740,56 @@ position is examined."
 ;;; ----------------------------------------------------------------
 
 (defun org-cite-appear--overlay-at-point ()
-  "Return the org-cite-appear overlay at point, or nil."
-  (cl-find-if (lambda (ov) (overlay-get ov org-cite-appear--hidden-prop))
-              (overlays-at (point))))
+  "Return the org-cite-appear sentinel overlay at point, or nil.
+When point is inside a sub-overlay (open/key/close), follows the
+`org-cite-appear--sentinel' back-pointer to return the sentinel."
+  (let ((ovs (cl-remove-if-not
+              (lambda (ov) (overlay-get ov org-cite-appear--hidden-prop))
+              (overlays-at (point)))))
+    ;; Prefer the sentinel (no back-pointer) over sub-overlays.
+    (or (cl-find-if (lambda (ov)
+                      (not (overlay-get ov org-cite-appear--sentinel-prop)))
+                    ovs)
+        ;; Failing that, follow the back-pointer from any sub-overlay.
+        (when-let ((sub (car ovs)))
+          (overlay-get sub org-cite-appear--sentinel-prop)))))
 
-(defun org-cite-appear--do-reveal (ov)
-  "Reveal the citation covered by OV by removing its display string.
-Positions point at the last character of the citation (just before
-the closing `]') so the user can immediately edit the citation end
-or add a locator without having to navigate there manually."
-  (overlay-put ov 'display     nil)
-  (overlay-put ov 'mouse-face  nil)
-  ;; Remove keymap so RET, C-c C-c etc. fall through to normal Org
-  ;; bindings while the raw markup is visible.  Mouse-1 is handled
-  ;; via post-command-hook and is unaffected by this.
-  (overlay-put ov 'keymap      nil)
-  (let ((beg (overlay-start ov))
-        (end (overlay-end   ov)))
+(defun org-cite-appear--do-reveal (sentinel)
+  "Reveal the citation covered by SENTINEL by removing all sub-overlay displays.
+Clears `display' on every sub-overlay so the raw buffer text shows through.
+Removes keymap from the sentinel so RET/C-c C-c fall through to Org bindings
+while the raw markup is visible.  Positions point just before the closing `]'
+— the natural editing position for appending a locator or key."
+  ;; Clear display on all sub-overlays.
+  (dolist (sub (overlay-get sentinel org-cite-appear--subs-prop))
+    (overlay-put sub 'display nil))
+  ;; Remove keymap/mouse-face from sentinel so normal Org bindings fire.
+  (overlay-put sentinel 'keymap     nil)
+  (overlay-put sentinel 'mouse-face nil)
+  (let ((beg (overlay-start sentinel))
+        (end (overlay-end   sentinel)))
     (setq org-cite-appear--revealed
-          (list :ov ov :range (cons beg end)))
-    ;; Place point just before ] — the natural editing position for
-    ;; appending a locator, adding another key, etc.
+          (list :ov sentinel :range (cons beg end)))
     (goto-char (1- end))))
 
 (defun org-cite-appear--do-rehide ()
   "Re-hide the currently revealed citation.
-Calls `org-cite-appear--do-format' which marks the affected line(s)
-dirty for jit-lock so justify re-stamps with the restored display width."
+Deletes any stale sub-overlays (the user may have edited the citation,
+invalidating key positions), then rebuilds and re-formats them synchronously
+from the current buffer text.  Also marks the containing line(s) dirty for
+jit-lock so face-extra re-stamps passes 1–3 with the restored display widths."
   (when org-cite-appear--revealed
-    (let ((ov (plist-get org-cite-appear--revealed :ov)))
-      (when (and (overlayp ov) (overlay-buffer ov))
-        ;; Reformat from current buffer text (user may have edited it).
-        ;; --do-format also marks the line(s) fontified=nil.
-        (overlay-put ov org-cite-appear--needs-format-prop t)
-        (org-cite-appear--do-format ov)
-        ;; Restore keymap and mouse-face now that citation is folded.
-        (overlay-put ov 'keymap     org-cite-appear--overlay-map)
-        (overlay-put ov 'mouse-face 'highlight)))
+    (let ((sentinel (plist-get org-cite-appear--revealed :ov)))
+      (when (and (overlayp sentinel) (overlay-buffer sentinel))
+        ;; Delete stale sub-overlays and clear the subs list so --do-format
+        ;; rebuilds them from current buffer text (key positions may have shifted).
+        (org-cite-appear--delete-subs sentinel)
+        ;; --do-format rebuilds subs, resolves citar, marks lines fontified=nil.
+        (overlay-put sentinel org-cite-appear--needs-format-prop t)
+        (org-cite-appear--do-format sentinel)
+        ;; Restore keymap and mouse-face now that the citation is folded.
+        (overlay-put sentinel 'keymap     org-cite-appear--overlay-map)
+        (overlay-put sentinel 'mouse-face 'highlight)))
     (setq org-cite-appear--revealed nil)))
 
 ;;;###autoload
@@ -726,37 +912,72 @@ deadline is always earlier than or equal to a freshly scheduled one."
                (mouse-event-p last-command-event)
                (eq (event-basic-type last-command-event) 'mouse-1))
       (let* ((pos (posn-point (event-start last-command-event)))
-             (ov  (when (and pos (number-or-marker-p pos))
-                    (cl-find-if
-                     (lambda (o)
-                       (and (overlay-get o org-cite-appear--hidden-prop)
-                            (overlay-get o 'display)))
-                     (overlays-at pos)))))
-        (when ov
-          (org-cite-appear-edit-in-minibuffer ov))))))
+             ;; The click may land on a sub-overlay (open/key/close) or on
+             ;; the sentinel directly.  Navigate to the sentinel either way.
+             (sentinel
+              (when (and pos (number-or-marker-p pos))
+                (let* ((hit (cl-find-if
+                              (lambda (o)
+                                (and (overlay-get o org-cite-appear--hidden-prop)
+                                     (overlay-get o 'display)))
+                              (overlays-at pos)))
+                       (back (and hit (overlay-get
+                                       hit org-cite-appear--sentinel-prop))))
+                  (or back hit)))))
+        (when sentinel
+          (org-cite-appear-edit-in-minibuffer sentinel))))))
 
 
 ;;; ----------------------------------------------------------------
-;;; Citar activation suppression
+;;; Citation activation suppression (org-cite + citar)
 ;;; ----------------------------------------------------------------
 
-(defun org-cite-appear--suppress-activate (orig citation)
+;; Both `org-cite-activate' (oc.el) and `citar-org-cite-basic-activate'
+;; (citar-org.el) stamp O(citation_length) face/font-lock-face text
+;; properties on every jit-lock cycle.  With the split-overlay design the
+;; raw citation markup is visually replaced by overlays, so those stamps
+;; land on hidden or inline-visible text and are never rendered — but they
+;; do inflate the number of face spans face-extra has to process, turning
+;; an O(1) citation into an O(key_length) one.
+;;
+;; Both are suppressed unconditionally in buffers where this mode is active:
+;; only `font-lock-multiline' is stamped (necessary for jit-lock to treat the
+;; full [cite:...] span as one chunk) and all per-key face work is skipped.
+;;
+;; Advice is installed once at load time (with-eval-after-load), never in
+;; mode enable/disable bodies — removing advice in one buffer would strip it
+;; globally.
+
+(defun org-cite-appear--suppress-org-activate (orig citation)
+  "Skip `org-cite-activate' face work in org-cite-appear-mode buffers.
+ORIG is `org-cite-activate'; CITATION is the org-element citation object."
+  (if (bound-and-true-p org-cite-appear-mode)
+      (pcase-let ((`(,beg . ,end) (org-cite-boundaries citation)))
+        ;; Guard against nil positions: `org-cite-boundaries' can return nil
+        ;; :begin/:end when called on a stale or malformed element, which
+        ;; would cause `wrong-type-argument integer-or-marker-p nil' in
+        ;; `put-text-property'.
+        (when (and (integer-or-marker-p beg) (integer-or-marker-p end))
+          (put-text-property beg end 'font-lock-multiline t)))
+    (funcall orig citation)))
+
+(defun org-cite-appear--suppress-citar-activate (orig citation)
   "Skip citar activation in org-cite-appear-mode buffers if configured.
 ORIG is `citar-org-cite-basic-activate'; CITATION is the org-element."
   (if (and (bound-and-true-p org-cite-appear-mode)
            org-cite-appear-suppress-citar-activation)
-      ;; Still stamp font-lock-multiline so jit-lock handles cite spans
-      ;; correctly; skip all the expensive per-key property work.
       (pcase-let ((`(,beg . ,end) (org-cite-boundaries citation)))
-        (put-text-property beg end 'font-lock-multiline t))
+        (when (and (integer-or-marker-p beg) (integer-or-marker-p end))
+          (put-text-property beg end 'font-lock-multiline t)))
     (funcall orig citation)))
 
-;; Install advice once when citar-org loads; never in mode enable/disable
-;; (to avoid the lifecycle bug where removing advice in one buffer strips
-;; it globally).
+(with-eval-after-load 'oc
+  (advice-add 'org-cite-activate :around
+              #'org-cite-appear--suppress-org-activate))
+
 (with-eval-after-load 'citar-org
   (advice-add 'citar-org-cite-basic-activate :around
-              #'org-cite-appear--suppress-activate))
+              #'org-cite-appear--suppress-citar-activate))
 
 
 ;;; ----------------------------------------------------------------
