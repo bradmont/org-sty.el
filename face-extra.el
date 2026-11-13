@@ -357,7 +357,12 @@ When nil, geometry is settled and the walk may proceed.")
     delete-char                           ; forward delete variant
     org-delete-char                       ; Org's forward delete
     evil-delete-backward-char-and-join    ; Evil normal/insert backspace
-    evil-delete-char)                     ; Evil forward delete
+    evil-delete-char                     ; Evil forward delete
+    evil-org-delete
+    evil-org-delete-char
+    evil-org-delete-backward-char
+    evil-change
+    )
   "Commands treated as active typing for passes 1–2 narrowing and
 `:before-keystroke' dispatch.  During these commands, passes 1–2 are narrowed
 to point's logical line, keeping per-keystroke cost near zero.  All other
