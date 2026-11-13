@@ -104,8 +104,18 @@ column zero and the body text hangs via the wrap-prefix.")
 Set on overlays created by `horizontal-layout--apply-margin-right-pass3'.
 Used by `horizontal-layout-clear' to find and remove these overlays.")
 
+(defface horizontal-layout-margin-face
+  '((t :underline nil :overline nil :strike-through nil :box nil
+       :inverse-video nil))
+  "Face applied to margin spacers produced by `horizontal-layout-mode'.
+Explicitly clears decoration attributes (underline, overline,
+strike-through, box, inverse-video) so that overlay faces from
+flyspell, flycheck, or similar packages do not bleed their decorations
+into the left-margin blank space."
+  :group 'horizontal-layout)
+
 (defun horizontal-layout--compose-prefix (width existing-prefix)
-  "Return a display spec combining WIDTH with EXISTING-PREFIX's :height.
+  "Return a propertized display string for a margin spacer of WIDTH.
 
 WIDTH is the left margin in canonical character widths — a number N
 means N times the width of a space character in the current font.  This
@@ -120,16 +130,22 @@ If EXISTING-PREFIX carries a `:height' component it is preserved in the
 returned spec so that vertical rhythm is not disturbed.  If WIDTH is
 0 or nil, returns nil (no prefix needed).
 
+The spacer is returned as a propertized string carrying both the display
+spec and `horizontal-layout-margin-face', which suppresses underline,
+overline, strike-through and other decorations.  This prevents overlay
+faces from flyspell, flycheck, etc. from bleeding their decorations into
+the blank margin area.
+
 This implements the pass-1/pass-2 composition contract:
   pass 1 writes  (space :width 0  :height (Npx))
-  pass 2 returns (space :width W  :height (Npx))  ; height unchanged"
+  pass 2 returns propertized string with (space :width W  :height (Npx))"
   (when (and (numberp width) (> width 0))
-    (let ((height (and (consp existing-prefix)
-                       (eq (car existing-prefix) 'space)
-                       (plist-get (cdr existing-prefix) :height))))
-      (if height
-          `(space :width ,width :height ,height)
-        `(space :width ,width)))))
+    (let* ((spec0  (horizontal-layout--unwrap-spec existing-prefix))
+           (height (and spec0 (plist-get (cdr spec0) :height)))
+           (spec   (if height
+                       `(space :width ,width :height ,height)
+                     `(space :width ,width))))
+      (propertize " " 'display spec 'face 'horizontal-layout-margin-face))))
 
 (defun horizontal-layout--block-start-p (beg)
   "Return non-nil if BEG is the first content character of a hidden block.
@@ -151,16 +167,28 @@ Detection: the character immediately before BEG is an invisible \\n."
        (eq (char-before beg) ?\n)
        (get-text-property (1- beg) 'invisible)))
 
+(defun horizontal-layout--unwrap-spec (prefix)
+  "Return the `(space ...)' display spec from PREFIX, however it is stored.
+PREFIX may be a raw `(space ...)' list (pass-1 form) or a propertized
+string carrying `display' (pass-2 form).  Returns nil when PREFIX has
+no recognisable space spec."
+  (cond
+   ((and (consp prefix) (eq (car prefix) 'space)) prefix)
+   ((stringp prefix) (get-text-property 0 'display prefix))
+   (t nil)))
+
 (defun horizontal-layout--strip-width (prefix)
   "Return PREFIX with the `:width' component zeroed, or nil.
 
 Used by `horizontal-layout-clear' to restore the pass-1 height-only
 spacer after removing the horizontal offset.  Returns nil if PREFIX
 carries no `:height' (meaning there was no pass-1 spacer to restore)."
-  (and (consp prefix)
-       (eq (car prefix) 'space)
-       (let ((height (plist-get (cdr prefix) :height)))
-         (and height `(space :width 0 :height ,height)))))
+  (let ((spec (horizontal-layout--unwrap-spec prefix)))
+    (and spec
+         (let ((height (plist-get (cdr spec) :height)))
+           (and height
+                (propertize " " 'display `(space :width 0 :height ,height)
+                            'face 'horizontal-layout-margin-face))))))
 
 
 ;;;; ================================================================
@@ -255,8 +283,9 @@ Mode guard enforced by dispatcher via :mode \\='horizontal-layout-mode."
                 (let ((ov (make-overlay beg (1+ beg))))
                   (overlay-put ov horizontal-layout--prop t)
                   (overlay-put ov 'before-string
-                               (propertize " " 'display
-                                           `(space :width ,width)))))
+                               (propertize " "
+                                           'display `(space :width ,width)
+                                           'face 'horizontal-layout-margin-face))))
               ;; Walk from beg+1 (block-start) or beg (regular span).
               (let ((pos (if block-start-p (1+ beg) beg)))
                 (while (< pos end)
@@ -338,18 +367,19 @@ Mode guard enforced by dispatcher via :mode \\='horizontal-layout-mode."
           (let* ((next     (min end (or (next-single-property-change
                                          pos 'wrap-prefix nil end)
                                         end)))
-                 (existing (get-text-property pos 'wrap-prefix))
-                 (cur-w    (or (and (consp existing)
-                                    (eq (car existing) 'space)
+                 (existing (horizontal-layout--unwrap-spec
+                            (get-text-property pos 'wrap-prefix)))
+                 (cur-w    (or (and existing
                                     (plist-get (cdr existing) :width))
                                0))
-                 (height   (and (consp existing)
-                                (eq (car existing) 'space)
+                 (height   (and existing
                                 (plist-get (cdr existing) :height)))
                  (new-w    (+ cur-w value))
-                 (prefix   (if height
+                 (spec     (if height
                                `(space :width ,new-w :height ,height)
-                             `(space :width ,new-w))))
+                             `(space :width ,new-w)))
+                 (prefix   (propertize " " 'display spec
+                                       'face 'horizontal-layout-margin-face)))
             (put-text-property pos next 'wrap-prefix prefix)
             (put-text-property pos next horizontal-layout--hang-prop t)
             (setq pos next)))))))
@@ -429,17 +459,17 @@ Mode guard enforced by dispatcher via :mode \\='horizontal-layout-mode."
                                 (or (next-single-property-change
                                      pos 'line-prefix nil end)
                                     end)))
-                 (existing (get-text-property pos 'line-prefix))
-                 (left     (and (consp existing)
-                                (eq (car existing) 'space)
-                                (plist-get (cdr existing) :width)))
-                 (height   (and (consp existing)
-                                (eq (car existing) 'space)
-                                (plist-get (cdr existing) :height)))
+                 (existing (horizontal-layout--unwrap-spec
+                            (get-text-property pos 'line-prefix)))
+                 (left     (and existing (plist-get (cdr existing) :width)))
+                 (height   (and existing (plist-get (cdr existing) :height)))
                  (combined (+ (or left 0) value))
-                 (prefix   (if height
-                               `(space :width ,combined :height ,height)
-                             `(space :width ,combined))))
+                 (prefix   (propertize " "
+                                       'display (if height
+                                                    `(space :width ,combined
+                                                            :height ,height)
+                                                  `(space :width ,combined))
+                                       'face 'horizontal-layout-margin-face)))
             (put-text-property pos next 'line-prefix  prefix)
             (put-text-property pos next 'wrap-prefix  prefix)
             (put-text-property pos next horizontal-layout--prop t)
@@ -473,10 +503,9 @@ Mode guard enforced by dispatcher via :mode \\='horizontal-layout-mode."
                (lend  (nth 1 span))
                (right (nth 2 span)))
           (when (and (numberp right) (> right 0) (< lbeg lend))
-            (let* ((existing (get-text-property lbeg 'line-prefix))
-                   (height   (and (consp existing)
-                                  (eq (car existing) 'space)
-                                  (plist-get (cdr existing) :height)))
+            (let* ((existing (horizontal-layout--unwrap-spec
+                              (get-text-property lbeg 'line-prefix)))
+                   (height   (and existing (plist-get (cdr existing) :height)))
                    ;; Resolve the configured left-margin value directly from
                    ;; the face cache rather than deriving it from `combined -
                    ;; right'.  The derived approach double-subtracts when
@@ -559,7 +588,8 @@ Mode guard enforced by dispatcher via :mode \\='horizontal-layout-mode."
                          (ov         (make-overlay trail-pos lend)))
                     (overlay-put ov 'after-string
                                  (propertize " "
-                                             'face trail-face
+                                             'face (list trail-face
+                                                         'horizontal-layout-margin-face)
                                              'display `(space :width ,right)))
                     (overlay-put ov horizontal-layout--right-prop t))))))))))
 
@@ -604,10 +634,9 @@ pass 2 is a no-op — correctly leaving `line-prefix' as pass 2 set it."
             (let* ((lbeg       (point))
                    (logical-p  (= lbeg (line-beginning-position)))
                    (pfx-prop   (if logical-p 'line-prefix 'wrap-prefix))
-                   (existing   (get-text-property lbeg pfx-prop))
-                   (height     (and (consp existing)
-                                    (eq (car existing) 'space)
-                                    (plist-get (cdr existing) :height)))
+                   (existing   (horizontal-layout--unwrap-spec
+                                (get-text-property lbeg pfx-prop)))
+                   (height     (and existing (plist-get (cdr existing) :height)))
                    ;; Resolve left and right from the face cache — same
                    ;; raw character-width values pass 2 combined.
                    (f          (or (get-text-property lbeg 'font-lock-face)
@@ -1061,10 +1090,9 @@ is explicitly neutralised before measuring to keep measurements clean."
                                       (goto-char lbeg)
                                       (line-beginning-position))))
              (prefix-prop   (if logical-bol-p 'line-prefix 'wrap-prefix))
-             (existing      (get-text-property lbeg prefix-prop))
-             (height        (and (consp existing)
-                                 (eq (car existing) 'space)
-                                 (plist-get (cdr existing) :height)))
+             (existing      (horizontal-layout--unwrap-spec
+                             (get-text-property lbeg prefix-prop)))
+             (height        (and existing (plist-get (cdr existing) :height)))
              ;; Neutralise any prior alignment stamp before measuring.
              (_ (when (get-text-property lbeg text-align--prop)
                   (if height
