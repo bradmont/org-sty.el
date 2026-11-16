@@ -325,13 +325,13 @@ Overlays that are already sentinels are included as-is."
           (car (split-string raw "[, ]" t)))))))
 
 (defun org-cite-appear--format-ref (key locator)
-  "Format a single KEY + LOCATOR as \"Author,\\N{NO-BREAK SPACE}Year[, locator]\".
-The no-break space between author and year prevents word-wrap from
-splitting the author name from the year on a visual line boundary."
+  "Format a single KEY + LOCATOR as \"Author\\N{NO-BREAK SPACE}Year[, locator]\".
+Chicago author-date style: no comma between author and year; NBSP
+prevents word-wrap from splitting the name from the year."
   (let ((author (org-cite-appear--author-for-key key))
         (year   (org-cite-appear--year-for-key key)))
     (concat (or author key)
-            ",\u00a0"
+            "\u00a0"
             (or year "?")
             (when locator (concat ", " locator)))))
 
