@@ -362,6 +362,7 @@ When nil, geometry is settled and the walk may proceed.")
     evil-org-delete-char
     evil-org-delete-backward-char
     evil-change
+    evil-replace
     )
   "Commands treated as active typing for passes 1–2 narrowing and
 `:before-keystroke' dispatch.  During these commands, passes 1–2 are narrowed
