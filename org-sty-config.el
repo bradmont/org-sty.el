@@ -113,8 +113,9 @@ quote font-lock keyword) are recalculated with the new theme."
          (org-verbatim        . (:inherit (shadow fixed-pitch)))
          ;; Prose blocks: italic.  Background is theme-relative so it is
          ;; set via `org-sty-remap' in :eval below.
-         (org-quote           . (:slant italic))
-         (org-verse           . (:slant italic)))
+         ;(org-quote           . (:slant italic))
+         ;; (org-verse           . (:slant italic))
+         )
         :eval
         ((org-sty-remap
           'org-block
@@ -229,6 +230,22 @@ quote font-lock keyword) are recalculated with the new theme."
                    (flyspell-mode 1)
                    (setq org-pretty-entities t)
                    ;(org-toggle-pretty-entities)
+                   ;; ── Typographic quote chars in emphasis pre/post ─────────
+                   ;; Org's emphasis regexp only allows ASCII pre-characters by
+                   ;; default.  Typographic apostrophes and quotes (e.g. l'Ancien)
+                   ;; must be added explicitly so /italic/ etc. fontify correctly
+                   ;; after them.  org-set-font-lock-defaults re-bakes the
+                   ;; keyword with the updated org-emph-re; font-lock-flush
+                   ;; re-fontifies the buffer.
+                   (let ((pre (car org-emphasis-regexp-components)))
+                     (unless (string-match-p "\u2019" pre)
+                       (setf (car org-emphasis-regexp-components)
+                             (concat pre "\u2018\u2019\u201C\u201D\u00AB\u00BB"))
+                       (org-set-emph-re 'org-emphasis-regexp-components
+                                        org-emphasis-regexp-components)
+                       (org-element-update-syntax)
+                       (org-set-font-lock-defaults)
+                       (font-lock-flush)))
                    (setq-local org-footnote-section "*paragraph*")
                    (setq-local org-footnote-auto-adjust 'renumber))
                )
@@ -247,8 +264,8 @@ quote font-lock keyword) are recalculated with the new theme."
                    ;; entry entirely.  The :variable-spacing-ratio 0 suppressor
                    ;; is installed in :eval (before variable-spacing-mode) to
                    ;; avoid a premature-cache timing bug; it is not repeated here.
-                   (org-quote           . (:slant italic))
-                   (org-verse           . (:slant italic))
+                   ;(org-quote           . (:slant italic))
+                   ;(org-verse           . (:slant italic))
                    ;; ── Text alignment ──────────────────────────────────────
                    ;; :text-align left on headings suppresses justify/center/right
                    ;; inherited from body via the face-extra resolver.
@@ -290,7 +307,8 @@ quote font-lock keyword) are recalculated with the new theme."
                    ;; when horizontal-layout-mode is enabled in :eval above.
                    ;; Placing this in org-sty-default :faces causes
                    ;; org-sty-remap to silently drop the key.
-                   (org-quote . (:slant italic :horizontal-layout-margin-left 4 ;; :horizontal-layout-margin-right 4
+                   (org-quote . (;; :slant italic
+                                 :horizontal-layout-margin-left 4 ;; :horizontal-layout-margin-right 4
                                         ))
                    (org-verse . (:horizontal-layout-margin-left 4 ;; :horizontal-layout-margin-right 4
                                                                 ))
