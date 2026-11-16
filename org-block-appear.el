@@ -115,18 +115,19 @@ BEGIN-POS, or nil.  Searches forward for the first occurrence of
 either #+begin_KEYWORD or #+end_KEYWORD: if #+end_KEYWORD comes first
 it is the match; if another #+begin_KEYWORD comes first, the block is
 unmatched and nil is returned."
-  (save-excursion
-    (goto-char begin-pos)
-    (when (looking-at "^[ \t]*#\\+begin_\\([a-zA-Z_-]+\\)")
-      (let* ((keyword  (downcase (match-string-no-properties 1)))
-             (combined (concat "^[ \t]*#\\+\\(begin\\|end\\)_"
-                               (regexp-quote keyword) "\\b")))
-        (forward-line 1)
-        (when (re-search-forward combined nil t)
-          (let ((hit-begin (string= (downcase (match-string-no-properties 1))
-                                    "begin")))
-            (unless hit-begin
-              (match-beginning 0))))))))
+  (save-match-data
+    (save-excursion
+      (goto-char begin-pos)
+      (when (looking-at "^[ \t]*#\\+begin_\\([a-zA-Z_-]+\\)")
+        (let* ((keyword  (downcase (match-string-no-properties 1)))
+               (combined (concat "^[ \t]*#\\+\\(begin\\|end\\)_"
+                                 (regexp-quote keyword) "\\b")))
+          (forward-line 1)
+          (when (re-search-forward combined nil t)
+            (let ((hit-begin (string= (downcase (match-string-no-properties 1))
+                                      "begin")))
+              (unless hit-begin
+                (match-beginning 0)))))))))
 
 (defun org-block-appear--find-matching-begin (end-pos)
   "Return the buffer position of the #+begin_ line that directly opens
@@ -135,17 +136,18 @@ either #+begin_KEYWORD or #+end_KEYWORD: if #+begin_KEYWORD comes
 first (i.e. is found first searching backwards) it is the match; if
 another #+end_KEYWORD comes first, the block is unmatched and nil is
 returned."
-  (save-excursion
-    (goto-char end-pos)
-    (when (looking-at "^[ \t]*#\\+end_\\([a-zA-Z_-]+\\)")
-      (let* ((keyword  (downcase (match-string-no-properties 1)))
-             (combined (concat "^[ \t]*#\\+\\(begin\\|end\\)_"
-                               (regexp-quote keyword) "\\b")))
-        (when (re-search-backward combined nil t)
-          (let ((hit-begin (string= (downcase (match-string-no-properties 1))
-                                    "begin")))
-            (when hit-begin
-              (match-beginning 0))))))))
+  (save-match-data
+    (save-excursion
+      (goto-char end-pos)
+      (when (looking-at "^[ \t]*#\\+end_\\([a-zA-Z_-]+\\)")
+        (let* ((keyword  (downcase (match-string-no-properties 1)))
+               (combined (concat "^[ \t]*#\\+\\(begin\\|end\\)_"
+                                 (regexp-quote keyword) "\\b")))
+          (when (re-search-backward combined nil t)
+            (let ((hit-begin (string= (downcase (match-string-no-properties 1))
+                                      "begin")))
+              (when hit-begin
+                (match-beginning 0)))))))))
 
 (defun org-block-appear--maybe-hide-begin (limit)
   "Font-lock search function: match #+begin_ lines that have a paired #+end_."
@@ -303,7 +305,7 @@ normally happen for a well-formed block."
                                                  (org-element-property :begin block))
                                              tight-end)
                             :begin-pos bpos
-                            :end-pos   epos))))))))))))
+                            :end-pos   epos))))))))))
 
 ;; ------------------------------------------------------------------
 ;; Minor mode
