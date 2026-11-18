@@ -504,37 +504,77 @@ Possible approaches:
 - **Skip pass-3 flush for lines unchanged since last justify.** DONE via
   content hash — see above.
 
-- **Idle render-ahead window.** An idle timer crawls the viewport frontier
-  and pre-fontifies + pre-stamps content ahead of the visible area so that
-  scrolling into new content is instantaneous rather than requiring a
-  jit-lock fontification cycle.  Also a prerequisite for the pagination
-  height accumulator (Pass 4), which needs reliable cumulative line heights
-  for off-screen content.
+- **~~Idle render-ahead window~~** — DONE.  `face-extra-render-ahead.el`
+  implements `face-extra-render-ahead-mode`, a buffer-local minor mode.  An
+  idle timer (default 0.6 s) finds the first unfontified position past the
+  maximum `window-end` across all live windows on the buffer and calls
+  `jit-lock-fontify-now` on a fixed-size chunk.  This drives the full
+  font-lock + face-extra pipeline (passes 0–3) for that region.  Pass 3
+  (justify/alignment) fires automatically because `face-extra--dispatch-pass3`
+  is registered as a jit-lock function; its typing-command debounce gate
+  checks `(current-idle-time)`, which is non-nil on the idle timer, so it
+  runs in full.  Window-resize staleness is handled by the existing
+  `window-size-change-functions` → `font-lock-flush` path.  The timer
+  re-arms after each chunk until the buffer is fully fontified, then sets an
+  `--exhausted` flag; scroll events clear the flag and re-arm.  Also a
+  prerequisite for Pass 4 (height accumulator), which reads `line-prefix`
+  spacers off-screen.
 
-  **Design:**
-  - Register a function on `jit-lock-after-fontify-buffer` (or use a
-    dedicated idle timer) that, when Emacs has been idle for a short
-    interval (e.g. 0.5 s), identifies the frontier: the first position
-    after `window-end` that has `fontified = nil`.
-  - Call `jit-lock-fontify-now frontier (+ frontier N)` for a fixed N
-    (e.g. 3 × window height in characters).  This drives the full
-    font-lock + face-extra pipeline (passes 0–2) for that region.
-  - Pass-3 (justify) is NOT pre-applied: the idle flush already handles
-    visible content at 0.15 s, and pre-applying justify to off-screen
-    content would waste `window-text-pixel-size` calls whose results
-    become stale the moment the user scrolls (avail might differ for a
-    horizontally-resized window).  Pass-3 fires via the normal jit-lock
-    registered path when the content enters the viewport.
-  - The render-ahead timer should be lower priority than the pass-3 flush
-    (fire at a longer idle delay, e.g. 0.5–1.0 s) so justify on visible
-    content always settles first.
-  - Cancel and reschedule on `window-scroll-functions` so rapid scrolling
-    does not pile up work.
+- **`face-extra-vline-end` — cached visual-line-end function (stashed, needs validation).**
+  `vertical-motion` accounts for ~58% of profiler samples in
+  `text-align--post-command-reflow` and is the dominant cost in every
+  pass-3 walk.  A prototype is stashed as
+  `wip: face-extra-vline-end cache (needs validation)`.
 
-  **Interaction with pagination:** the render-ahead pass populates
-  `line-prefix`/`wrap-prefix` spacers for off-screen content.  The Pass-4
-  height accumulator can then walk the buffer reading these spacers to
-  compute cumulative pixel heights without needing a window.
+  **Design (agreed, partially implemented):**
+  - `defconst face-extra--vline-length-prop` — text property at visual-line
+    BOL encoding: `nil` = never visited; `0` = EOB; `-1` = chain marker
+    (known BOL, no length yet); `N > 0` = line is N chars, valid only when
+    `(lbeg + N)` also carries the property.
+  - `face-extra--vline-length-write (lbeg lend)` (internal) — writes the
+    length at `lbeg`; writes `-1` at `lend` as a chain marker if `lend`
+    carries no property yet.  No range-clearing; chain marker is the
+    staleness signal.
+  - `face-extra-vline-end (lbeg)` (public) — O(1) on cache hit (chain
+    intact); falls back to `vertical-motion` on miss or broken chain, then
+    caches.  Public so pass-3, pass-4, and derived modes can iterate visual
+    lines without duplicating the caching logic.
+  - Walk loop in `face-extra--dispatch-pass3`: replace inline
+    `vertical-motion` with `face-extra-vline-end`; add explicit
+    `(goto-char lend)` to advance the loop (the function uses
+    `save-excursion`); replace `(zerop moved)` EOB guard with
+    `(<= lend lbeg)`.
+  - Cache cleared wholesale by `face-extra--clear-vline-length-cache` on
+    `face-extra-invalidate-cache-functions` (font/scale/resize).
+  - `face-extra--pre-command`: clear the prop at `vline-beg` before each
+    self-insert/delete so walk 1 always recomputes the edited line's length
+    via `vertical-motion`; walks 2–N then hit the fresh cached value.
+
+  **Known issue / why stashed:** the stashed prototype has occasional
+  visible artifacts and a suspected per-keystroke performance regression.
+  The chain-marker staleness check is not fully reliable for all edit
+  patterns (e.g. overflow, evil replace).  The likely source of the perf
+  regression is the `face-extra--pre-command` invalidation added to handle
+  the edited line: it calls `with-silent-modifications` +
+  `remove-text-properties` on `vline-beg` for every self-insert and delete,
+  which fires on nearly every keystroke in a stamped justified paragraph.
+  This should be replaced by a targeted `after-change-functions` hook that
+  removes the prop only at the BOL of actually-modified lines — cheaper and
+  more precise than a blanket pre-command clear.
+
+  **What is needed before landing:**
+  1. **Debug validation pass** — run both the cache path and `vertical-motion`
+     in parallel, assert they agree, and log any discrepancy.  This surfaces
+     the conditions under which the cache goes stale.
+  2. **`after-change-functions` invalidation** — explicitly remove the prop
+     at the BOL of any modified line on every buffer change, rather than
+     relying solely on the chain-marker heuristic and the pre-command clear
+     at `vline-beg`.  With this in place the cache is correct for all edit
+     patterns including overflow and evil replace.
+  3. **`text-align--line-length-prop` retirement** — once
+     `face-extra-vline-end` is validated, `text-align--stamp` should drop
+     its own `text-align--line-length-prop` write and consume
+     `face-extra-vline-end` instead, unifying the two caches.
 
 - **`window-text-pixel-size` cache for text-px.** Cache the whole-line
   text-px measurement keyed by line content hash + face-remapping state.

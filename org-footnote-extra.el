@@ -269,7 +269,7 @@ here as a side effect."
         ;; Skip definition lines: `[' at column 0 is a definition.
         (unless (= mbeg (line-beginning-position))
           ;; Hide [fn:
-          (put-text-property pfx-beg pfx-end 'display "")
+          (put-text-property pfx-beg pfx-end 'invisible t)
           (put-text-property pfx-beg pfx-end org-footnote-extra--ref-prop t)
           ;; Style the label as a superscript.  Use add-face-text-property
           ;; so our face appends to the list rather than replacing it
@@ -279,7 +279,7 @@ here as a side effect."
           (put-text-property lbl-beg lbl-end 'display '(raise 0.3))
           (put-text-property lbl-beg lbl-end org-footnote-extra--ref-prop t)
           ;; Hide ]
-          (put-text-property sfx-beg sfx-end 'display "")
+          (put-text-property sfx-beg sfx-end 'invisible t)
           (put-text-property sfx-beg sfx-end org-footnote-extra--ref-prop t)
           ;; Mark multiline just in case a reference ever spans a line.
           (put-text-property mbeg sfx-end 'font-lock-multiline t)
@@ -299,7 +299,8 @@ be cleaned up naturally on the next refontification."
                                                  nil end)))
           (when (get-text-property pos org-footnote-extra--ref-prop)
             (remove-text-properties pos next
-                                    (list 'display nil
+                                    (list 'invisible nil
+                                          'display nil
                                           org-footnote-extra--ref-prop nil
                                           'font-lock-multiline nil)))
           (setq pos (or next end)))))))
@@ -334,7 +335,7 @@ following `]' in the buffer acts as the label/body separator."
             (sfx-beg (match-beginning 3)) (sfx-end (match-end 3)))
         (when (= mbeg (line-beginning-position))
           ;; Hide [fn: prefix.
-          (put-text-property pfx-beg pfx-end 'display "")
+          (put-text-property pfx-beg pfx-end 'invisible t)
           (put-text-property pfx-beg pfx-end org-footnote-extra--ref-prop t)
           ;; Raise and shrink the label.
           (add-face-text-property lbl-beg lbl-end 'org-footnote-extra-reference)
@@ -367,7 +368,7 @@ following `]' in the buffer acts as the label/body separator."
             (let ((sp-pos sfx-end))
               (when (and (< sp-pos (point-max))
                          (= (char-after sp-pos) ?\s))
-                (put-text-property sp-pos (1+ sp-pos) 'display "")
+                (put-text-property sp-pos (1+ sp-pos) 'invisible t)
                 (put-text-property sp-pos (1+ sp-pos)
                                    org-footnote-extra--ref-prop t))))
           (throw 'found t))))
@@ -518,10 +519,127 @@ label.  The underlying text is unchanged."
       (progn
         (advice-add 'org-footnote-create-definition :around
                     #'org-footnote-extra--around-create-definition)
+        (advice-add 'kill-ring-save :around
+                    #'org-footnote-extra--kill-ring-save-advice)
+        (advice-add 'kill-region :around
+                    #'org-footnote-extra--kill-region-advice)
         (org-footnote-extra--install-styling))
     (advice-remove 'org-footnote-create-definition
                    #'org-footnote-extra--around-create-definition)
+    (advice-remove 'kill-ring-save
+                   #'org-footnote-extra--kill-ring-save-advice)
+    (advice-remove 'kill-region
+                   #'org-footnote-extra--kill-region-advice)
     (org-footnote-extra--uninstall-styling)))
+
+;;;; ----------------------------------------------------------------
+;;;; Copy / cut with footnotes
+;;;; ----------------------------------------------------------------
+
+(defun org-footnote-extra--refs-in-string (text)
+  "Return a list of unique footnote labels referenced in TEXT.
+Only named references `[fn:KEY]' are collected; anonymous inline
+footnotes `[fn::]' and definition lines (BOL `[fn:') are ignored."
+  (let (labels)
+    (with-temp-buffer
+      (insert text)
+      (goto-char (point-min))
+      (while (re-search-forward "\\[fn:\\([-_[:word:]]+\\)\\]" nil t)
+        (let ((label (match-string 1)))
+          ;; Skip definitions (match beginning at column 0).
+          (unless (= (match-beginning 0) (line-beginning-position))
+            (cl-pushnew label labels :test #'equal)))))
+    (nreverse labels)))
+
+(defun org-footnote-extra--ref-count-in-buffer (label)
+  "Count the number of non-definition references to LABEL in the buffer.
+Searches the whole buffer, ignoring narrowing."
+  (org-with-wide-buffer
+   (goto-char (point-min))
+   (let ((re (format "\\[fn:%s\\]" (regexp-quote label)))
+         (count 0))
+     (while (re-search-forward re nil t)
+       ;; Skip definition lines (BOL).
+       (unless (= (match-beginning 0) (line-beginning-position))
+         (cl-incf count)))
+     count)))
+
+(defun org-footnote-extra--splice-definitions (text)
+  "Replace named footnote references in TEXT with inline definitions.
+For each `[fn:KEY]' reference found in TEXT, looks up the definition of
+KEY in the current buffer (using `org-footnote-get-definition') and
+rewrites the reference as `[fn:: DEFINITION-TEXT]'.
+
+Returns the transformed string.  References whose definitions cannot be
+found in the buffer are left as-is (the reference is not converted)."
+  (let ((labels (org-footnote-extra--refs-in-string text)))
+    (dolist (label labels)
+      (let* ((def-info (org-footnote-get-definition label))
+             (def-text (nth 3 def-info)))
+        (when def-text
+          (setq text
+                (replace-regexp-in-string
+                 (format "\\[fn:%s\\]" (regexp-quote label))
+                 (format "[fn:: %s]" def-text)
+                 text
+                 nil   ; do not use regexp
+                 t))))) ; literal replacement
+    text))
+
+(defun org-footnote-extra--delete-orphaned-definitions (labels-before-cut beg end)
+  "Delete definitions whose sole reference was in the just-cut region.
+LABELS-BEFORE-CUT is the list of labels that were referenced in the cut
+region.  BEG and END delimit the region that has already been removed
+from the buffer (used only for documentation; the region is already gone).
+
+For each label in LABELS-BEFORE-CUT, counts remaining references in the
+buffer.  If none remain, deletes the definition via
+`org-footnote-delete-definitions'."
+  (ignore beg end) ; region already removed; kept for call-site clarity
+  (dolist (label labels-before-cut)
+    (when (zerop (org-footnote-extra--ref-count-in-buffer label))
+      (org-footnote-delete-definitions label))))
+
+(defun org-footnote-extra--kill-ring-save-advice (orig-fn beg end &rest args)
+  "Advice for `kill-ring-save': splice footnote definitions into kill text.
+When `org-footnote-extra-mode' is active and the buffer is in Org mode,
+replaces named `[fn:KEY]' references in the copied text with their
+inline `[fn:: DEFINITION]' equivalents so the definition travels with
+the text into the kill ring.  The buffer is not modified."
+  (if (and org-footnote-extra-mode (derived-mode-p 'org-mode))
+      (let ((new-text (org-footnote-extra--splice-definitions
+                       (buffer-substring-no-properties beg end))))
+        ;; Call orig first so region deactivation and the echo-area
+        ;; message happen normally; then replace its kill-ring entry.
+        (apply orig-fn beg end args)
+        (when (and kill-ring new-text)
+          (setcar kill-ring new-text)))
+    (apply orig-fn beg end args)))
+
+(defun org-footnote-extra--kill-region-advice (orig-fn beg end &rest args)
+  "Advice for `kill-region': splice footnote definitions, then tidy source.
+When `org-footnote-extra-mode' is active and the buffer is in Org mode:
+1. Collects labels referenced in BEG..END before deletion.
+2. Transforms references to inline definitions in the kill-ring text.
+3. Calls the original `kill-region' to perform the actual deletion.
+4. Deletes the definition block for any label that now has zero remaining
+   references in the source buffer."
+  (if (and org-footnote-extra-mode (derived-mode-p 'org-mode))
+      (let* ((text     (buffer-substring-no-properties beg end))
+             (labels   (org-footnote-extra--refs-in-string text))
+             (new-text (org-footnote-extra--splice-definitions text)))
+        ;; Replace what goes into the kill ring with the spliced version.
+        ;; We do this by pre-loading the kill ring entry, then calling
+        ;; orig with a read-only region trick — but the simplest approach
+        ;; is to call orig (which kills the region), then replace the car
+        ;; of kill-ring.
+        (apply orig-fn beg end args)
+        ;; Splice definitions into the just-added kill-ring entry.
+        (when (and kill-ring new-text (not (equal (car kill-ring) new-text)))
+          (setcar kill-ring new-text))
+        ;; Remove definitions whose only reference was in the cut region.
+        (org-footnote-extra--delete-orphaned-definitions labels beg end))
+    (apply orig-fn beg end args)))
 
 ;;;; ----------------------------------------------------------------
 ;;;; Sort and migration
@@ -615,9 +733,64 @@ For a full inline-to-paragraph migration, use `org-footnote-extra-migrate'."
                           (1- scan-from)
                         scan-from)))
                 (org-footnote-extra--sort-insertion-point scan-from insert-before)
-                (insert (or (cdr (assoc label definitions))
-                            (format "[fn:%s] DEFINITION NOT FOUND." label))
-                        "\n"))))))))))
+                (let ((def-text (or (cdr (assoc label definitions))
+                                    (format "[fn:%s] DEFINITION NOT FOUND." label))))
+                  (insert def-text "\n\n\n")
+                  ;; Collapse any run of 4+ newlines introduced by inserting
+                  ;; "\n\n\n" immediately before an existing blank line.
+                  ;; Preserve exactly \n\n\n (two blank lines) after this
+                  ;; definition so Org's element parser sees its separator
+                  ;; `^([ \t]*\n){2,}' and does not absorb the following
+                  ;; paragraph into the footnote body.
+                  (save-excursion
+                    (backward-char (+ (length def-text) 3))
+                    (while (re-search-forward "\n\n\n\n+" nil t)
+                      (replace-match "\n\n\n")))))))))))))
+
+;;;###autoload
+(defun org-footnote-extra--fix-normalize-newlines ()
+  "Ensure every footnote definition block ends with two blank lines.
+
+Org's element parser (`org-element--footnote-separator') terminates a
+footnote definition at two or more consecutive blank lines, i.e. the
+regexp `^\\([ \t]*\\n\\)\\{2,\\}'.  A single blank line is NOT a
+separator — the following paragraph is absorbed into the footnote body
+on export.
+
+This function walks the buffer finding each definition block's terminal
+line (the last `[fn:]' line before a non-definition continuation) and
+ensures exactly two blank lines follow it.  Does NOT insert blank lines
+between consecutive `[fn:]' definitions — those terminate each other
+via the `^\\[fn:' branch of the separator regexp.  Collapses any
+accidental runs of 4+ newlines back down to three."
+  (org-with-wide-buffer
+   (goto-char (point-min))
+   (while (re-search-forward "^\\[fn:[-_[:word:]]+\\]" nil t)
+     ;; Advance past this definition's body (continuation lines that are
+     ;; non-blank, not a new [fn:], and not a heading).
+     (while (and (not (eobp))
+                 (progn (forward-line 1)
+                        (not (or (looking-at "^[ \t]*$")
+                                 (looking-at "^\\[fn:")
+                                 (looking-at "^\\*")
+                                 (eobp))))))
+     ;; Point is now on: blank line, next [fn:] def, heading, or EOB.
+     ;; Only act at a real non-def continuation — headings and paragraphs.
+     ;; Skip if we're at another [fn:] (same block, no separator needed).
+     (unless (or (eobp) (looking-at "^\\[fn:"))
+       (cond
+        ;; Exactly one blank line present — need a second one.
+        ((and (looking-at "^[ \t]*$")
+              (save-excursion (forward-line 1)
+                              (not (looking-at "^[ \t]*$"))))
+         (insert "\n"))
+        ;; No blank line at all (heading or paragraph immediately follows).
+        ((not (looking-at "^[ \t]*$"))
+         (insert "\n\n")))))
+   ;; Collapse accidental runs of 4+ newlines back to three.
+   (goto-char (point-min))
+   (while (re-search-forward "\n\n\n\n+" nil t)
+     (replace-match "\n\n\n"))))
 
 ;;;###autoload
 (defun org-footnote-extra-migrate ()
@@ -627,7 +800,16 @@ Runs `org-footnote-normalize' with standard \"Footnotes\" section
 placement to assign sequential [fn:N] labels and extract all inline
 `[fn::...]' and `[fn:LABEL:...]' definitions, then runs
 `org-footnote-extra-sort' to move each definition to immediately after
-the paragraph containing its reference."
+the paragraph containing its reference.
+
+Note: `org-footnote-normalize' inserts each definition with only a
+single trailing newline, which causes Org's exporter to absorb the
+following paragraph into the footnote body.  `org-footnote-extra-sort'
+inserts with double newlines and therefore corrects this; the normalize
+step's output is thrown away by sort (it deletes the temporary Footnotes
+section before reinserting).  `org-footnote-extra--fix-normalize-newlines'
+is called defensively to guard against any edge case where sort does not
+fully cover the normalize output."
   (interactive)
   (message "org-footnote-extra: normalizing footnotes…")
   ;; Normalize into a temporary Footnotes section regardless of the
@@ -635,6 +817,8 @@ the paragraph containing its reference."
   (let ((org-footnote-section "Footnotes"))
     (org-footnote-normalize))
   (org-footnote-extra-sort)
+  ;; Guard: ensure every definition block ends with a blank line.
+  (org-footnote-extra--fix-normalize-newlines)
   (message "org-footnote-extra: done."))
 
 (provide 'org-footnote-extra)
