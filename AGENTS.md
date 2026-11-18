@@ -524,7 +524,8 @@ Possible approaches:
   `vertical-motion` accounts for ~58% of profiler samples in
   `text-align--post-command-reflow` and is the dominant cost in every
   pass-3 walk.  A prototype is stashed as
-  `wip: face-extra-vline-end cache (needs validation)`.
+  `wip: face-extra-vline-end cache (needs validation)` on the
+  `pagebreak-test` branch.
 
   **Design (agreed, partially implemented):**
   - `defconst face-extra--vline-length-prop` — text property at visual-line
