@@ -395,28 +395,59 @@ which then propagates `text-align`, `variable-spacing-ratio`, and any other
 `body`-inherited property to that position.  The fix is to add the face
 to the appropriate list.
 
-**Mid-paragraph spacing goes crazy** (UNFIXED — ⚑ HIGH PRIORITY, root cause updated):
+**Mid-paragraph spacing goes crazy** (UNFIXED — ⚑ HIGH PRIORITY):
 When editing in the middle of a paragraph (not on the final line), spacing
 stamps from `variable-spacing-mode` become erratic — line spacing gets very
 large or inconsistent.
 
-**Root cause is now understood and more urgent.**  The logical-line narrowing
-in `face-extra--dispatch` (passes 1–2) only re-stamps the current logical
-line during typing commands.  Before the `font-lock-extra-managed-props` fix,
-this was benign: other lines in the paragraph quietly retained their existing
-stamps.  After that fix, `font-lock-unfontify-region` clears `line-prefix`,
-`wrap-prefix`, and sentinels for the **full** font-lock chunk (typically the
-full Org paragraph element) before our `:after` advice fires — but the
-narrowing means only the current line is re-stamped.  All other lines in the
-paragraph have cleared stamps until the next full (non-typing) fontification.
+**Root cause:** the logical-line narrowing in `face-extra--dispatch` (passes
+1–2) only re-stamps the current logical line during typing commands.  All
+other lines in the paragraph chunk are not re-stamped on the typing path.
+With `font-lock-extra-managed-props` removed (see below), those other lines
+retain their existing stamps undisturbed — which is the correct behaviour —
+but the narrowing still means those lines may not get refreshed when their
+content changes via, e.g., a paragraph reflow triggered by the current edit.
 
 **Fix:** remove the logical-line narrowing from `face-extra--dispatch`.  The
-comment in the code already anticipates this removal; the
-`font-lock-extra-managed-props` change is effectively the trigger.  The full
-walk is fast enough without narrowing because Org's paragraph fontification
-produces a small number of face spans.  After removal, update ARCHITECTURE.org
-§2.4 to remove the mention of narrowing, and remove `face-extra--typing-commands`
+comment in the code already anticipates this removal.  The full walk is fast
+enough without narrowing because Org's paragraph fontification produces a
+small number of face spans.  After removal, update ARCHITECTURE.org §2.4 to
+remove the mention of narrowing, and remove `face-extra--typing-commands`
 from the public API if it is no longer used.
+
+**`font-lock-extra-managed-props` prefix stripping — justify overflow** (FIXED):
+`line-prefix`, `wrap-prefix`, and their marker props were listed in
+`font-lock-extra-managed-props`.  Font-lock stripped them from the entire
+jit-lock chunk before matchers ran.  During typing, passes 1–2 narrowed to
+point's logical line, so only that line had its prefix re-added; the rest of
+the paragraph chunk was left without `line-prefix`/`wrap-prefix` when pass 3
+fired at idle.  Pass 3 then measured `text-px` without the prefix contribution,
+treated the missing prefix width as free slack, over-distributed it into
+interword spaces, and caused line-wrap shifts.
+
+**Fix:** removed all four props from `font-lock-extra-managed-props`.
+Cleanup is handled by `horizontal-layout-clear`, called at the top of
+`--apply-margin-left` before re-stamping, using the persistent marker props
+to find stamped positions.
+
+**Known remaining edge case:** if a span transitions from a margin face to a
+no-margin face (so `--apply-margin-left` never fires for it), stale stamps
+linger until the mode is toggled.  The `:clear` callbacks are still no-ops.
+A future dispatcher improvement — checking for the marker prop on spans whose
+face no longer carries the synthetic property — will handle this cleanly.
+
+**`--apply-margin-right-pass3` hang-stripping — continuation line overflow** (FIXED):
+Step 1 of `--apply-margin-right-pass3` restored `wrap-prefix` to
+`(space :width left)` for all continuation lines, discarding the
+hanging-indent component added by `horizontal-layout-hanging-wrap`.
+Every pass-3 run therefore clobbered the hang; `text-align--stamp` measured
+`text-px` without it, treated the hang width as available slack, and
+over-distributed into spaces — causing overflow on footnote definition
+continuation lines and any other hanging-indent element.
+
+**Fix:** step 1 now resolves `horizontal-layout-hanging-wrap` from the face
+(same `cl-some`/`face-extra--resolve-property` pattern used for `left`) and
+restores `wrap-prefix` to `(space :width left+hang)` for continuation lines.
 
 **Right-margin measurement in quote/verse blocks** (UNFIXED):
 `window-text-pixel-size` for `text-px` includes the after-string overlay
@@ -424,6 +455,24 @@ from the right-margin stamp at `(1- lend)`, inflating the measurement and
 making slack negative (justify thinks the line overflows). The right margin
 was removed from `org-quote`/`org-verse` as a workaround. The fix requires
 measuring text-px BEFORE applying or excluding the right-margin after-string.
+
+**Justify stamps cause one-word overflow (CONFIRMED, unfix'd)**:
+`text-align--stamp` occasionally computes space widths that make the
+stamped line fractionally too wide, pushing the last word onto the next
+visual line.  Confirmed via `face-extra-vline-debug-mode`: the unstamped
+line wraps at position N (cached value); with stamps applied, `vertical-motion`
+returns N-word (one word earlier); toggling `text-align-mode` off restores
+the wrap to N, matching the cache.  Behaviour is self-correcting after one
+toggle cycle, suggesting `window-text-pixel-size` returns a slightly
+different value on the first call to a freshly-fontified line vs subsequent
+calls once display has settled.
+
+Likely fix: subtract 1 px from `available_px` before distributing slack
+(`available_px - text_px - 1`) so stamps never reach exactly the wrap
+threshold.  This makes lines 1 px short of flush-right, which is visually
+imperceptible.  Deeper fix: ensure stamps are only computed after display
+has fully settled (the idle-flush path is supposed to guarantee this —
+investigate why the first-pass measurement differs).
 
 **Right-margin double-subtract** (UNFIXED):
 Intermittent: pass-3 re-fires on positions it already restored, causing

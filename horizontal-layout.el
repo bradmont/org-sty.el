@@ -527,19 +527,36 @@ Mode guard enforced by dispatcher via :mode \\='horizontal-layout-mode."
                                              fa 'horizontal-layout-margin-left))
                                           faces)
                                  0)))
-              ;; Step 1: restore the firing prefix to left-only.
+              ;; Step 1: restore the firing prefix to left-only (margin-right
+              ;; held separately in the after-string overlay stamped in step 2).
               ;; line-prefix fires at logical BOL; wrap-prefix fires at
-              ;; continuation visual-line starts.  Restore whichever
-              ;; one actually fires for this visual line.
+              ;; continuation visual-line starts.
+              ;;
+              ;; For wrap-prefix (continuation lines) we must also include any
+              ;; hanging-wrap indent.  horizontal-layout-hanging-wrap widens
+              ;; wrap-prefix to left+hang; restoring to just `left' erases the
+              ;; hang.  text-align--stamp then measures text-px WITHOUT the hang
+              ;; contribution, treats that width as available slack, and
+              ;; over-distributes it into interword spaces — causing line-wrap
+              ;; shifts on hanging-indent elements (footnote definitions, etc.).
               (let* ((logical-bol-p (= lbeg (save-excursion
                                               (goto-char lbeg)
                                               (line-beginning-position))))
                      (prefix-prop   (if logical-bol-p
                                         'line-prefix
                                       'wrap-prefix))
+                     (hang          (if logical-bol-p
+                                        0
+                                      (or (cl-some
+                                           (lambda (fa)
+                                             (face-extra--resolve-property
+                                              fa 'horizontal-layout-hanging-wrap))
+                                           faces)
+                                          0)))
+                     (restore-w     (+ left hang))
                      (restored      (if height
-                                        `(space :width ,left :height ,height)
-                                      `(space :width ,left))))
+                                        `(space :width ,restore-w :height ,height)
+                                      `(space :width ,restore-w))))
                 (put-text-property lbeg (1+ lbeg) prefix-prop restored))
               ;; Clear any stale right-margin overlay for this visual line.
               (dolist (ov (overlays-in lbeg lend))
@@ -682,15 +699,6 @@ owns pass 3 (right-margin expansion).  Both are managed here."
   (if horizontal-layout-mode
       (progn
         (face-extra-mode-require)
-        ;; Tell font-lock to clear our display text properties on every
-        ;; unfontify-region call — same mechanism as variable-spacing-mode.
-        ;; cl-pushnew is idempotent; if variable-spacing-mode enabled first,
-        ;; line-prefix/wrap-prefix are already present and the pushes are no-ops.
-        (make-local-variable 'font-lock-extra-managed-props)
-        (cl-pushnew 'line-prefix font-lock-extra-managed-props)
-        (cl-pushnew 'wrap-prefix font-lock-extra-managed-props)
-        (cl-pushnew horizontal-layout--prop font-lock-extra-managed-props)
-        (cl-pushnew horizontal-layout--hang-prop font-lock-extra-managed-props)
         (face-extra--invalidate-cache)
         (font-lock-flush))
     (face-extra-mode-release)
@@ -798,18 +806,23 @@ a warm ring; consumed by `text-align--post-command-reverse-ring-walk'.")
 
 (defun text-align--natural-space-px (win pos avail)
   "Return the natural pixel width of the space character at POS in WIN.
-Uses `text-align--char-width-cache' keyed by (face . ?\\s); on a miss,
-measures via `window-text-pixel-size' and caches the result."
+Uses `text-align--char-width-cache' keyed by ((face . ?\\s) . display); on a
+miss, measures via `window-text-pixel-size' and caches the result.
+Returns nil without measuring or caching when the character at POS is
+invisible — it has zero visual width and caching 0 would corrupt the entry
+for the same face key on visible lines."
   (let* ((face  (or (get-text-property pos 'font-lock-face)
                     (get-text-property pos 'face)))
-         (key   (cons face ?\s))
+         (disp  (get-text-property pos 'display))
+         (key   (cons (cons face ?\s) disp))
          (cache (or text-align--char-width-cache
                     (setq text-align--char-width-cache
                           (make-hash-table :test #'equal)))))
-    (or (gethash key cache)
-        (let ((w (car (window-text-pixel-size win pos (1+ pos) (* 2 avail)))))
-          (puthash key w cache)
-          w))))
+    (and (not (get-text-property pos 'invisible))
+         (or (gethash key cache)
+             (let ((w (car (window-text-pixel-size win pos (1+ pos) (* 2 avail)))))
+               (puthash key w cache)
+               w)))))
 
 (defun text-align--measure-chars-px (beg end)
   "Return the sum of cached natural pixel widths for characters in [BEG, END).
@@ -832,7 +845,8 @@ the underflow guard conservatively falls back to a full reflow."
         (let* ((face    (or (get-text-property pos 'font-lock-face)
                             (get-text-property pos 'face)))
                (ch      (char-after pos))
-               (cached  (and ch (gethash (cons face ch)
+               (cached  (and ch (gethash (cons (cons face ch)
+                                               (get-text-property pos 'display))
                                          text-align--char-width-cache))))
           (when cached
             (setq total (+ total cached))))
@@ -1195,12 +1209,13 @@ is explicitly neutralised before measuring to keep measurements clean."
                 (let ((spaces nil)
                       (pos    lbeg))
                   (while (< pos (1- lend))
-                    (when (and (= (char-after pos) ?\s)
-                               (not (get-text-property pos 'display))
-                               (not (cl-some
-                                     (lambda (ov) (overlay-get ov 'display))
-                                     (overlays-at pos))))
-                      (push pos spaces))
+                    (unless (get-text-property pos 'invisible)
+                      (when (and (= (char-after pos) ?\s)
+                                 (not (get-text-property pos 'display))
+                                 (not (cl-some
+                                       (lambda (ov) (overlay-get ov 'display))
+                                       (overlays-at pos))))
+                        (push pos spaces)))
                     (setq pos (1+ pos)))
                   ;; Trim any trailing spaces that are not followed by a
                   ;; non-space character before (1- lend).  These are
@@ -1244,6 +1259,11 @@ is explicitly neutralised before measuring to keep measurements clean."
                                      (>= face-extra--vline-beg lbeg)
                                      (<  face-extra--vline-beg lend)))
                                (ring-entries nil))
+                          ;; Skip distribution if natural-px is nil or 0:
+                          ;; text-align--natural-space-px returns nil when the
+                          ;; sample space is invisible; with no valid base width
+                          ;; stamps would collapse every space to extra px only.
+                          (when (and natural-px (> natural-px 0))
                           ;; Distribute: first `remainder' spaces get
                           ;; base-extra+1 px, the rest get base-extra
                           ;; (Bresenham — every slack pixel is used).
@@ -1275,7 +1295,7 @@ is explicitly neutralised before measuring to keep measurements clean."
                                   ;; Cursor starts at the last long space
                                   ;; (index remainder-1), where remainder
                                   ;; is the number of +1 spaces.
-                                  text-align--ring-cursor-idx (max 0 (1- (max remainder 1)))))))))))))))))))))  ; closes unless
+                                  text-align--ring-cursor-idx (max 0 (1- (max remainder 1))))))))))))))))))))))  ; closes unless + when natural-px
 
 ;;;; ================================================================
 ;;;; Section 6b — justify debug mode
@@ -1304,11 +1324,13 @@ Fires only when point is at visual-line beginning position."
           (let ((spaces nil)
                 (pos    lbeg))
             (while (< pos (1- lend))
-              (when (and (= (char-after pos) ?\s)
-                         (not (cl-some
-                               (lambda (ov) (overlay-get ov 'display))
-                               (overlays-at pos))))
-                (push pos spaces))
+              (unless (get-text-property pos 'invisible)
+                (when (and (= (char-after pos) ?\s)
+                           (not (get-text-property pos 'display))
+                           (not (cl-some
+                                 (lambda (ov) (overlay-get ov 'display))
+                                 (overlays-at pos))))
+                  (push pos spaces)))
               (setq pos (1+ pos)))
             (let ((ordered (nreverse spaces)))
               (while (and ordered
@@ -1514,7 +1536,7 @@ condition cannot be satisfied — ensures stamps are never left stale."
                 (let* ((sp  (marker-position (caar text-align--space-ring)))
                        (f   (and sp (or (get-text-property sp 'font-lock-face)
                                         (get-text-property sp 'face)))))
-                  (gethash (cons f ?\s) text-align--char-width-cache)))))
+                  (gethash (cons (cons f ?\s) nil) text-align--char-width-cache)))))
         (when text-align--debug-delete
           (message "jd del-post: char-px=%s new-natural=%s natural-space-px=%s"
                    char-px new-natural natural-space-px))
@@ -1616,12 +1638,14 @@ Removes itself, then looks up the just-typed character's pixel width
                (cache    (or text-align--char-width-cache
                              (setq text-align--char-width-cache
                                    (make-hash-table :test #'equal))))
-               (key      (cons face char-code))
+               (key      (cons (cons face char-code)
+                              (get-text-property pos 'display)))
                (char-px  (or (gethash key cache)
-                             (let ((w (car (window-text-pixel-size
-                                            win pos (1+ pos) (* 2 avail)))))
-                               (puthash key w cache)
-                               w)))
+                             (and (not (get-text-property pos 'invisible))
+                                  (let ((w (car (window-text-pixel-size
+                                                 win pos (1+ pos) (* 2 avail)))))
+                                    (puthash key w cache)
+                                    w))))
                (new-natural (+ text-align--line-natural-px char-px)))
           (if (> new-natural text-align--line-zone-px)
               ;; Overflow: invalidate ring, clear next line, call reflow.
@@ -1651,7 +1675,8 @@ Removes itself, then looks up the just-typed character's pixel width
                      (let* ((sp  (marker-position (caar text-align--space-ring)))
                             (f   (and sp (or (get-text-property sp 'font-lock-face)
                                              (get-text-property sp 'face)))))
-                       (and f (gethash (cons f ?\s) text-align--char-width-cache))))))
+                       (and f (gethash (cons (cons f ?\s) nil)
+                                       text-align--char-width-cache))))))
               (when natural-space-px
                 (text-align--ring-walk char-px natural-space-px)))))))))
 
@@ -1686,10 +1711,10 @@ For self-inserting commands:
                           (let* ((face (or (get-text-property (point) 'font-lock-face)
                                            (get-text-property (point) 'face)))
                                  (cache text-align--char-width-cache)
-                                 (exact (gethash (cons face last-command-event) cache)))
+                                 (exact (gethash (cons (cons face last-command-event) nil) cache)))
                             (or exact
-                                (gethash (cons face ?W) cache)
-                                (let ((sp (gethash (cons face ?\s) cache)))
+                                (gethash (cons (cons face ?W) nil) cache)
+                                (let ((sp (gethash (cons (cons face ?\s) nil) cache)))
                                   (and sp (* 1.5 sp)))))))
            (overflow (and char-px
                           (> (+ text-align--line-natural-px char-px)
@@ -1789,10 +1814,13 @@ For self-inserting commands:
            (cache    (or text-align--char-width-cache
                          (setq text-align--char-width-cache
                                (make-hash-table :test #'equal))))
-           (key      (and del-char (cons face del-char)))
+           (key      (and del-char
+                          (cons (cons face del-char)
+                                (get-text-property del-pos 'display))))
            (char-px  (and del-char
                           (or (gethash key cache)
                               (and win avail
+                                   (not (get-text-property del-pos 'invisible))
                                    (let ((w (car (window-text-pixel-size
                                                    win del-pos (1+ del-pos)
                                                    (* 2 avail)))))
@@ -1817,11 +1845,12 @@ For self-inserting commands:
                                          (caar text-align--space-ring))))
                                 (and sp
                                      (gethash
-                                      (cons (or (get-text-property
-                                                 sp 'font-lock-face)
-                                                (get-text-property
-                                                 sp 'face))
-                                            ?\s)
+                                      (cons (cons (or (get-text-property
+                                                       sp 'font-lock-face)
+                                                      (get-text-property
+                                                       sp 'face))
+                                                  ?\s)
+                                            nil)
                                       text-align--char-width-cache)))))
            (new-slack    (and ring-warm char-px avail
                               (- avail (- text-align--line-natural-px char-px))))
