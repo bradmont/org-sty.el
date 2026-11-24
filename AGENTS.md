@@ -548,6 +548,34 @@ Possible approaches:
      hook that fires after `org-cite-appear` finishes, so the measurement
      sees the final rendered state.
 
+### Known remaining live-justify issues
+
+**Pre-command overflow heuristic is now vestigial (not yet removed):**
+`text-align--pre-command-justify` falls back to `?W` width then
+`1.5 × space-width` on a cache miss when predicting whether the
+about-to-be-typed character will overflow the line.  With the
+`((face . char) . display)` cache key scheme now in place the cache warms
+up within the first few keystrokes and the heuristic branches become dead
+code for the rest of the session.  On cache-miss paths the heuristic can
+over-estimate (narrow chars like `i`, `.`) and trigger a spurious cascade
+reflow, or under-estimate and miss a cascade.  Removal: on a cache miss,
+skip the pre-command check entirely and let the post-command ring-walk do
+the exact measurement after insertion.  The only regression is a possible
+one-frame visual artifact on the very first occurrence of each character
+in a face — imperceptible in practice.
+
+**Cascade detection drifts with a warm cache:**
+`text-align--line-natural-px` is tracked cumulatively (`+= char-px` per
+keystroke).  `char-px` comes from the cache — measured once, reused.
+Actual rendered character width varies slightly per-position due to
+kerning, sub-pixel hinting, and ligatures.  Over several keystrokes these
+deltas accumulate, shifting the cascade threshold by a few pixels.  The
+cascade fires one keystroke late or early, leaving downstream lines with
+stale stamps until the next idle flush.  The idle flush resets everything
+from a fresh `window-text-pixel-size` measurement.  Fix: periodically
+re-sync `line-natural-px` by re-measuring the actual line width, or accept
+the current behaviour (corrects on idle pause) and reduce flush delay.
+
 ### Potential next optimisations
 
 - **Skip pass-3 flush for lines unchanged since last justify.** DONE via

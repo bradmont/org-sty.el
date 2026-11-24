@@ -1104,6 +1104,38 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
       (setq beg (min beg (car face-extra--pass3-pending))
             end (max end (cdr face-extra--pass3-pending)))
       (setq face-extra--pass3-pending nil))
+    ;; Multi-window guard: skip the pass-3 walk when the buffer is visible
+    ;; in more than one window and the selected window is not the widest.
+    ;; `vertical-motion' and `window-body-width' use the selected window's
+    ;; geometry; a narrow side window temporarily showing this buffer (e.g.
+    ;; ilist-plus before it installs its own buffer) would compute wrong
+    ;; avail and lend values, producing justify stamps for the wrong width.
+    ;; Schedule a flush so the walk fires when the correct window is selected.
+    (let* ((wins  (get-buffer-window-list (current-buffer) nil t))
+           ;; `vertical-motion' uses the selected window's column geometry
+           ;; regardless of which buffer is current.  If the selected window
+           ;; is not showing this buffer (e.g. a sidebar that briefly showed
+           ;; this buffer and then installed its own), or is showing it but
+           ;; is narrower than the widest window on the buffer, the walk
+           ;; would compute wrong lend values and wrong justify stamps.
+           (run-p (and (eq (window-buffer (selected-window)) (current-buffer))
+                       (or (null (cdr wins))
+                           ;; Allow up to 2 columns of difference: olivetti's
+                           ;; column-based margin arithmetic rounds differently
+                           ;; depending on each window's pixel width, so two
+                           ;; windows of the same nominal body width can report
+                           ;; body-widths that differ by 1-2 columns.  A genuine
+                           ;; narrow side window (e.g. ilist-plus at 30% of
+                           ;; frame width) is 20+ columns narrower and is still
+                           ;; correctly rejected.  Fixing the root rounding
+                           ;; requires olivetti to operate in pixels rather than
+                           ;; columns — deferred to the pixel-layout work.
+                           (<= (- (apply #'max (mapcar #'window-body-width wins))
+                                  (window-body-width (selected-window)))
+                               2)))))
+      (unless run-p
+        (face-extra--schedule-pass3-flush (current-buffer) beg end))
+      (when run-p
     ;; Debounce: during active typing, narrow the walk to the single visual
     ;; line containing point rather than walking the full paragraph.
     ;;
@@ -1299,7 +1331,7 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
           (setq face-extra--pass3-last-flushed-beg
                 (min rbeg (or face-extra--pass3-last-flushed-beg rbeg)))
           (setq face-extra--pass3-last-flushed-end
-                (max rend (or face-extra--pass3-last-flushed-end rend))))))))))) ; closes let force-full
+                (max rend (or face-extra--pass3-last-flushed-end rend))))))))))))) ; closes let force-full, when run-p, let* wins/run-p
 
 (defun face-extra--pre-command ()
   "Dispatch `:before-keystroke' callbacks for registered pass-3 properties.
