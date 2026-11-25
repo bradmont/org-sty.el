@@ -156,6 +156,7 @@ quote font-lock keyword) are recalculated with the new theme."
                    ;; Sets page-metrics-page-size and all four margin vars
                    ;; atomically from page-metrics-size-margins.  Must come
                    ;; before page-metrics-mode is enabled below.
+                   (set-window-scroll-bars (selected-window) 4 'right)
                    (page-metrics-set-page 'letter)
                    ;; Fancy olivetti: fringes for the desktop area,
                    ;; margins for the in-page left/right gutter.
