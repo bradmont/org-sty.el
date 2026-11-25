@@ -280,12 +280,22 @@ Mode guard enforced by dispatcher via :mode \\='horizontal-layout-mode."
             ;; double-indent when revealed).
             (let ((block-start-p (horizontal-layout--block-start-p beg)))
               (when (and block-start-p (< beg end))
-                (let ((ov (make-overlay beg (1+ beg))))
+                ;; Overlay before-string inherits background from the
+                ;; adjacent character (e.g. org-verse/org-quote tint) —
+                ;; standard Emacs behaviour for overlay strings.
+                ;; line-prefix on other lines does not share this: it falls
+                ;; through to `default' and shows the page background.
+                ;; Bake the default background explicitly into the face spec
+                ;; so the first-line indent matches the rest of the margin.
+                (let* ((page-bg (face-background 'default nil 'default))
+                       (bg-face `((:background ,page-bg)
+                                  horizontal-layout-margin-face))
+                       (ov      (make-overlay beg (1+ beg))))
                   (overlay-put ov horizontal-layout--prop t)
                   (overlay-put ov 'before-string
                                (propertize " "
                                            'display `(space :width ,width)
-                                           'face 'horizontal-layout-margin-face))))
+                                           'face bg-face))))
               ;; Walk from beg+1 (block-start) or beg (regular span).
               (let ((pos (if block-start-p (1+ beg) beg)))
                 (while (< pos end)
