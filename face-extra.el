@@ -1391,6 +1391,126 @@ Called by `face-extra-mode-release' when the ref count reaches zero."
 
 
 ;;;; ================================================================
+;;;; Section 8b — Emergency reset
+;;;; ================================================================
+
+(defconst face-extra--reset-overlay-props
+  '(display invisible before-string after-string line-prefix wrap-prefix)
+  "Overlay properties that mark an overlay as display decoration.
+`face-extra-reset-paragraph' deletes overlays wholly inside the
+paragraph that carry any of these.")
+
+;;;###autoload
+(defun face-extra-reset-paragraph ()
+  "Wipe all text properties and display overlays from the paragraph at point.
+Then refontify it from scratch.
+
+This is a blunt recovery tool for leftover `display', `line-prefix',
+`wrap-prefix', `invisible' and bookkeeping properties.  It:
+
+  1. Computes the paragraph via `face-extra--paragraph-bounds'.
+  2. Removes *every* text property in that region
+     (`set-text-properties' to nil), including `face', `font-lock-face',
+     `fontified', `invisible' (so Org folds in the region are lost) and
+     all stamps and hashes owned by org-sty modules.
+  3. Deletes overlays wholly inside the region that carry display
+     decoration (see `face-extra--reset-overlay-props').
+  4. Clears the per-face cache and runs
+     `face-extra-invalidate-cache-functions' (char-width cache,
+     justify ring, line hashes).
+  5. Refontifies the region with `font-lock-ensure' (passes 0–2 run via
+     the dispatch advice) and schedules a full pass-3 flush."
+  (interactive)
+  (let* ((bounds (face-extra--paragraph-bounds (point) (point)))
+         (beg (car bounds))
+         (end (cdr bounds)))
+    (when (>= beg end)
+      ;; Point on a boundary line (blank line, heading, #+keyword):
+      ;; fall back to the current logical line.
+      (setq beg (line-beginning-position)
+            end (min (point-max) (1+ (line-end-position)))))
+    (when (>= beg end)
+      (user-error "Nothing to reset at point"))
+    (let ((inhibit-read-only t)
+          (buf (current-buffer))
+          (count 0))
+      ;; 1 & 2. Wipe text properties.  Silent: no undo, no change hooks,
+      ;; buffer stays unmodified.
+      (with-silent-modifications
+        (set-text-properties beg end nil))
+      ;; 3. Delete decorative overlays wholly inside the region.
+      (dolist (ov (overlays-in beg end))
+        (when (and (>= (overlay-start ov) beg)
+                   (<= (overlay-end ov) end)
+                   (cl-some (lambda (p) (overlay-get ov p))
+                            face-extra--reset-overlay-props))
+          (delete-overlay ov)
+          (cl-incf count)))
+      ;; 4. Drop derived caches (also clears justify ring/hash state).
+      (face-extra--invalidate-cache)
+      (setq face-extra--pass3-last-flushed-beg nil
+            face-extra--pass3-last-flushed-end nil
+            face-extra--pass3-force-full t)
+      ;; 5. Refontify from scratch, then queue pass 3 (needs settled
+      ;; display geometry, so it runs from the idle flush).
+      (font-lock-ensure beg end)
+      (when (gethash 3 face-extra--pass-order)
+        (face-extra--schedule-pass3-flush buf beg end))
+      (when (called-interactively-p 'interactive)
+        (message "face-extra: reset paragraph %d–%d (%d overlay%s removed)"
+                 beg end count (if (= count 1) "" "s")))
+      (cons beg end))))
+
+(defvar-local face-extra--reset-tick nil
+  "`buffer-chars-modified-tick' recorded before the current command.")
+
+(defun face-extra--reset-pre-command ()
+  "Record the buffer modification tick before each command."
+  (setq face-extra--reset-tick (buffer-chars-modified-tick)))
+
+(defun face-extra--reset-post-command ()
+  "Reset the paragraph(s) around point if RET just edited the buffer.
+Fires only when the triggering key was RET or C-j *and* the command
+actually changed buffer text, so RET as plain navigation (e.g. in
+Evil normal state) is ignored.  Both the paragraph at point (the new
+line) and the paragraph containing the preceding line are reset, since
+a split or a new paragraph affects both."
+  (when (and (memq last-command-event '(?\r ?\n))
+             face-extra--reset-tick
+             (/= face-extra--reset-tick (buffer-chars-modified-tick)))
+    (setq face-extra--reset-tick nil)
+    ;; An error escaping `post-command-hook' makes Emacs drop the hook
+    ;; function, so swallow everything (e.g. "Nothing to reset" at EOB).
+    (condition-case err
+        (let* ((prev (and (> (line-beginning-position) (point-min))
+                          (1- (line-beginning-position))))
+               (bounds (ignore-errors (face-extra-reset-paragraph))))
+          (when (and prev
+                     (not (and bounds
+                               (>= prev (car bounds))
+                               (<= prev (cdr bounds)))))
+            (save-excursion
+              (goto-char prev)
+              (ignore-errors (face-extra-reset-paragraph)))))
+      (error (message "face-extra-reset-on-return: %S" err)))))
+
+;;;###autoload
+(define-minor-mode face-extra-reset-on-return-mode
+  "Run `face-extra-reset-paragraph' after RET edits the buffer.
+A stop-gap for stale display artefacts left behind when a paragraph
+is split or a new one is started.  Resets the paragraph at point and
+the one containing the preceding line.  Buffer-local."
+  :lighter " FXRet"
+  (if face-extra-reset-on-return-mode
+      (progn
+        (add-hook 'pre-command-hook  #'face-extra--reset-pre-command  nil t)
+        (add-hook 'post-command-hook #'face-extra--reset-post-command nil t))
+    (remove-hook 'pre-command-hook  #'face-extra--reset-pre-command  t)
+    (remove-hook 'post-command-hook #'face-extra--reset-post-command t)
+    (setq face-extra--reset-tick nil)))
+
+
+;;;; ================================================================
 ;;;; Section 9 — Load-time dispatch wiring
 ;;;; ================================================================
 ;;

@@ -198,6 +198,9 @@ quote font-lock keyword) are recalculated with the new theme."
                    (text-align-mode 1)
                    ;(face-extra-add-relative 'body 'text-align 'right)
                    (face-extra-add-relative 'body 'text-align 'justify)
+                   ;; Stop-gap: wipe and refontify the paragraph(s) around
+                   ;; point after RET, to clear stale display artefacts.
+                   (face-extra-reset-on-return-mode 1)
                    ;; org-document-title centering is declared in :faces below
                    ;; so it runs in the :faces phase (after :eval) and wins
                    ;; cleanly over any base-style suppressor.
@@ -321,7 +324,9 @@ quote font-lock keyword) are recalculated with the new theme."
                    ;; superscript label sits at column 0 while wrap-prefix
                    ;; still aligns any wrapped label-line text with the body.
                    (org-footnote . (:horizontal-layout-margin-left 4))))
-       (wp-style `(:font "Times New Roman"
+       (wp-style `(
+                :font "Times New Roman"
+                   ;:font "Times Sans Serif"
                    :num-level 3 :indent nil
                    :faces ,wp-faces
                    :eval ,wp-eval)))

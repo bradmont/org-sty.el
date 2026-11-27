@@ -363,6 +363,38 @@ and/or Org keyword activation are the remaining contributors.
 
 ### Known remaining issues
 
+**⚑ TEMPORARY WORKAROUND — `face-extra-reset-on-return-mode` (goal: delete it):**
+A cover-all for various minor display glitches (stale `display`,
+`line-prefix`/`wrap-prefix` and justify stamps, missing spacing on a
+paragraph after editing, etc.) whose root causes are **not yet diagnosed**.
+It is enabled from `wp-eval` in `org-sty-config.el` and listed in
+`org-sty--known-eval-modes` for teardown.
+
+- `face-extra-reset-paragraph` (interactive, `face-extra.el` §8b): computes
+  the paragraph via `face-extra--paragraph-bounds` (falls back to the
+  current line on a boundary line), strips **every** text property
+  (`set-text-properties` nil — including `face`, `fontified`, `invisible`,
+  so Org folds in the region are lost), deletes display-decoration
+  overlays wholly inside it, runs `face-extra--invalidate-cache` (hooks
+  clear the char-width cache, justify ring, line hashes), refontifies with
+  `font-lock-ensure`, and schedules a pass-3 flush with
+  `face-extra--pass3-force-full` set.  Returns `(BEG . END)`.
+- `face-extra-reset-on-return-mode` (buffer-local): after RET/C-j *that
+  actually changed the buffer* (checked via `buffer-chars-modified-tick`
+  recorded in `pre-command-hook`), resets the paragraph at point and the
+  one containing the preceding line.  Errors are swallowed so Emacs never
+  drops the `post-command-hook` function.
+
+**Policy:** do not build new features on top of this mode, and do not rely
+on it to mask a bug that is being investigated — turn it off
+(`(face-extra-reset-on-return-mode -1)`) when diagnosing a stamping
+artefact, otherwise RET will silently repair the evidence.  It costs a
+synchronous `font-lock-ensure` on one or two paragraphs per RET.  As each
+underlying artefact is diagnosed and fixed, check whether the mode is still
+needed; **once none remain, remove the mode, its hooks, the `wp-eval`
+line and the `org-sty--known-eval-modes` entry.**  `face-extra-reset-paragraph`
+itself is worth keeping as a manual escape hatch.
+
 **`text-scale-mode` increase breaks justification** (FIXED):
 Two-part fix:
 1. `variable-spacing--text-scale-refresh`: add `(face-extra--invalidate-cache)'
@@ -550,19 +582,34 @@ Possible approaches:
 
 ### Known remaining live-justify issues
 
-**Pre-command overflow heuristic is now vestigial (not yet removed):**
+**Pre-command overflow heuristic — keep but refine (deferred):**
 `text-align--pre-command-justify` falls back to `?W` width then
 `1.5 × space-width` on a cache miss when predicting whether the
-about-to-be-typed character will overflow the line.  With the
-`((face . char) . display)` cache key scheme now in place the cache warms
-up within the first few keystrokes and the heuristic branches become dead
-code for the rest of the session.  On cache-miss paths the heuristic can
-over-estimate (narrow chars like `i`, `.`) and trigger a spurious cascade
-reflow, or under-estimate and miss a cascade.  Removal: on a cache miss,
-skip the pre-command check entirely and let the post-command ring-walk do
-the exact measurement after insertion.  The only regression is a possible
-one-frame visual artifact on the very first occurrence of each character
-in a face — imperceptible in practice.
+about-to-be-typed character will overflow the line.  On cache-miss paths
+the heuristic can over-estimate (narrow chars like `i`, `.`) and trigger
+a spurious cascade reflow, or under-estimate and miss a cascade.  Simply
+removing the check is not safe: on the very first occurrence of a wide
+character in a face the pre-command path is the only guard that fires
+before the display engine renders — removing it leaves one frame of stale
+justify stamps visible after insertion.
+
+**Planned fix (defer until other overflow edge cases are resolved):**
+Replace the `?W` / `1.5×space-width` heuristic with an exact measurement
+gated on the near-overflow zone:
+1. Cache hit → use it as now.
+2. Cache miss + `slack > 1.5 × space-width` → line cannot overflow;
+   return nil and let the post-command ring-walk handle it.
+3. Cache miss + `slack ≤ 1.5 × space-width` (near-overflow zone) →
+   measure the character exactly via `string-pixel-width` (Emacs 29+;
+   no window, no buffer insertion needed), cache the result, then decide.
+This eliminates spurious cascade refloads for narrow characters while
+preserving the pre-insertion guard for the rare wide-character / near-full
+line case.  The measurement is slow (~1 ms) but fires only on the first
+occurrence of each `(face, char)` pair when the line is nearly full —
+effectively never after a brief warm-up period.  Do not implement until
+the right-margin double-subtract (B3), one-word overflow (B2), and
+mid-paragraph spacing (A1) bugs are resolved; those bugs produce overflow
+conditions that make it impossible to validate this path reliably.
 
 **Cascade detection drifts with a warm cache:**
 `text-align--line-natural-px` is tracked cumulatively (`+= char-px` per
