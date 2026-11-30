@@ -31,6 +31,53 @@
 (defvar-local org-sty-config--inline-quote-keyword nil)
 
 ;; ---------------------------------------------------------------------------
+;; Typographic display (prettify-symbols)
+;; ---------------------------------------------------------------------------
+;; Display-only: typed ASCII sequences are composed into typographic glyphs;
+;; buffer text is unchanged and the raw text reappears at point.  Org's
+;; export turns `---', `--' etc. into the same characters.  No ellipsis rule
+;; by choice.
+
+(require 'prog-mode)
+
+(defconst org-sty-config-typographic-alist
+  '(("---" . ?—) ("--" . ?–)
+    ("``"  . ?“) ("''" . ?”)
+    ("<->" . ?↔) ("->" . ?→) ("<-" . ?←) ("=>" . ?⇒)
+    ("<="  . ?≤) (">=" . ?≥) ("!=" . ?≠) ("+-" . ?±)
+    ("(c)" . ?©) ("(r)" . ?®) ("(tm)" . ?™))
+  "Alist of (SEQUENCE . CHAR) shown by `org-sty-config-typography'.")
+
+(defun org-sty-config--compose-p (start end match)
+  "Return non-nil if MATCH between START and END should be composed.
+The default `prettify-symbols' predicate is unusable in Org: the
+double-quote character has string syntax (dashes inside quoted text
+are refused) and the apostrophe has word syntax (a closing TeX quote
+after a word is refused).  Rules: not part of a longer run of the same
+character (`-----'); a pure-hyphen sequence must be surrounded by
+whitespace (spaced-dash style; protects `--verbose'); never on an Org
+table row."
+  (let ((before (or (char-before start) ?\n))
+        (after  (or (char-after end) ?\n)))
+    (and (not (eq before (aref match 0)))
+         (not (eq after (aref match (1- (length match)))))
+         (or (not (string-match-p "\\`-+\\'" match))
+             (and (memq before '(?\s ?\t ?\n ?\u00A0 ?\u202F))
+                  (memq after  '(?\s ?\t ?\n ?\u00A0 ?\u202F))))
+         (not (save-excursion
+                (goto-char start)
+                (beginning-of-line)
+                (looking-at-p "[ \t]*|"))))))
+
+(defun org-sty-config-typography ()
+  "Enable typographic `prettify-symbols-mode' in the current buffer."
+  (setq-local prettify-symbols-alist org-sty-config-typographic-alist
+              prettify-symbols-compose-predicate #'org-sty-config--compose-p
+              ;; Must be set before the mode is activated.
+              prettify-symbols-unprettify-at-point 'right-edge)
+  (prettify-symbols-mode 1))
+
+;; ---------------------------------------------------------------------------
 ;; Theme-change refresh
 ;; ---------------------------------------------------------------------------
 ;; The `org-sty-remap' calls for block/quote/verse backgrounds and the
@@ -201,6 +248,7 @@ quote font-lock keyword) are recalculated with the new theme."
                    ;; Stop-gap: wipe and refontify the paragraph(s) around
                    ;; point after RET, to clear stale display artefacts.
                    (face-extra-reset-on-return-mode 1)
+                   (org-sty-config-typography)
                    ;; org-document-title centering is declared in :faces below
                    ;; so it runs in the :faces phase (after :eval) and wins
                    ;; cleanly over any base-style suppressor.
