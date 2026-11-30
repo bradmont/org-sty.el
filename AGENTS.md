@@ -197,8 +197,16 @@ Before optimisation, a typical typing profile showed:
   lookup, once for format).
 - `face-extra--dispatch-pass3` ~29% — full O(paragraph_lines) visual-line
   walk + `window-text-pixel-size` per space on every keystroke, because
-  Org's `font-lock-extend-region-functions` extend the jit-lock chunk to
-  the full paragraph element before face-extra sees it.
+  font-lock widens the edit region to whole logical lines
+  (`font-lock-extend-region-wholelines`) and, in soft-wrapped
+  (`visual-line-mode`) buffers, a paragraph is one logical line.  The chunk
+  is therefore the full paragraph before face-extra sees it.  This is a
+  property of soft wrapping, not of Org: Org adds no paragraph-level
+  extender (its after-change extender only handles `#+begin`/`#+end`
+  blocks), and in hard-wrapped text the region would be a single line.
+  `font-lock-multiline` stamps (org-footnote-extra, org-cite-appear,
+  org-block-appear) can widen it further.  Verified on Org 9.7.11 /
+  Emacs 30.2.
 
 ### Optimisations implemented
 
@@ -444,8 +452,13 @@ content changes via, e.g., a paragraph reflow triggered by the current edit.
 comment in the code already anticipates this removal.  The full walk is fast
 enough without narrowing because Org's paragraph fontification produces a
 small number of face spans.  After removal, update ARCHITECTURE.org §2.4 to
-remove the mention of narrowing, and remove `face-extra--typing-commands`
-from the public API if it is no longer used.
+remove the mention of narrowing.  The command lists
+(`face-extra--insert-commands`, `face-extra--delete-backward-commands`,
+`face-extra--delete-forward-commands`, `face-extra--edit-commands`), the
+frequency-ordered union `face-extra--typing-commands` (keep it in sync with
+the four lists) and `face-extra--typing-command-p` are also used by
+`face-extra--pre-command` and `text-align--pre-command-justify`, so they
+stay even after the narrowing is removed.
 
 **`font-lock-extra-managed-props` prefix stripping — justify overflow** (FIXED):
 `line-prefix`, `wrap-prefix`, and their marker props were listed in

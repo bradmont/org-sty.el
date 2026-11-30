@@ -1704,7 +1704,7 @@ For self-inserting commands:
   `text-align--post-command-ring-walk' for exact overflow detection and
   ring redistribution.
 - Otherwise falls back to an avg-char-px heuristic for overflow detection."
-  (when (memq this-command '(self-insert-command org-self-insert-command))
+  (when (memq this-command face-extra--insert-commands)
     (let* ((ring-warm (and text-align--line-natural-px
                            text-align--line-zone-px
                            text-align--space-ring
@@ -1798,15 +1798,9 @@ For self-inserting commands:
   ;;
   ;; 3. Fallback — stale ring, space deleted, or no char-px: clear the
   ;;    visual line's stamps and schedule a fresh restamp.
-  (when (memq this-command '(delete-backward-char
-                              backward-delete-char-untabify
-                              org-delete-backward-char
-                              delete-forward-char
-                              delete-char
-                              org-delete-char
-                              evil-delete-backward-char-and-join
-                              evil-delete-char))
-    (let* ((del-pos  (if (memq this-command '(delete-forward-char delete-char))
+  (when (or (memq this-command face-extra--delete-backward-commands)
+            (memq this-command face-extra--delete-forward-commands))
+    (let* ((del-pos  (if (memq this-command face-extra--delete-forward-commands)
                          (point)
                        (1- (point))))
            (del-char (and (>= del-pos (point-min))

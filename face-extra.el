@@ -347,32 +347,84 @@ When this flag is non-nil, geometry is unsettled: a call to
 outer walk completes, at which point geometry will be settled again.
 When nil, geometry is settled and the walk may proceed.")
 
-(defvar face-extra--typing-commands
-  '(self-insert-command
-    org-self-insert-command               ; Org mode's self-insert wrapper
-    delete-backward-char                  ; backspace in most modes
+;; Typing commands are classified by what the live-justify code can model.
+;; `face-extra--typing-command-p' is the union and is the single gate for
+;; passes 1–2 narrowing, pass-3 debounce and `:before-keystroke' dispatch.
+;; `text-align--pre-command-justify' consults the individual lists.  Quoted
+;; literals: allocated once at load, never rebuilt per call; do not mutate
+;; them destructively (use `add-to-list', which conses a new head).
+
+(defvar face-extra--insert-commands
+  '(self-insert-command                   ; first: common case, one `eq'
+    org-self-insert-command)              ; Org mode's self-insert wrapper
+  "Commands that insert one character at point.
+Live justify can predict the width change and ring-walk it.")
+
+(defvar face-extra--delete-backward-commands
+  '(delete-backward-char                  ; backspace in most modes
     backward-delete-char-untabify         ; backspace with tab expansion
     org-delete-backward-char              ; backspace in Org mode
-    delete-forward-char                   ; C-d / forward delete
+    evil-delete-backward-char-and-join    ; Evil normal/insert backspace
+    evil-org-delete-backward-char)
+  "Commands that delete the single character BEFORE point.
+Live justify measures the character at `(1- (point))'.")
+
+(defvar face-extra--delete-forward-commands
+  '(delete-forward-char                   ; C-d / forward delete
     delete-char                           ; forward delete variant
     org-delete-char                       ; Org's forward delete
-    evil-delete-backward-char-and-join    ; Evil normal/insert backspace
-    evil-delete-char                     ; Evil forward delete
-    evil-org-delete
-    evil-org-delete-char
-    evil-org-delete-backward-char
-    evil-change
-    evil-replace
-    )
-  "Commands treated as active typing for passes 1–2 narrowing and
-`:before-keystroke' dispatch.  During these commands, passes 1–2 are narrowed
-to point's logical line, keeping per-keystroke cost near zero.  All other
-commands — scrolling, initial render, fontified=nil re-fontification —
-get full unrestricted passes.  `self-insert-command' is first so the
-common case is a single pointer comparison before `memq' returns.
+    evil-delete-char                      ; Evil `x'
+    evil-org-delete-char)
+  "Commands that delete the single character AT point.
+Live justify measures the character at `(point)'.")
 
-Extend this list to add support for other editing commands, e.g.:
+(defvar face-extra--edit-commands
+  '(evil-org-delete
+    evil-change
+    evil-replace)
+  "Editing commands that change text in ways the single-character paths
+cannot model (operators over ranges, replacement).  They count as typing
+for passes 1–2 narrowing, the pass-3 debounce and visual-line caching, but
+live justify takes no per-keystroke action for them; the debounced flush
+re-stamps afterwards.  Move a command to one of the lists above only if it
+really inserts or deletes exactly one character at the stated position.")
+
+(defvar face-extra--typing-commands
+  '(org-self-insert-command               ; every key typed in Org buffers
+    self-insert-command                   ; non-Org fallback
+    org-delete-backward-char              ; backspace in Org buffers
+    evil-delete-backward-char-and-join    ; Evil insert-state backspace
+    delete-backward-char
+    evil-delete-char                      ; Evil `x'
+    evil-org-delete-char
+    org-delete-char                       ; C-d / forward delete in Org
+    delete-char
+    delete-forward-char
+    evil-org-delete-backward-char
+    backward-delete-char-untabify
+    evil-change
+    evil-org-delete
+    evil-replace)
+  "Union of the four classified command lists, ordered by frequency.
+This is the single gate for passes 1–2 narrowing, the pass-3 debounce and
+`:before-keystroke' dispatch (via `face-extra--typing-command-p'), so one
+`memq' short-circuits near the head of the list for common keystrokes
+instead of scanning four lists in turn.  Most frequent first: in Org buffers
+`self-insert-command' is remapped to `org-self-insert-command' and
+`delete-backward-char' to `org-delete-backward-char', so the Org variants
+lead and the generic ones are fallbacks.
+
+MUST contain exactly the commands in `face-extra--insert-commands',
+`face-extra--delete-backward-commands', `face-extra--delete-forward-commands'
+and `face-extra--edit-commands'.  To support another command, add it to the
+matching classified list AND to this one (near the front if it is frequent):
+  (add-to-list \\='face-extra--delete-forward-commands \\='my-delete-command)
   (add-to-list \\='face-extra--typing-commands \\='my-delete-command)")
+
+(defsubst face-extra--typing-command-p (command)
+  "Return non-nil if COMMAND is treated as active typing.
+A single `memq' on the frequency-ordered `face-extra--typing-commands'."
+  (memq command face-extra--typing-commands))
 
 (defvar face-extra--pass3-flush-delay 0.05
   "Idle delay in seconds before the deferred full-paragraph pass-3 flush runs.
@@ -734,14 +786,15 @@ Steps:
       ;; so vertical-motion and window-text-pixel-size are safe there.
       ;;
       ;; The logical-line narrowing below is a performance heuristic for
-      ;; filled-paragraph workflows where Org extends the jit-lock region to
-      ;; the full paragraph on every keystroke.  It is redundant once the
+      ;; soft-wrapped workflows, where a paragraph is a single logical line
+      ;; and font-lock's whole-line extension makes the region the full
+      ;; paragraph on every keystroke.  It is redundant once the
       ;; stored-value / skip-if-equal mechanism is implemented (which will
       ;; naturally skip unchanged spans) and should be removed then.
       (let ((passes-beg beg)
             (passes-end end))
         (when (and (null (current-idle-time))
-                   (memq this-command face-extra--typing-commands))
+                   (face-extra--typing-command-p this-command))
           (let ((pt (point)))
             (if (and (>= pt beg) (< pt end))
                 (save-excursion
@@ -1091,9 +1144,13 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
     ;; pass 3 runs immediately — no feedback loop risk when the buffer is
     ;; not being modified.
     ;;
-    ;; Org's font-lock-extend-region-functions pre-expand the jit-lock chunk
-    ;; to the full paragraph element before face-extra sees it, so the
-    ;; pending region always ≈ chunk — making a size-based threshold useless.
+    ;; font-lock-extend-region-wholelines widens the jit-lock chunk to whole
+    ;; logical lines, and in soft-wrapped buffers a paragraph is one logical
+    ;; line, so the chunk is the full paragraph before face-extra sees it
+    ;; (hard-wrapped text would give a single line; Org itself adds no
+    ;; paragraph-level extender).  font-lock-multiline stamps can widen it
+    ;; further.  The pending region therefore ≈ chunk, making a size-based
+    ;; threshold useless.
     ;;
     ;; When deferred, the flush fires immediately when Emacs goes idle
     ;; (idle-0 timer via face-extra--schedule-pass3-flush), so justification
@@ -1150,7 +1207,7 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
     ;; settles correctly on any genuine pause.  Brief inter-keystroke
     ;; hesitations (< flush-delay) do not trigger the full-paragraph walk.
     ;;
-    ;; The deferral is gated on `face-extra--typing-commands' (not on
+    ;; The deferral is gated on `face-extra--typing-command-p' (not on
     ;; (current-idle-time) alone) so that scroll, window-focus, and other
     ;; non-typing events run pass 3 immediately.  The measurement-mid-keystroke
     ;; feedback loop that originally motivated the unconditional idle-gate
@@ -1169,7 +1226,7 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
                this-command (current-idle-time) force-full
                beg end (point)))
     (when (and (null (current-idle-time))
-               (memq this-command face-extra--typing-commands))
+               (face-extra--typing-command-p this-command))
       ;; Schedule flush for idle.  Start from point's visual line rather
       ;; than the paragraph start: overflow cascades only propagate forward,
       ;; so lines before point are unaffected and the content-hash check in
@@ -1348,7 +1405,7 @@ Maintains a cached visual line in `face-extra--vline-beg' and
 - If point is still within [vline-beg, vline-end) the cached values are
   reused, saving two `vertical-motion' calls per keystroke.
 - If point has moved outside that range both are recomputed together."
-  (when (memq this-command face-extra--typing-commands)
+  (when (face-extra--typing-command-p this-command)
     (let* ((pt (point))
            ;; Reuse cache if point is still on the same visual line;
            ;; otherwise recompute both beg and end via vertical-motion.
