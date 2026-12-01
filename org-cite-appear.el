@@ -183,8 +183,25 @@ idle timer, so it fires only after the user pauses for this long."
   :group 'org-cite-appear
   :type 'number)
 
+(defcustom org-cite-appear-format-backoff-delay 3.0
+  "Idle seconds to wait before retrying when citar has not yet loaded its cache.
+On a fresh Emacs session citar may not have parsed the bibliography by the
+time the initial idle formatter fires (after
+`org-cite-appear-format-inter-cite-delay', 0.2 s).  When citar is loaded but
+`citar-get-entry' returns nil for a key, all pending sentinels are re-queued
+and the formatter waits this many seconds before trying again.  Retries
+continue at this interval until the bibliography cache is populated."
+  :group 'org-cite-appear
+  :type 'number)
+
 (defvar-local org-cite-appear--format-timer nil
   "Pending idle format timer, or nil.")
+
+(defvar-local org-cite-appear--backoff-timer nil
+  "Pending idle backoff-retry timer, or nil.
+Scheduled when citar is loaded but its bibliography cache has not yet been
+populated (citar-get-entry returns nil for a key).  Fires after
+`org-cite-appear-format-backoff-delay' seconds and re-runs the pending queue.")
 
 (defvar-local org-cite-appear--new-cite-timer nil
   "Idle timer for folding newly inserted citations, or nil.")
@@ -305,13 +322,17 @@ Overlays that are already sentinels are included as-is."
 ;;; ----------------------------------------------------------------
 
 (defun org-cite-appear--year-for-key (key)
-  "Return the year string for KEY from citar, or \"?\"."
+  "Return the year string for KEY from citar, or nil when not found.
+Returns nil both when the citar cache has not yet been populated
+and when the entry genuinely has no year/date/issued field.
+Callers use `(or year \"?\")' so a cache-not-ready nil and a
+true-missing nil both display as \"?\" — but only the latter is
+stamped permanently; see `org-cite-appear--do-format'."
   (when (fboundp 'citar-get-value)
     (or (citar-get-value "year" key)
         (let ((d (citar-get-value "date" key)))
           (when (and d (>= (length d) 4)) (substring d 0 4)))
-        (citar-get-value "issued" key)
-        "?")))
+        (citar-get-value "issued" key))))
 
 (defun org-cite-appear--author-for-key (key)
   "Return a shortened author/editor string for KEY, or nil."
@@ -497,6 +518,53 @@ Existing overlays in the region are deleted first."
 ;;; Idle formatter (one citation per timer firing)
 ;;; ----------------------------------------------------------------
 
+;; Timer helpers are defined first so --do-format and --format-one can call
+;; them without forward references.
+
+(defun org-cite-appear--format-timer-callback (buf)
+  "Idle timer callback for inter-cite formatting in BUF."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (org-cite-appear--format-one))))
+
+(defun org-cite-appear--schedule-format ()
+  "Schedule an idle formatting pass if one is not already pending."
+  (unless org-cite-appear--format-timer
+    (let ((buf (current-buffer)))
+      (setq org-cite-appear--format-timer
+            (run-with-idle-timer
+             org-cite-appear-format-inter-cite-delay nil
+             #'org-cite-appear--format-timer-callback buf)))))
+
+(defun org-cite-appear--cancel-format-timer ()
+  "Cancel any pending idle format timer."
+  (when (timerp org-cite-appear--format-timer)
+    (cancel-timer org-cite-appear--format-timer)
+    (setq org-cite-appear--format-timer nil)))
+
+(defun org-cite-appear--schedule-backoff ()
+  "Schedule a backoff-delay retry of the pending queue.
+Used when citar is loaded but its cache is not yet populated.
+Cancels any existing format timer and schedules a single firing after
+`org-cite-appear-format-backoff-delay' seconds of idle."
+  (org-cite-appear--cancel-format-timer)
+  (unless (timerp org-cite-appear--backoff-timer)
+    (let ((buf (current-buffer)))
+      (setq org-cite-appear--backoff-timer
+            (run-with-idle-timer
+             org-cite-appear-format-backoff-delay nil
+             (lambda ()
+               (when (buffer-live-p buf)
+                 (with-current-buffer buf
+                   (setq org-cite-appear--backoff-timer nil)
+                   (org-cite-appear--format-one)))))))))
+
+(defun org-cite-appear--cancel-backoff-timer ()
+  "Cancel any pending idle backoff-retry timer."
+  (when (timerp org-cite-appear--backoff-timer)
+    (cancel-timer org-cite-appear--backoff-timer)
+    (setq org-cite-appear--backoff-timer nil)))
+
 (defun org-cite-appear--do-format (sentinel)
   "Resolve citar metadata for SENTINEL's key sub-overlays and update their display.
 
@@ -539,36 +607,64 @@ that was edited), it rebuilds the sub-overlays from scratch first."
                    (propertize ")" 'face 'org-cite-appear))
                   subs)
             (overlay-put sentinel org-cite-appear--subs-prop (nreverse subs)))))
-      ;; Update each key sub-overlay with the citar-resolved display string.
-      ;; The citar call is wrapped in condition-case: if citar is not ready
-      ;; (e.g. bibliography not yet loaded) or errors for any reason, we
-      ;; leave the existing placeholder display intact and re-queue the
-      ;; sentinel so it is retried on the next idle cycle.
-      (let (echo-parts
-            (citar-error nil))
-        (dolist (sub (overlay-get sentinel org-cite-appear--subs-prop))
-          (when (eq (overlay-get sub org-cite-appear--type-prop) 'key)
-            (let* ((key     (overlay-get sub org-cite-appear--key-prop))
-                   (display (condition-case err
-                                (funcall org-cite-appear-format-key-function key nil)
-                              (error
-                               (setq citar-error err)
-                               nil))))
-              (when display
-                (overlay-put sub 'display display))
-              (push (concat "@" key) echo-parts))))
-        ;; If a citar error occurred, re-queue for retry rather than
-        ;; marking the sentinel as fully formatted.
-        (when citar-error
-          (push sentinel org-cite-appear--pending)
-          (org-cite-appear--schedule-format))
-        ;; Update help-echo on sentinel with resolved key list.
-        (when echo-parts
-          (overlay-put sentinel 'help-echo
-                       (mapconcat #'identity (nreverse echo-parts) "; ")))
-        ;; Only mark fully formatted when citar succeeded.
-        (unless citar-error
-          (overlay-put sentinel org-cite-appear--needs-format-prop nil))))))
+      ;; Before resolving, check whether citar is loaded but its bibliography
+      ;; cache has not yet been populated.  When citar IS available but
+      ;; citar-get-entry returns nil for every key sub-overlay, the cache is
+      ;; not ready (fresh Emacs session, bib file not yet parsed).  In that
+      ;; case push the sentinel back and schedule a backoff-delay retry rather
+      ;; than stamping "?" permanently.
+      (let* ((key-subs (cl-remove-if-not
+                        (lambda (sub)
+                          (eq (overlay-get sub org-cite-appear--type-prop) 'key))
+                        (overlay-get sentinel org-cite-appear--subs-prop)))
+             (citar-loaded (fboundp 'citar-get-entry))
+             (cache-not-ready
+              (and citar-loaded
+                   key-subs
+                   (cl-every (lambda (sub)
+                               (null (citar-get-entry
+                                      (overlay-get sub org-cite-appear--key-prop))))
+                             key-subs))))
+        (if cache-not-ready
+            ;; Citar is loaded but its bibliography cache has not yet been
+            ;; populated (fresh session, bib file not yet parsed).  Force the
+            ;; cache to load now — we are already inside an idle timer so the
+            ;; synchronous bib-file parse is acceptable.  `citar-get-entries'
+            ;; is exactly what `org-cite-insert' calls, which is why inserting
+            ;; a citation fixes the display: it triggers this same load.
+            ;; After forcing the load, fall through to the formatting branch
+            ;; on the next --do-format call; re-queue and schedule a backoff
+            ;; so the formatting attempt is separated from the (potentially
+            ;; slow) parse by one more idle cycle.
+            (progn
+              (condition-case nil (citar-get-entries) (error nil))
+              (push sentinel org-cite-appear--pending)
+              (org-cite-appear--schedule-backoff))
+          ;; Cache is ready (or citar is not loaded at all).  Resolve keys.
+          (let (echo-parts
+                (citar-error nil))
+            (dolist (sub key-subs)
+              (let* ((key     (overlay-get sub org-cite-appear--key-prop))
+                     (display (condition-case err
+                                  (funcall org-cite-appear-format-key-function key nil)
+                                (error
+                                 (setq citar-error err)
+                                 nil))))
+                (when display
+                  (overlay-put sub 'display display))
+                (push (concat "@" key) echo-parts)))
+            ;; If a Lisp error occurred, re-queue for retry at the normal
+            ;; inter-cite interval.
+            (when citar-error
+              (push sentinel org-cite-appear--pending)
+              (org-cite-appear--schedule-format))
+            ;; Update help-echo on sentinel with resolved key list.
+            (when echo-parts
+              (overlay-put sentinel 'help-echo
+                           (mapconcat #'identity (nreverse echo-parts) "; ")))
+            ;; Only mark fully formatted when citar succeeded.
+            (unless citar-error
+              (overlay-put sentinel org-cite-appear--needs-format-prop nil))))))))
 
 (defun org-cite-appear--format-one ()
   "Pop one overlay from the pending queue, format it, schedule the next.
@@ -588,27 +684,6 @@ Stale queue entries (overlays deleted by edits) are discarded silently."
         (pop org-cite-appear--pending))
       (when org-cite-appear--pending
         (org-cite-appear--schedule-format)))))
-
-(defun org-cite-appear--format-timer-callback (buf)
-  "Idle timer callback for inter-cite formatting in BUF."
-  (when (buffer-live-p buf)
-    (with-current-buffer buf
-      (org-cite-appear--format-one))))
-
-(defun org-cite-appear--schedule-format ()
-  "Schedule an idle formatting pass if one is not already pending."
-  (unless org-cite-appear--format-timer
-    (let ((buf (current-buffer)))
-      (setq org-cite-appear--format-timer
-            (run-with-idle-timer
-             org-cite-appear-format-inter-cite-delay nil
-             #'org-cite-appear--format-timer-callback buf)))))
-
-(defun org-cite-appear--cancel-format-timer ()
-  "Cancel any pending idle format timer."
-  (when (timerp org-cite-appear--format-timer)
-    (cancel-timer org-cite-appear--format-timer)
-    (setq org-cite-appear--format-timer nil)))
 
 
 ;;; ----------------------------------------------------------------
@@ -1014,6 +1089,7 @@ available; falls back to the raw key when citar is not loaded."
         (add-hook 'after-change-functions #'org-cite-appear--after-change nil t))
     ;; ---- disable ----
     (org-cite-appear--cancel-format-timer)
+    (org-cite-appear--cancel-backoff-timer)
     (org-cite-appear--cancel-rehide-timer)
     (when (timerp org-cite-appear--new-cite-timer)
       (cancel-timer org-cite-appear--new-cite-timer))
