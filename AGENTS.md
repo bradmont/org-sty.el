@@ -253,17 +253,31 @@ Before optimisation, a typical typing profile showed:
   to `(lend (point))` — unclipped — so the guard sees the `\n`.
 
 **Content hash for flush lines** (`horizontal-layout.el`,
-`text-align--apply`):
-- `text-align--apply` now computes `(sxhash-equal (buffer-substring-no-properties
-  lbeg lend))` per visual line before calling `text-align--stamp`.
-- If the hash matches the stored `text-align--line-hash-prop` at `lbeg`,
-  the line is skipped — existing stamps are still correct.
-- If changed: per-line `text-align--justify-clear` (removes stale space
-  stamps for clean measurement), then stamp, then store new hash.
-- The global `:before-pass3-walk` (formerly `:pre-clear`) was removed from
-  the `text-align` registration in favour of this per-line selective clear.  `text-align--justify-clear`
-  still clears hash props when called from `text-align-clear` (mode disable
-  or re-apply), so font/scale changes correctly invalidate all hashes.
+`text-align--apply`) — **STATUS: PARTIAL; the description originally written
+here was never fully true.**  What the code does today:
+- `text-align--apply` computes `(sxhash-equal (buffer-substring-no-properties
+  lbeg lend))` per visual line.
+- A hash hit only passes the cached `text-align--line-natural-prop` to
+  `text-align--stamp`, which then skips `window-text-pixel-size`.  The line
+  is STILL re-stamped: there is deliberately no short-circuit (see the
+  "No short-circuit" comment in `text-align--apply`), because a cascade
+  shifts the boundaries of every line below it.
+- The global `:before-pass3-walk` (`text-align--pre-clear-stamps`, and
+  `horizontal-layout--pre-clear-right-margin`) is STILL registered and
+  clears every justify stamp in the walk region before the walk.  It is
+  load-bearing: the per-visual-line hash is only stable when the walk runs
+  on natural geometry (stale stamps move `lbeg`).  Two earlier attempts to
+  remove it (per-visual-line hash; logical-line hash) failed — see
+  `archive/justify-performance-restructure.md`; the second was entangled
+  with the since-fixed re-entrancy loop and was never properly diagnosed.
+- Consequence: every idle flush and every post-command reflow costs one
+  `vertical-motion` per visual line of the region plus a hash per line, and
+  a `window-text-pixel-size` per line whose text changed — O(lines), not
+  O(cascade).  A true short-circuit is the main open performance item; see
+  "Edit-driven per-line justify" under Ideas to explore.
+- `text-align--justify-clear` still clears hash props when called from
+  `text-align-clear` (mode disable or re-apply), so font/scale changes
+  correctly invalidate all hashes.
 
 **`line-spans` hash table reuse** (`face-extra.el`):
 - Previously `make-hash-table` was called fresh in every pass-3 walk.
@@ -636,10 +650,69 @@ from a fresh `window-text-pixel-size` measurement.  Fix: periodically
 re-sync `line-natural-px` by re-measuring the actual line width, or accept
 the current behaviour (corrects on idle pause) and reduce flush delay.
 
+### Ideas to explore (not decided, not implemented)
+
+**1. Slow settle pass: long idle delay + full-paragraph refontify.**
+No justify drift has been observed in practice, even with
+`face-extra--pass3-flush-delay` raised to 10 s, so the 0.05 s flush is not
+earning its keep for single-character typing — and after a post-command
+reflow it just repeats the same walk (nothing cancels the pending flush for a
+region the reflow already covered).  Idea: raise the delay to ~2.5–3 s and
+make the flush a "settle" pass that does what `face-extra-reset-paragraph`
+does (refontify the paragraph so passes 0–2 and 3 are all regenerated).
+This would also be the route to retiring `face-extra-reset-on-return-mode`.
+Open questions: reset is destructive (wipes Org folds/`invisible`) and runs
+`font-lock-ensure` synchronously, so a non-destructive variant is needed;
+the flush's other jobs must be covered elsewhere first (non-typing
+triggers — scroll/resize/scale/ensure/focus/cite re-render; centre/right and
+right-margin on paragraph-final lines, which the narrowed path skips; the
+region past `window-end`; re-warming the ring and `line-natural` /
+`next-word` metadata, which only `text-align--stamp` writes).
+
+**2. Edit-driven per-line justify with boundary-stable recursion** (the
+direction chosen for the justify short-circuit; NOT logical-line hashing).
+On edit commands, call `text-align--stamp` directly for point's visual line
+instead of invoking the pass.  After restamping a line compare its new
+`lend` with the previously recorded end (`text-align--line-length-prop` at
+`lbeg`, read BEFORE clearing).  Unchanged → stop: line k+1 and everything
+below is untouched (greedy wrapping is deterministic given an unchanged
+start).  Moved forward (overflow, a word pushed down) or backward
+(underflow, a word pulled up) → restamp line k+1 the same way; stop at the
+first line whose end does not move.  An edit inside the first word of line k
+can also pull that word onto line k−1, so check k−1's slack against the new
+first-word width.  Requirements: clear the target line's stamps before
+`vertical-motion` (stale stamps distort breaks — this is why the global
+pre-clear exists); move/remove the per-line metadata props when a boundary
+moves; keep the pass-3 path for cold regions (scroll, resize, scale,
+`font-lock-ensure`, non-single-char commands).  Existing pieces to reuse:
+`text-align--stamp`, `text-align--post-command-delete-restamp` (already a
+single-line restamp), the pre-clear of the next line on overflow,
+`text-align--line-next-word-prop` for underflow.  Target cost per keystroke:
+O(cascade length), typically 1–3 lines, instead of O(visual lines to
+`window-end`) per space typed or overflow.
+Motivation: typing near the START of a very long logical line is slow, and
+worse in multi-face paragraphs (italics, footnotes, cites).  At the start,
+every space typed invalidates the ring and triggers a post-command reflow of
+every line below (all hash-miss because their text shifted, so each pays a
+`window-text-pixel-size`); at the end the paragraph-final shortcut skips all
+of it.  Multi-face paragraphs add per-space face/display lookups in the walk.
+Profile typing at the start vs the end of the same paragraph before and after
+to confirm.
+
+**3. Passes 1–2 scale with the paragraph, not the edit.**  During typing,
+passes 1–2 narrow to point's *logical* line, which in soft-wrapped text is the
+whole paragraph, so cost scales with the number of face spans (italics,
+footnotes, cites) regardless of caret position.  The tag-gate design (a
+sentinel carrying the resolved face/cache-generation, skipping spans whose tag
+is current) would make this proportional to what changed and would let the
+logical-line narrowing — the suspected root cause of the mid-paragraph
+spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
+
 ### Potential next optimisations
 
-- **Skip pass-3 flush for lines unchanged since last justify.** DONE via
-  content hash — see above.
+- **Skip pass-3 flush for lines unchanged since last justify.** PARTIAL —
+  the content hash only skips the *measurement*, not the re-stamp or the
+  `vertical-motion` walk; see "Content hash for flush lines" above.
 
 - **~~Idle render-ahead window~~** — DONE.  `face-extra-render-ahead.el`
   implements `face-extra-render-ahead-mode`, a buffer-local minor mode.  An
