@@ -1621,9 +1621,22 @@ paragraph.  The paragraph end is still needed to bound the walk."
     ;; stale path (safe fallback), and the idle flush rebuilds the ring for
     ;; the correct line once `face-extra--vline-beg' has been updated by the
     ;; next pre-command.
-    (setq text-align--ring-lbeg      nil
-          text-align--space-ring      nil
-          text-align--ring-cursor-idx nil)))
+    ;;
+    ;; Exception: when point is still on the line the ring was built for
+    ;; (ordinary mid-line typing, no wrap moved it) the ring the walk just
+    ;; built is valid and is kept, so the next keystroke takes the cheap
+    ;; ring-walk path instead of another stale-path reflow.
+    ;; "Still on the ring's line" is decided without `vertical-motion':
+    ;; `text-align--stamp' stored the line length at lbeg, so the line is
+    ;; [lbeg, lbeg + length) and point must lie inside it.
+    (let* ((lbeg (and text-align--space-ring text-align--ring-lbeg))
+           (len  (and lbeg (get-text-property lbeg text-align--line-length-prop))))
+      (unless (and len
+                   (<= lbeg (point))
+                   (< (point) (+ lbeg len)))
+        (setq text-align--ring-lbeg      nil
+              text-align--space-ring      nil
+              text-align--ring-cursor-idx nil)))))
 
 (defun text-align--post-command-ring-walk ()
   "One-shot post-command: update justify stamps after a self-insert.
@@ -1770,7 +1783,9 @@ For self-inserting commands:
             (message "jd pre: STALE/NODATA lbeg=%s vbeg=%s stored=%s slack=%s fires=%s"
                      text-align--ring-lbeg vbeg stored slack
                      (if (and slack avg (< slack (* 1.5 avg))) "YES" "no")))
-          (text-align--justify-clear vbeg vend)
+          ;; Near overflow (or no data): the word at the end of this line
+          ;; may wrap onto the next, so clear the next line's stamps before
+          ;; the insertion.
           (when (or (null slack)             ; no data — be conservative
                     (and avg (< slack (* 1.5 avg))))
             (let ((next-end (save-excursion
@@ -1778,9 +1793,18 @@ For self-inserting commands:
                               (let ((fontification-functions nil))
                                 (vertical-motion 1))
                               (point))))
-              (text-align--justify-clear vend next-end))
-            (add-hook 'post-command-hook
-                      #'text-align--post-command-reflow nil t)))))))
+              (text-align--justify-clear vend next-end)))
+          ;; ALWAYS restamp in this command.  The line used to be cleared
+          ;; here and left for jit-lock to restamp, which is not guaranteed
+          ;; (`redisplay-skip-fontification-on-input' skips jit-lock while
+          ;; input is pending), and the clear wiped the stored natural width
+          ;; so the next keystroke saw "no data" and reflowed: justification
+          ;; alternated on/off per keystroke.  The reflow's own pre-clear
+          ;; removes this line's stamps, so no clear is needed here, and the
+          ;; line keeps its old stamps (at worst a few px off) until the
+          ;; restamp lands in post-command, before redisplay.
+          (add-hook 'post-command-hook
+                    #'text-align--post-command-reflow nil t))))))
   ;; Delete commands: symmetric with the insert ring-walk path.
   ;;
   ;; Three cases, in priority order:
