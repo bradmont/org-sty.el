@@ -174,6 +174,190 @@ Consequences:
 - Pass 3 is registered per-buffer by =face-extra-mode-require= via
   =jit-lock-register= and unregistered by =face-extra-mode-release=.
 
+** 2.5a Pass-3 line context and wrap events (PLANNED — not yet implemented)
+
+Status: agreed design, recorded before code (§9).  Nothing in this section
+exists in the source yet.  Names are proposals and may change at
+implementation time; the contracts are the point.
+
+*** Motivation
+
+Today each pass-3 property re-derives line boundaries and widths itself
+(=text-align--stamp=, =text-align--pre-command-justify=,
+=--apply-margin-right-pass3=).  The visual-line cache
+(=face-extra--vline-beg= / =--vline-end=) is plain integers written only by
+=face-extra--pre-command=; it is not shifted by edits, so =vline-end= drifts
+one character short per typed character.  All pass-3 properties are
+horizontal-alignment properties that need the same facts about a line, so the
+dispatcher owns those facts and passes them down.
+
+*** The line context
+
+One mutable struct (working name =face-extra-line=) per buffer, allocated
+once and reused for every call (per-keystroke allocation was a measured GC
+cost).  Handlers MUST treat it as read-only and MUST NOT retain it or any
+value read from it beyond the call.  Fields:
+
+- =beg= :: visual BOL of the line (integer).
+- =next-beg= :: BOL of the next visual line (exclusive end of this line; for
+  word-wrapped text this includes the break space).  =point-max= at EOB.
+  Note this is NOT the position of the last character, and not
+  =line-end-position= (at a hard newline =next-beg= is one past the =\n=).
+- =prev-beg= :: BOL of the previous visual line.  Lazy: =nil= until asked via
+  =(face-extra-line-prev-beg CTX)=, which uses the previous-line link left by
+  the last walk and falls back to =vertical-motion -1= only on a miss.
+- =kind= :: =first= (uses =line-prefix=) or =continuation= (uses
+  =wrap-prefix=, including any hanging indent).
+- =final-p= :: non-nil if this is the last visual line of its logical line.
+- =avail= :: capacity of this line in pixels: window body width minus the
+  summed reservations of the pass-2/3 properties (see "Capacity" below).
+- =natural= :: natural width in pixels of this line's text alone — no justify
+  stamps, no reserved prefix/margin contributions.  =nil= if unknown.
+- =edit-pos= :: earliest buffer position the current command will affect
+  (pre-change) or did affect (post-change).
+- =edit-px= :: pixel width of the inserted or deleted character, when known.
+- =start-beg= :: BOL of the line containing =edit-pos=; where any re-work
+  MUST begin (see "Earliest affected line").
+- =predicted= :: non-nil in post-change if the pre-change phase predicted the
+  wrap event being reported.
+
+In the pass-3 walk the dispatcher fills the same struct per visual line, so
+the walk and the per-keystroke path hand handlers identical data.  The walk
+already knows each line's =prev-beg=, so it records it as a text property at
+BOL; the lazy accessor reads that.
+
+*** Handlers: one pre, one post, optional =wrap= argument
+
+Two registration keys replace =:before-keystroke=:
+
+- =:pre-change  (fn CTX WRAP)= :: from =pre-command-hook=, for self-insert
+  and delete commands, before the buffer changes.
+- =:post-change (fn CTX WRAP)= :: from =post-command-hook=, after the buffer
+  changed and before redisplay.
+
+=WRAP= is =overflow=, =underflow=, or =nil= (ordinary keystroke, no wrap
+change predicted or detected).  The same two handlers are used for all three
+cases; a property that does not care about wraps ignores the argument.
+
+Division of labour:
+- The DISPATCHER detects.  Prediction runs in the pre-change phase from the
+  cached natural width, the character's pixel width, and =avail=:
+  overflow when =natural + edit-px > avail=; underflow when
+  =avail - (natural - edit-px)= is at least the next line's first-word width
+  plus one space.  Post-change confirms or discovers wraps the prediction
+  missed (cold cache).
+- The PROPERTY reacts.  Only a property knows which stamps to strip or
+  re-distribute.  Properties with live state (the justify space ring) keep it
+  themselves; the dispatcher does not know about rings.
+
+*** Invariant: boundaries from clean geometry
+
+When a wrap event is predicted, the pre-change handler MUST strip the
+property's own padding (e.g. justify space expansions) from the affected
+lines BEFORE the character is inserted or deleted.  Otherwise expanded spaces
+plus one new character overflow the line, the display engine re-wraps, the
+post-change phase takes line boundaries from that wrapped state, strips the
+stamps, and measures text over a range that is now shorter than the natural
+line.  The resulting natural width is too low and spaces grow on every key.
+
+Corollary for post-change: if =predicted= is nil but =WRAP= is non-nil (the
+prediction missed), the handler MUST clear its stamps first and only then
+re-derive line boundaries.  Boundaries taken before the clear are not valid
+after it.
+
+*** Earliest affected line
+
+Re-work starts at the line containing the earliest affected position
+(=start-beg=), not at point's line.  Wrapping moves words upward on shrink
+and downward on growth, so work flows forward from there and then stabilises.
+Cases where it is NOT point's line:
+
+- Deleting inside the FIRST word of a line: the shortened word may now fit on
+  the previous line, and point moves up with it.
+- Backward delete at a visual BOL: the deleted character belongs to the
+  previous line (its trailing space).
+
+In these cases =start-beg= is =prev-beg=, resolved lazily; the previous line's
+slack comes from the natural width stored at its BOL by the last stamp.  The
+common cases (typing, or deleting mid-line) never pay for it.
+
+*** Visual-line cache
+
+=face-extra--vline-beg= / =--vline-end= are replaced by two markers with
+insertion type nil: =vline-beg= and =next-vline-beg= (what =vline-end= always
+actually held).  Typing at the boundary leaves =next-vline-beg= before the
+typed character, so a non-space character becomes the first character of the
+next line, matching the display.  Markers are a hint, not an authority:
+
+- Inserting a SPACE at the boundary lands on the previous line (trailing
+  whitespace) while the marker stays before it: off by one.
+- Any insertion that re-wraps invalidates the markers.
+- Edits that are not single-character typing (undo, yank, evil replace) do
+  not preserve them.
+
+So the cache requires explicit invalidation: public
+=face-extra-vline-invalidate=, called by properties on wrap-changing events
+and by an =after-change-functions= hook (buffer-local, installed by the mode)
+for non-typing changes.  With both markers valid, recomputing after a line
+boundary change costs one =vertical-motion= (new =beg= := old =next-beg=)
+instead of two.  A debug validator (compare cache against =vertical-motion=,
+log mismatches) MUST exist before the cache is trusted for pass-3 decisions.
+
+*** Capacity
+
+=avail= is not read off the display with =window-text-pixel-size= (which
+includes prefixes and the right-margin after-string overlay and is the source
+of the known right-margin measurement bug).  Instead each property that
+reserves horizontal space (left margin, hanging indent, right margin) declares
+its reservation, and the dispatcher computes
+
+#+begin_example
+avail = window-body-width(px) - sum(reservation_px)
+#+end_example
+
+per line =kind=.  Reservations are declared in canonical character widths of
+the face at the position (§7.2) and converted using the cached natural space
+width for that face; they are never multiplied by =frame-char-width= (§7.1).
+Registration key (working name): =:reserve (fn FACE KIND)= returning a width
+in space-widths.  =natural= is text only; each property adds its own
+contribution when it needs a total.
+
+*** First step scope
+
+The first implementation covers point's line only: =natural= is tracked
+incrementally for the line being typed in (as =text-align--line-natural-px=
+is today) and drift is corrected by a fresh measurement at idle or when point
+leaves the line.  The walk writes the same per-line natural-width text
+property it writes today, so extending to all lines later is an extension,
+not a rewrite.  Natural width for paragraph-final lines (currently never
+stamped, so they always take the cold path) is a follow-on.
+
+*** Implementation order
+
+1. Two-marker cache, after-change coherence, =face-extra-vline-invalidate=,
+   debug validator.  No behaviour change in handlers.
+   IMPLEMENTED on branch =vline-markers= (uncommitted at time of writing).
+   Public: =face-extra-vline-beg=, =face-extra-vline-next-beg=,
+   =face-extra-vline-invalidate=, =face-extra-vline-debug=.  The cache is
+   invalidated by: =face-extra--invalidate-cache= (font/scale), window width
+   change (=horizontal-layout--window-size-change=), the end of
+   =text-align--post-command-reflow=, and =face-extra--vline-after-change=
+   (non-single-char edits, newline, whitespace or deletion at a boundary).
+   NOT yet invalidated (known gaps; the debug validator is the check):
+   display overlays that change wrapping without a buffer change
+   (=org-cite-appear=, =org-appear=), pass-3 stamps that change wrapping
+   (the known one-pixel overflow), and the space-deletion fallback path.
+   The callbacks' =:before-keystroke= signature is unchanged and still
+   receives plain integers.
+2. Context struct and =:pre-change= / =:post-change= dispatch; port
+   =text-align= to the slots, behaviour-preserving (verify with the =jd=
+   trace).
+3. Move the char-width cache and point-line natural-width tracking from
+   =text-align= to =face-extra= (§7.3); add =:reserve=.
+4. Port centre/right to use =natural= and =avail=; make the right margin use
+   the shared natural width.
+5. Natural width for final lines.
+
 ** 2.6 Pass 4 — Page layout (not yet implemented)
 
 - Runs as a separate idle-timer pass after jit-lock settles.
@@ -216,6 +400,10 @@ exist — it is not a lifecycle mechanism and does not change at runtime.
   :before-pass3-walk FUNCTION ; optional: (fn beg end) — before pass-3 walk
   :before-keystroke  FUNCTION); optional: (fn vbeg vend) — from pre-command-hook
 #+end_src
+
+Planned (§2.5a, not yet implemented): =:pre-change= and =:post-change=
+=(fn CTX WRAP)= replace =:before-keystroke=; =:reserve= =(fn FACE KIND)=
+declares horizontal-space reservations.
 
 Rules:
 - =:mode= is REQUIRED. Registration without it signals an error at load time.
@@ -460,6 +648,11 @@ These functions own the caches and invalidation logic centrally. Property
 modules call them and need not know what is cached or how. Invalidation is
 driven by =face-extra-invalidate-cache-functions=.
 
+Scope note: the first step of this refactor is described in §2.5a (point's
+line only; capacity via declared reservations; natural width is text only).
+=face-extra-zone-pixel-width= above is superseded by the =avail= field of the
+line context and the =:reserve= registration key.
+
 Until this refactor is complete: each property module maintains its own
 caches under existing naming conventions. ALL such caches MUST register a
 cleanup function on =face-extra-invalidate-cache-functions= so they are
@@ -521,6 +714,8 @@ The following changes MUST update this document BEFORE any code is written:
   protocol, ref-counting, =define-minor-mode= rationale (§4)
 - Changing mode enable ordering constraints (§4.3)
 - Changing the body-face backend protocol (§5)
+- Changing the pass-3 line context, handler signatures, or visual-line cache
+  semantics (§2.5a)
 - Adding, removing, or renaming a public API symbol (§6)
 - Introducing a new measurement approach, a new cache, or new cache
   invalidation trigger (§7)

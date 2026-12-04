@@ -802,7 +802,7 @@ Nil when stale — flush will rebuild.")
 (defvar-local text-align--ring-lbeg nil
   "Visual BOL for which `text-align--space-ring' was built.
 `text-align--post-command-ring-walk' checks this against
-`face-extra--vline-beg' to detect when point has moved to a different line.")
+`face-extra-vline-beg' to detect when point has moved to a different line.")
 
 (defvar-local text-align--ring-cursor-idx nil
   "Index into `text-align--space-ring' of the next space to reduce.
@@ -1265,9 +1265,9 @@ is explicitly neutralised before measuring to keep measurements clean."
                                ;; pre-command-hook before the keystroke) which is
                                ;; reliably within the cursor's visual line.
                                (on-point-line
-                                (and face-extra--vline-beg
-                                     (>= face-extra--vline-beg lbeg)
-                                     (<  face-extra--vline-beg lend)))
+                                (and (face-extra-vline-beg)
+                                     (>= (face-extra-vline-beg) lbeg)
+                                     (<  (face-extra-vline-beg) lend)))
                                (ring-entries nil))
                           ;; Skip distribution if natural-px is nil or 0:
                           ;; text-align--natural-space-px returns nil when the
@@ -1297,7 +1297,7 @@ is explicitly neutralised before measuring to keep measurements clean."
                           (when on-point-line
                             (when text-align--debug
                               (message "jd ring-set: lbeg=%d natural=%.1f vline-beg=%s"
-                                       lbeg (float text-px) face-extra--vline-beg))
+                                       lbeg (float text-px) (face-extra-vline-beg)))
                             (setq text-align--space-ring      (nreverse ring-entries)
                                   text-align--line-natural-px (float text-px)
                                   text-align--line-zone-px    (float zone)
@@ -1416,10 +1416,10 @@ Mode guard enforced by dispatcher via :mode \\='text-align-mode."
                ;; distribution with a re-measured one causes visible jitter.
                ;; On overflow, post-command-reflow clears ring-lbeg first,
                ;; so this condition is false and the line is re-measured.
-               (unless (and face-extra--vline-beg
+               (unless (and (face-extra-vline-beg)
                             text-align--ring-lbeg
-                            (= text-align--ring-lbeg face-extra--vline-beg)
-                            (= lbeg face-extra--vline-beg))
+                            (= text-align--ring-lbeg (face-extra-vline-beg))
+                            (= lbeg (face-extra-vline-beg)))
                  ;; Pre-clear has already removed justify stamps so vertical-motion
                  ;; during the walk sees natural geometry.  Now check whether
                  ;; content has changed since the last stamp.
@@ -1528,13 +1528,13 @@ condition cannot be satisfied — ensures stamps are never left stale."
                text-align--line-natural-px
                (and text-align--space-ring t)
                text-align--ring-lbeg
-               face-extra--vline-beg))
+               (face-extra-vline-beg)))
     (when (and text-align--pending-delete-px
                text-align--line-natural-px
                text-align--space-ring
                text-align--ring-lbeg
-               face-extra--vline-beg
-               (= text-align--ring-lbeg face-extra--vline-beg))
+               (face-extra-vline-beg)
+               (= text-align--ring-lbeg (face-extra-vline-beg)))
       (let* ((char-px     text-align--pending-delete-px)
              (new-natural (- text-align--line-natural-px char-px))
              ;; Look up natural space width.  Use nil as the face key for
@@ -1572,10 +1572,10 @@ Fallback for when the ring is stale or a space character was deleted.
 Recomputes visual-line end via `vertical-motion' on post-deletion content
 and calls `text-align--stamp' directly — no ring, no hash walk."
   (remove-hook 'post-command-hook #'text-align--post-command-delete-restamp t)
-  (when (and face-extra--vline-beg face-extra--vline-end)
-    (let ((lbeg face-extra--vline-beg)
+  (when (and (face-extra-vline-beg) (face-extra-vline-next-beg))
+    (let ((lbeg (face-extra-vline-beg))
           (lend (save-excursion
-                  (goto-char face-extra--vline-beg)
+                  (goto-char (face-extra-vline-beg))
                   (let ((fontification-functions nil))
                     (vertical-motion 1))
                   (point))))
@@ -1592,10 +1592,10 @@ making the cost proportional to the cascade length rather than the full
 paragraph.  The paragraph end is still needed to bound the walk."
   (remove-hook 'post-command-hook #'text-align--post-command-reflow t)
   (let* ((para  (face-extra--paragraph-bounds (point) (point)))
-         (start (or (and face-extra--vline-beg
-                         (>= face-extra--vline-beg (car para))
-                         (<= face-extra--vline-beg (cdr para))
-                         face-extra--vline-beg)
+         (start (or (and (face-extra-vline-beg)
+                         (>= (face-extra-vline-beg) (car para))
+                         (<= (face-extra-vline-beg) (cdr para))
+                         (face-extra-vline-beg))
                     (car para)))
          (win   (get-buffer-window (current-buffer)))
          ;; Cap the synchronous walk at the window's last visible position.
@@ -1636,7 +1636,13 @@ paragraph.  The paragraph end is still needed to bound the walk."
                    (< (point) (+ lbeg len)))
         (setq text-align--ring-lbeg      nil
               text-align--space-ring      nil
-              text-align--ring-cursor-idx nil)))))
+              text-align--ring-cursor-idx nil)))
+    ;; The reflow runs on overflow, underflow, and (on cold rings) on most
+    ;; keystrokes with no wrap change at all, so the cached visual line may
+    ;; or may not still match the display.  Re-check it AFTER the walk
+    ;; (stamping above consults it to decide which line gets the ring):
+    ;; one `vertical-motion', and the cache is kept if nothing moved.
+    (face-extra-vline-refresh)))
 
 (defun text-align--post-command-ring-walk ()
   "One-shot post-command: update justify stamps after a self-insert.
@@ -1649,8 +1655,8 @@ Removes itself, then looks up the just-typed character's pixel width
              text-align--line-zone-px
              text-align--space-ring
              text-align--ring-lbeg
-             face-extra--vline-beg
-             (= text-align--ring-lbeg face-extra--vline-beg))
+             (face-extra-vline-beg)
+             (= text-align--ring-lbeg (face-extra-vline-beg)))
     (let* ((pos       (1- (point)))
            (win       (get-buffer-window (current-buffer)))
            (avail     (and win (window-body-width win t))))
@@ -1680,11 +1686,11 @@ Removes itself, then looks up the just-typed character's pixel width
                       text-align--space-ring        nil
                       text-align--ring-cursor-idx   nil)
                 (let ((next-end (save-excursion
-                                  (goto-char face-extra--vline-end)
+                                  (goto-char (face-extra-vline-next-beg))
                                   (let ((fontification-functions nil))
                                     (vertical-motion 1))
                                   (point))))
-                  (text-align--justify-clear face-extra--vline-end next-end))
+                  (text-align--justify-clear (face-extra-vline-next-beg) next-end))
                 (when text-align--debug
                   (message "jd reflow-caller: ring-walk overflow"))
                 (text-align--post-command-reflow))
@@ -1858,8 +1864,8 @@ For self-inserting commands:
                            text-align--line-natural-px
                            text-align--space-ring
                            text-align--ring-lbeg
-                           face-extra--vline-beg
-                           (= text-align--ring-lbeg face-extra--vline-beg)))
+                           (face-extra-vline-beg)
+                           (= text-align--ring-lbeg (face-extra-vline-beg))))
            ;; Underflow check — only computable when the ring is warm (we
            ;; need natural-px to know the current line width), char-px is
            ;; known, and the next-word-prop was stored at the last flush.
@@ -1891,7 +1897,7 @@ For self-inserting commands:
          (and del-char (char-to-string del-char))
          char-px ring-warm text-align--line-natural-px
          (and text-align--ring-lbeg text-align--space-ring t)
-         face-extra--vline-beg next-word-px space-px new-slack underflow))
+         (face-extra-vline-beg) next-word-px space-px new-slack underflow))
       (cond
        ;; Case 1 — Underflow: word on next line can flow back.
        ;; Clear the full paragraph before deletion so vertical-motion
@@ -1985,7 +1991,7 @@ Clears justify space stamps (display + `text-align--justify-prop') and the
 walk sees natural character widths.  Hash and natural-px are NOT touched.
 
 Ring-live exception: when the ring is live for point's visual line —
-i.e. `text-align--ring-lbeg' equals `face-extra--vline-beg' — that line's
+i.e. `text-align--ring-lbeg' equals `face-extra-vline-beg' — that line's
 stamps are left intact.  `text-align--post-command-ring-walk' already
 re-stamped it; clearing and re-stamping would overwrite the ring's
 distribution with a re-measured one, causing visible jitter.  The ring-live
@@ -1997,14 +2003,14 @@ before calling dispatch, breaking the ring-live condition and causing point's
 line to be cleared and re-measured like any other line."
   ;; Determine whether the ring is live for point's visual line and
   ;; is within [beg, end).  If so, skip [vbeg, vend) in both loops below.
-  (let* ((ring-live (and face-extra--vline-beg
-                         face-extra--vline-end
+  (let* ((ring-live (and (face-extra-vline-beg)
+                         (face-extra-vline-next-beg)
                          text-align--ring-lbeg
-                         (= text-align--ring-lbeg face-extra--vline-beg)
-                         (>= face-extra--vline-beg beg)
-                         (<  face-extra--vline-beg end)))
-         (vbeg (and ring-live face-extra--vline-beg))
-         (vend (and ring-live face-extra--vline-end)))
+                         (= text-align--ring-lbeg (face-extra-vline-beg))
+                         (>= (face-extra-vline-beg) beg)
+                         (<  (face-extra-vline-beg) end)))
+         (vbeg (and ring-live (face-extra-vline-beg)))
+         (vend (and ring-live (face-extra-vline-next-beg))))
     (cl-flet ((clear-stamps (b e)
                 (let ((pos b))
                   (while (< pos e)
@@ -2065,6 +2071,8 @@ handles stale stamp removal atomically before re-stamping."
               (let ((avail (window-body-width win t)))
                 (when (not (equal avail horizontal-layout--last-avail))
                   (setq horizontal-layout--last-avail avail)
+                  ;; New width → new wrapping; the cached line is stale.
+                  (face-extra-vline-invalidate 'resize)
                   (face-extra--schedule-pass3-flush
                    buf
                    (window-start win)

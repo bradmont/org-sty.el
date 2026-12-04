@@ -312,17 +312,139 @@ causing Emacs to fire `window-scroll-functions', scheduling another flush.")
   "Buffer position END of the most recently completed pass-3 flush region.
 See `face-extra--pass3-last-flushed-beg'.")
 
-(defvar-local face-extra--vline-beg nil
-  "Cached visual-line beginning position for `face-extra--pre-command'.
-Set to the result of `vertical-motion' 0 on point's visual line.
-Invalidated (set to nil) whenever point leaves the range
-`[face-extra--vline-beg, face-extra--vline-end)'.")
+;;;; Visual-line cache
+;;
+;; The cache describes ONE visual line — the one `face-extra--pre-command'
+;; last saw point on — by two markers (see ARCHITECTURE.org §2.5a):
+;;
+;;   beg   BOL of the line (`vertical-motion' 0 from point).
+;;   next  BOL of the NEXT visual line (position after `vertical-motion' 1).
+;;         This is the exclusive end of the line; with word wrap it includes
+;;         the break space.  It is NOT the last character and NOT
+;;         `line-end-position'.
+;;
+;; Both markers have insertion type nil, so a character typed AT a boundary
+;; ends up after the marker (the first character of the line starting
+;; there), and typing inside the line shifts `next' automatically.  The
+;; markers are a hint, not an authority: see `face-extra--vline-after-change'
+;; and `face-extra-vline-invalidate' for when they are dropped.
 
-(defvar-local face-extra--vline-end nil
-  "Cached visual-line end position for `face-extra--pre-command'.
-Set to the position after `vertical-motion' 1 from `face-extra--vline-beg'.
-Recomputed together with `face-extra--vline-beg' whenever point leaves
-the range [vline-beg, vline-end).")
+(defvar-local face-extra--vline-beg-marker nil
+  "Marker at the BOL of the cached visual line, or nil if never allocated.
+Detached (points nowhere) when the cache is invalid.  Use
+`face-extra-vline-beg' to read it.")
+
+(defvar-local face-extra--vline-next-marker nil
+  "Marker at the BOL of the visual line after the cached one.
+Detached when the cache is invalid.  Use `face-extra-vline-next-beg'.")
+
+(defvar-local face-extra-vline-debug nil
+  "When non-nil, validate every reuse of the visual-line cache.
+`face-extra--pre-command' then recomputes the true line with
+`vertical-motion' whenever it reuses or chains the cache, compares, logs a
+\"face-extra vline MISMATCH\" message on disagreement, increments
+`face-extra--vline-mismatches', and uses the true values.  Every check is
+counted in `face-extra--vline-checks'.  Costs two
+`vertical-motion' calls per keystroke; for diagnosis only.")
+
+(defvar-local face-extra--vline-mismatches 0
+  "Number of cache/`vertical-motion' disagreements seen while debugging.
+Only counted when `face-extra-vline-debug' is non-nil.")
+
+(defvar-local face-extra--vline-checks 0
+  "Number of cache validations performed while `face-extra-vline-debug' is on.
+Compare with `face-extra--vline-mismatches': zero checks means the
+validator never ran, which is different from zero mismatches.")
+
+(defvar-local face-extra--vline-stats nil
+  "Alist (KEY . COUNT) of cache events, kept only while debugging.
+Keys: `typing' (pre-command saw a typing command), `hit', `chain', `miss'
+(which cache path it took), and `inv:REASON' for every invalidation that
+dropped a valid cache, where REASON says who asked (`reflow', `resize',
+`invalidate-cache', `disable', `after-change-newline',
+`after-change-space-at-boundary', `after-change-delete-at-boundary',
+`after-change-multi', or `unspecified').  Reset with
+`face-extra-vline-stats-reset'.")
+
+(defun face-extra--vline-count (key)
+  "Increment KEY in `face-extra--vline-stats'."
+  (let ((cell (assq key face-extra--vline-stats)))
+    (if cell
+        (setcdr cell (1+ (cdr cell)))
+      (push (cons key 1) face-extra--vline-stats))))
+
+(defun face-extra-vline-stats-reset ()
+  "Zero the visual-line cache debug counters in the current buffer."
+  (interactive)
+  (setq face-extra--vline-stats nil
+        face-extra--vline-checks 0
+        face-extra--vline-mismatches 0))
+
+(defun face-extra-vline-beg ()
+  "Return the cached visual-line BOL as an integer, or nil if invalid."
+  (and face-extra--vline-beg-marker
+       (marker-position face-extra--vline-beg-marker)))
+
+(defun face-extra-vline-next-beg ()
+  "Return the cached BOL of the next visual line as an integer, or nil.
+This is the exclusive end of the cached line."
+  (and face-extra--vline-next-marker
+       (marker-position face-extra--vline-next-marker)))
+
+(defvar-local face-extra--vline-chars-tick nil
+  "`buffer-chars-modified-tick' as of the last change the cache handled.
+Text-property changes (stamping `display', `line-prefix', ...) call
+`after-change-functions' with the same arguments as a one-character
+replacement but do not advance this tick, so
+`face-extra--vline-after-change' uses it to ignore them.")
+
+(defun face-extra--vline-set (beg next)
+  "Record BEG and NEXT (integers) as the cached visual line."
+  (unless (markerp face-extra--vline-beg-marker)
+    (setq face-extra--vline-beg-marker  (make-marker)
+          face-extra--vline-next-marker (make-marker)))
+  (set-marker face-extra--vline-beg-marker  beg)
+  (set-marker face-extra--vline-next-marker next)
+  (setq face-extra--vline-chars-tick (buffer-chars-modified-tick)))
+
+(defun face-extra-vline-refresh ()
+  "Re-check the cached visual line after something may have changed wrapping.
+Cheaper than dropping the cache: one `vertical-motion' from the cached BOL.
+If the line after it still begins at the cached next-BOL the cache is kept;
+otherwise it is dropped (the next typing command recomputes it).
+
+Known blind spot: if the cached line's only word moved up onto the previous
+line, the check can pass although the cached BOL is no longer a BOL.
+`face-extra-vline-debug' catches that."
+  (let ((vb (face-extra-vline-beg))
+        (vn (face-extra-vline-next-beg)))
+    (when (and vb vn)
+      (let ((nn (save-excursion
+                  (goto-char vb)
+                  (let ((fontification-functions nil))
+                    (vertical-motion 1))
+                  (point))))
+        (if (= nn vn)
+            (when face-extra-vline-debug
+              (face-extra--vline-count 'refresh-keep))
+          (face-extra-vline-invalidate 'refresh-moved))))))
+
+(defun face-extra-vline-invalidate (&optional reason)
+  "Drop the cached visual line in the current buffer.
+Call this whenever something that can change line wrapping happens that
+the cache cannot see: an overflow or underflow reflow, a window width
+change, a font or scale change.  The next typing command recomputes the
+line with `vertical-motion'.  Cheap and idempotent.
+
+REASON is a symbol naming the caller; it is only used to attribute the
+invalidation in `face-extra--vline-stats' under `face-extra-vline-debug'."
+  (when face-extra--vline-beg-marker
+    (when (and face-extra-vline-debug
+               (marker-position face-extra--vline-beg-marker))
+      (face-extra--vline-count
+       (intern (format "inv:%s" (or reason 'unspecified)))))
+    (set-marker face-extra--vline-beg-marker  nil)
+    (set-marker face-extra--vline-next-marker nil)))
 
 (defvar-local face-extra--pass3-geometry-unsettled nil
   "Non-nil while the pass-3 visual-line walk is executing in this buffer.
@@ -464,8 +586,10 @@ Register with `add-hook':
 (defun face-extra--invalidate-cache ()
   "Clear the per-face cache for the current buffer.
 Also runs `face-extra-invalidate-cache-functions' so secondary caches
-that depend on font metrics (e.g. space-width tables) are cleared too."
+that depend on font metrics (e.g. space-width tables) are cleared too.
+Also drops the visual-line cache: font and scale changes alter wrapping."
   (setq face-extra--face-cache nil)
+  (face-extra-vline-invalidate 'invalidate-cache)
   (run-hooks 'face-extra-invalidate-cache-functions))
 
 (defun face-extra--invalidate-all-caches ()
@@ -1236,11 +1360,10 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
       ;; different positions always cover the union of all dirty regions.
       (face-extra--schedule-pass3-flush
        (current-buffer)
-       (if (and face-extra--vline-beg
-                (>= face-extra--vline-beg beg)
-                (<= face-extra--vline-beg end))
-           face-extra--vline-beg
-         beg)
+       (let ((vb (face-extra-vline-beg)))
+         (if (and vb (>= vb beg) (<= vb end))
+             vb
+           beg))
        end)
       ;; Narrow beg/end to point's visual line, unless force-full is set.
       (if force-full
@@ -1255,12 +1378,10 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
       ;;   4. Visual-final wrap of non-final logical line → skip.
       ;; jit-lock does (goto-char start) before calling registered functions,
       ;; so (point) = beg (paragraph start), not the user's cursor.  Use
-      ;; face-extra--vline-beg (set by pre-command-hook before the keystroke)
+      ;; `face-extra-vline-beg' (set by pre-command-hook before the keystroke)
       ;; to find the actual visual line the user is editing.
-      (let ((pt (or (and face-extra--vline-beg
-                         (>= face-extra--vline-beg beg)
-                         (<  face-extra--vline-beg end)
-                         face-extra--vline-beg)
+      (let ((pt (or (let ((vb (face-extra-vline-beg)))
+                      (and vb (>= vb beg) (< vb end) vb))
                     (point))))
         (cond
          ;; Point outside the jit-lock chunk: skip entirely.
@@ -1400,51 +1521,155 @@ single keystroke may alter line width and cause a justified line to
 overflow before jit-lock can re-measure.  Other commands (navigation,
 etc.) are skipped immediately.
 
-Maintains a cached visual line in `face-extra--vline-beg' and
-`face-extra--vline-end':
-- If point is still within [vline-beg, vline-end) the cached values are
-  reused, saving two `vertical-motion' calls per keystroke.
-- If point has moved outside that range both are recomputed together."
+Maintains the visual-line cache (see `face-extra-vline-beg' and
+`face-extra-vline-next-beg'), which the callbacks receive as VBEG and VEND:
+- If point is within [beg, next) the cached line is reused: no
+  `vertical-motion' call.
+- If point is exactly at `next' (it has just crossed onto the next line,
+  typically by typing at the end of a line) that position is the new BOL,
+  so only one `vertical-motion' is needed to find the line after it.
+- Otherwise both are recomputed with two `vertical-motion' calls.
+Under `face-extra-vline-debug' the first two cases are checked against
+`vertical-motion'."
   (when (face-extra--typing-command-p this-command)
-    (let* ((pt (point))
-           ;; Reuse cache if point is still on the same visual line;
-           ;; otherwise recompute both beg and end via vertical-motion.
-           (vbeg (if (and face-extra--vline-beg
-                          face-extra--vline-end
-                          (>= pt face-extra--vline-beg)
-                          (<  pt face-extra--vline-end))
-                     face-extra--vline-beg
-                   (save-excursion
-                     (let ((fontification-functions nil))
-                       (vertical-motion 0)
-                       (setq face-extra--vline-beg (point))
-                       (vertical-motion 1)
-                       (setq face-extra--vline-end (point)))
-                     face-extra--vline-beg)))
-           (vend face-extra--vline-end))
-      ;; Dispatch to each pass-3 property that registered :before-keystroke.
-      (dolist (prop (gethash 3 face-extra--pass-order))
-        (let* ((entry   (gethash (cons prop 3) face-extra--registry))
-               (mode    (plist-get entry :mode))
-               (pre-cmd (plist-get entry :before-keystroke)))
-          (when (and pre-cmd mode (symbol-value mode))
-            (funcall pre-cmd vbeg vend)))))))
+    (let* ((pt   (point))
+           (beg  (face-extra-vline-beg))
+           (next (face-extra-vline-next-beg)))
+      (when face-extra-vline-debug
+        (face-extra--vline-count 'typing))
+      (cond
+       ;; Hit: point is on the cached line.
+       ((and beg next (>= pt beg) (< pt next))
+        (when face-extra-vline-debug
+          (face-extra--vline-validate "hit")))
+       ;; Chain: point sits exactly on the next line's BOL.
+       ((and beg next (= pt next))
+        (save-excursion
+          (let ((fontification-functions nil))
+            (vertical-motion 1)
+            (face-extra--vline-set pt (point))))
+        (when face-extra-vline-debug
+          (face-extra--vline-validate "chain")))
+       ;; Miss: recompute from scratch.
+       (t
+        (when face-extra-vline-debug
+          (face-extra--vline-count 'miss))
+        (save-excursion
+          (let ((fontification-functions nil)
+                vbeg)
+            (vertical-motion 0)
+            (setq vbeg (point))
+            (vertical-motion 1)
+            (face-extra--vline-set vbeg (point))))))
+      ;; Plain integers for the callbacks: a callback that edits the
+      ;; buffer must not see its arguments shift under it.
+      (let ((vbeg (face-extra-vline-beg))
+            (vend (face-extra-vline-next-beg)))
+        (face-extra--pre-command-dispatch vbeg vend)))))
+
+(defun face-extra--vline-validate (why)
+  "Compare the visual-line cache with `vertical-motion' at point; repair it.
+WHY is a short string naming the cache path being checked (\"hit\" or
+\"chain\").  Logs and counts a mismatch, then stores the true line so the
+callbacks see correct values.  Debug only: see `face-extra-vline-debug'."
+  (let ((pt (point)) tbeg tnext)
+    (save-excursion
+      (let ((fontification-functions nil))
+        (vertical-motion 0)
+        (setq tbeg (point))
+        (vertical-motion 1)
+        (setq tnext (point))))
+    (cl-incf face-extra--vline-checks)
+    (face-extra--vline-count (intern why))
+    (unless (and (eql tbeg (face-extra-vline-beg))
+                 (eql tnext (face-extra-vline-next-beg)))
+      (cl-incf face-extra--vline-mismatches)
+      (message "face-extra vline MISMATCH (%s): cached [%s,%s) true [%d,%d) pt=%d cmd=%s"
+               why (face-extra-vline-beg) (face-extra-vline-next-beg)
+               tbeg tnext pt this-command)
+      (face-extra--vline-set tbeg tnext))))
+
+(defun face-extra--vline-after-change (beg end len)
+  "Keep the visual-line cache honest across a buffer change.
+Buffer-local `after-change-functions' member.  BEG, END and LEN are the
+usual arguments.
+
+Changes that only alter text properties are ignored (see
+`face-extra--vline-chars-tick').
+
+The markers already follow ordinary single-character typing and deletion
+inside the line.  What they cannot know is when an edit changes which line
+a boundary belongs to, so the cache is dropped for:
+- any change other than a single-character insertion or deletion
+  (yank, undo, evil replace, multi-character completion, ...);
+- a newline inserted anywhere (splits the line);
+- whitespace inserted exactly at a cached boundary (it lands at the END of
+  the previous line, but the non-advancing marker stays before it);
+- a character deleted exactly at a cached boundary (backspace at BOL, or
+  deletion of a line's last character: the line structure changes)."
+  ;; Text-property-only changes (stamping) report as a replacement of
+  ;; `len' = END - BEG characters but leave the chars tick alone: ignore.
+  (let ((tick (buffer-chars-modified-tick)))
+    (unless (eql tick face-extra--vline-chars-tick)
+      (setq face-extra--vline-chars-tick tick)
+      (face-extra--vline-after-char-change beg end len))))
+
+(defun face-extra--vline-after-char-change (beg end len)
+  "Handle a real character change BEG END LEN.
+See `face-extra--vline-after-change' for the rules."
+  (let ((vb (face-extra-vline-beg))
+        (vn (face-extra-vline-next-beg)))
+    (when (and vb vn)
+      (cond
+       ;; Single-character insertion.
+       ((and (= len 0) (= end (1+ beg)))
+        (let ((c (char-after beg)))
+          (cond
+           ((eq c ?\n)
+            (face-extra-vline-invalidate 'after-change-newline))
+           ((and (or (= beg vb) (= beg vn))
+                 (memq c '(?\s ?\t)))
+            (face-extra-vline-invalidate 'after-change-space-at-boundary)))))
+       ;; Single-character deletion.
+       ((and (= beg end) (= len 1))
+        (when (or (= beg vb) (= beg vn))
+          (face-extra-vline-invalidate 'after-change-delete-at-boundary)))
+       (t
+        (when face-extra-vline-debug
+          (message "face-extra vline: multi-char change beg=%d end=%d len=%d cmd=%s"
+                   beg end len this-command))
+        (face-extra-vline-invalidate 'after-change-multi))))))
+
+(defun face-extra--pre-command-dispatch (vbeg vend)
+  "Call each pass-3 property's `:before-keystroke' with VBEG and VEND."
+  (dolist (prop (gethash 3 face-extra--pass-order))
+    (let* ((entry   (gethash (cons prop 3) face-extra--registry))
+           (mode    (plist-get entry :mode))
+           (pre-cmd (plist-get entry :before-keystroke)))
+      (when (and pre-cmd mode (symbol-value mode))
+        (funcall pre-cmd vbeg vend)))))
 
 (defun face-extra--enable-dispatch-pass3 ()
   "Register `face-extra--dispatch-pass3' as a jit-lock function.
-Also adds `face-extra--pre-command' to `pre-command-hook' buffer-locally.
+Also adds `face-extra--pre-command' to `pre-command-hook' and
+`face-extra--vline-after-change' to `after-change-functions',
+buffer-locally.
 `jit-lock-register' is buffer-local; this must be called in each buffer
 that requires pass-3 dispatch.  Called by `face-extra-mode-require' (via
 `face-extra--enable-dispatch') when pass-3 properties exist.  Idempotent."
   (jit-lock-register #'face-extra--dispatch-pass3)
-  (add-hook 'pre-command-hook #'face-extra--pre-command nil t))
+  (add-hook 'pre-command-hook #'face-extra--pre-command nil t)
+  (add-hook 'after-change-functions #'face-extra--vline-after-change nil t))
 
 (defun face-extra--disable-dispatch-pass3 ()
   "Unregister `face-extra--dispatch-pass3' from jit-lock in the current buffer.
-Also removes `face-extra--pre-command' from `pre-command-hook'.
+Also removes the hooks added by `face-extra--enable-dispatch-pass3' and
+drops the visual-line cache.
 Called by `face-extra-mode-release' when the ref count reaches zero."
   (jit-lock-unregister #'face-extra--dispatch-pass3)
-  (remove-hook 'pre-command-hook #'face-extra--pre-command t))
+  (remove-hook 'pre-command-hook #'face-extra--pre-command t)
+  (remove-hook 'after-change-functions #'face-extra--vline-after-change t)
+  (face-extra-vline-invalidate 'disable))
 
 
 ;;;; ================================================================

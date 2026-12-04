@@ -407,6 +407,113 @@ Restores original values on exit."
                          unless (eq k 'run-prop) append (list k v))))))
 
 ;;; -----------------------------------------------------------------------
+;;; Visual-line cache (markers + after-change coherence)
+;;; -----------------------------------------------------------------------
+;;
+;; `vertical-motion' needs a real window, so these tests exercise only the
+;; marker and `face-extra--vline-after-change' logic.  The sample text is
+;; "I am a fish /and so are you": line 1 is [1,13), its next-BOL is 13 (the
+;; "a" of "and"), line 2 is [13,20).
+
+(defmacro fe-test--with-vline (beg next &rest body)
+  "Run BODY in a temp buffer with the vline cache set to [BEG, NEXT)."
+  (declare (indent 2))
+  `(with-temp-buffer
+     (insert "I am a fish and so are you")
+     (add-hook 'after-change-functions #'face-extra--vline-after-change nil t)
+     (face-extra--vline-set ,beg ,next)
+     ,@body))
+
+(ert-deftest fe-vline-insert-mid-line-shifts-next ()
+  (fe-test--with-vline 1 13
+    (goto-char 5) (insert "x")
+    (should (= (face-extra-vline-beg) 1))
+    (should (= (face-extra-vline-next-beg) 14))))
+
+(ert-deftest fe-vline-nonspace-at-next-boundary-stays-before-char ()
+  (fe-test--with-vline 1 13
+    (goto-char 13) (insert "x")
+    (should (= (face-extra-vline-beg) 1))
+    (should (= (face-extra-vline-next-beg) 13))))
+
+(ert-deftest fe-vline-space-at-boundary-invalidates ()
+  (fe-test--with-vline 1 13
+    (goto-char 13) (insert " ")
+    (should-not (face-extra-vline-beg)))
+  (fe-test--with-vline 13 20
+    (goto-char 13) (insert " ")
+    (should-not (face-extra-vline-beg))))
+
+(ert-deftest fe-vline-newline-invalidates ()
+  (fe-test--with-vline 1 13
+    (goto-char 5) (insert "\n")
+    (should-not (face-extra-vline-beg))))
+
+(ert-deftest fe-vline-single-deletion-mid-line-keeps-cache ()
+  (fe-test--with-vline 1 13
+    (delete-region 4 5)
+    (should (= (face-extra-vline-beg) 1))
+    (should (= (face-extra-vline-next-beg) 12))))
+
+(ert-deftest fe-vline-deletion-at-boundary-invalidates ()
+  ;; Last character of the line (collapses the next marker).
+  (fe-test--with-vline 1 13
+    (delete-region 12 13)
+    (should-not (face-extra-vline-beg)))
+  ;; Backspace at BOL: the deleted char belonged to the previous line.
+  (fe-test--with-vline 13 20
+    (delete-region 12 13)
+    (should-not (face-extra-vline-beg))))
+
+(ert-deftest fe-vline-multi-char-change-invalidates ()
+  (fe-test--with-vline 1 13
+    (delete-region 3 6)
+    (should-not (face-extra-vline-beg)))
+  (fe-test--with-vline 1 13
+    (goto-char 5) (insert "abc")
+    (should-not (face-extra-vline-beg))))
+
+(ert-deftest fe-vline-invalidate-is-safe ()
+  (with-temp-buffer
+    (face-extra-vline-invalidate)       ; never set: no-op
+    (should-not (face-extra-vline-beg)))
+  (fe-test--with-vline 1 13
+    (face-extra-vline-invalidate)
+    (face-extra-vline-invalidate)       ; idempotent
+    (should-not (face-extra-vline-beg))
+    (should-not (face-extra-vline-next-beg))))
+
+(ert-deftest fe-vline-property-only-change-keeps-cache ()
+  ;; Stamping text properties calls `after-change-functions' with the same
+  ;; arguments as a one-character replacement; it must not drop the cache.
+  (fe-test--with-vline 1 13
+    (put-text-property 5 6 'display '(space :width 3))
+    (put-text-property 1 13 'face 'bold)
+    (should (= (face-extra-vline-beg) 1))
+    (should (= (face-extra-vline-next-beg) 13))
+    ;; Real character changes are still seen: a multi-char deletion drops it.
+    (delete-region 3 6)
+    (should-not (face-extra-vline-beg))))
+
+(ert-deftest fe-vline-debug-stats-attribute-invalidations ()
+  (fe-test--with-vline 1 13
+    (setq face-extra-vline-debug t)
+    (face-extra-vline-stats-reset)
+    (goto-char 5) (insert "\n")         ; after-change: newline
+    (should (eq 1 (cdr (assq 'inv:after-change-newline face-extra--vline-stats))))
+    ;; Already invalid: a second invalidation is not counted.
+    (face-extra-vline-invalidate 'reflow)
+    (should-not (assq 'inv:reflow face-extra--vline-stats))
+    (face-extra--vline-set 1 13)
+    (face-extra-vline-invalidate 'reflow)
+    (should (eq 1 (cdr (assq 'inv:reflow face-extra--vline-stats))))))
+
+(ert-deftest fe-vline-invalidate-cache-drops-line ()
+  (fe-test--with-vline 1 13
+    (face-extra--invalidate-cache)
+    (should-not (face-extra-vline-beg))))
+
+;;; -----------------------------------------------------------------------
 ;;; Run
 ;;; -----------------------------------------------------------------------
 
