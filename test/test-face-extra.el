@@ -449,21 +449,34 @@ Restores original values on exit."
     (goto-char 5) (insert "\n")
     (should-not (face-extra-vline-beg))))
 
-(ert-deftest fe-vline-single-deletion-mid-line-keeps-cache ()
+(ert-deftest fe-vline-any-deletion-invalidates ()
+  ;; A shorter line can pull a word up from the next line, or move its own
+  ;; first word up onto the previous line; the cache cannot tell, so every
+  ;; deletion drops it (observed live as validator mismatches on backspace).
+  ;; Mid-line, away from either boundary:
   (fe-test--with-vline 1 13
     (delete-region 4 5)
-    (should (= (face-extra-vline-beg) 1))
-    (should (= (face-extra-vline-next-beg) 12))))
-
-(ert-deftest fe-vline-deletion-at-boundary-invalidates ()
-  ;; Last character of the line (collapses the next marker).
+    (should-not (face-extra-vline-beg)))
+  ;; Inside the first word of the line:
+  (fe-test--with-vline 13 20
+    (delete-region 14 15)
+    (should-not (face-extra-vline-beg)))
+  ;; Last character of the line (collapses the next marker):
   (fe-test--with-vline 1 13
     (delete-region 12 13)
     (should-not (face-extra-vline-beg)))
-  ;; Backspace at BOL: the deleted char belonged to the previous line.
+  ;; Backspace at BOL: the deleted char belonged to the previous line:
   (fe-test--with-vline 13 20
     (delete-region 12 13)
     (should-not (face-extra-vline-beg))))
+
+(ert-deftest fe-vline-deletion-reason-is-attributed ()
+  (fe-test--with-vline 1 13
+    (setq face-extra-vline-debug t)
+    (face-extra-vline-stats-reset)
+    (delete-region 4 5)
+    (should (eq 1 (cdr (assq 'inv:after-change-delete
+                             face-extra--vline-stats))))))
 
 (ert-deftest fe-vline-multi-char-change-invalidates ()
   (fe-test--with-vline 1 13
@@ -491,9 +504,18 @@ Restores original values on exit."
     (put-text-property 1 13 'face 'bold)
     (should (= (face-extra-vline-beg) 1))
     (should (= (face-extra-vline-next-beg) 13))
-    ;; Real character changes are still seen: a multi-char deletion drops it.
+    ;; Real character changes are still seen: a deletion drops it.
     (delete-region 3 6)
     (should-not (face-extra-vline-beg))))
+
+(ert-deftest fe-vline-insertion-mid-line-still-keeps-cache ()
+  ;; Insertions can only wrap a word DOWN, which the overflow prediction
+  ;; and the reflow refresh handle, so ordinary typing must stay a hit.
+  (fe-test--with-vline 1 13
+    (goto-char 5) (insert "a")
+    (goto-char 6) (insert "b")
+    (should (= (face-extra-vline-beg) 1))
+    (should (= (face-extra-vline-next-beg) 15))))
 
 (ert-deftest fe-vline-debug-stats-attribute-invalidations ()
   (fe-test--with-vline 1 13

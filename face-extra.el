@@ -359,10 +359,11 @@ validator never ran, which is different from zero mismatches.")
 (defvar-local face-extra--vline-stats nil
   "Alist (KEY . COUNT) of cache events, kept only while debugging.
 Keys: `typing' (pre-command saw a typing command), `hit', `chain', `miss'
-(which cache path it took), and `inv:REASON' for every invalidation that
-dropped a valid cache, where REASON says who asked (`reflow', `resize',
-`invalidate-cache', `disable', `after-change-newline',
-`after-change-space-at-boundary', `after-change-delete-at-boundary',
+(which cache path it took), `refresh-keep' (a reflow re-checked the cache
+and it was still right), and `inv:REASON' for every invalidation that
+dropped a valid cache, where REASON says who asked (`resize',
+`invalidate-cache', `disable', `refresh-moved', `after-change-newline',
+`after-change-space-at-boundary', `after-change-delete',
 `after-change-multi', or `unspecified').  Reset with
 `face-extra-vline-stats-reset'.")
 
@@ -1597,16 +1598,23 @@ usual arguments.
 Changes that only alter text properties are ignored (see
 `face-extra--vline-chars-tick').
 
-The markers already follow ordinary single-character typing and deletion
-inside the line.  What they cannot know is when an edit changes which line
-a boundary belongs to, so the cache is dropped for:
-- any change other than a single-character insertion or deletion
+The markers already follow ordinary single-character insertion inside
+the line.  What they cannot know is when an edit changes which line a
+boundary belongs to, so the cache is dropped for:
+- ANY deletion.  A shorter line can pull a word up from the next line
+  (the true next BOL moves later than the marker) and a shortened first
+  word can move up onto the previous line (the true BOL moves earlier).
+  Both depend on measured widths the cache does not have; observed live
+  as validator mismatches on backspace.  Insertions do not need this: they
+  can only wrap a word DOWN, which the overflow prediction and the
+  reflow's `face-extra-vline-refresh' already handle.  Conservative on
+  purpose; a width-based prediction can later keep safe deletions as hits
+  (ARCHITECTURE.org §2.5a);
+- any other change that is not a single-character insertion
   (yank, undo, evil replace, multi-character completion, ...);
 - a newline inserted anywhere (splits the line);
 - whitespace inserted exactly at a cached boundary (it lands at the END of
-  the previous line, but the non-advancing marker stays before it);
-- a character deleted exactly at a cached boundary (backspace at BOL, or
-  deletion of a line's last character: the line structure changes)."
+  the previous line, but the non-advancing marker stays before it)."
   ;; Text-property-only changes (stamping) report as a replacement of
   ;; `len' = END - BEG characters but leave the chars tick alone: ignore.
   (let ((tick (buffer-chars-modified-tick)))
@@ -1630,10 +1638,9 @@ See `face-extra--vline-after-change' for the rules."
            ((and (or (= beg vb) (= beg vn))
                  (memq c '(?\s ?\t)))
             (face-extra-vline-invalidate 'after-change-space-at-boundary)))))
-       ;; Single-character deletion.
-       ((and (= beg end) (= len 1))
-        (when (or (= beg vb) (= beg vn))
-          (face-extra-vline-invalidate 'after-change-delete-at-boundary)))
+       ;; Any deletion: see the docstring of `face-extra--vline-after-change'.
+       ((and (= beg end) (> len 0))
+        (face-extra-vline-invalidate 'after-change-delete))
        (t
         (when face-extra-vline-debug
           (message "face-extra vline: multi-char change beg=%d end=%d len=%d cmd=%s"

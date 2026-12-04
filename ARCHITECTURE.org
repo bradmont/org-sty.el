@@ -332,21 +332,78 @@ property it writes today, so extending to all lines later is an extension,
 not a rewrite.  Natural width for paragraph-final lines (currently never
 stamped, so they always take the cold path) is a follow-on.
 
+*** Per-line BOL metadata
+
+=text-align--stamp= records per-line facts as text properties at each
+visual-line BOL.  They are the data source for the wrap predictions above
+and are what a future =face-extra= line-metrics layer (step 3) takes over.
+All are cleared by =text-align--justify-clear= (mode disable, font or scale
+change); =text-align--pre-clear-stamps= (the pass-3 walk's pre-clear) leaves
+them alone.  Only non-final justified lines are stamped, so paragraph-final
+lines carry none of their own (step 5).
+
+| property                         | value                                           |
+|----------------------------------+-------------------------------------------------|
+| =text-align--line-natural=       | natural (unstamped) pixel width of this line    |
+| =text-align--line-length=        | characters in this line (=lend - lbeg=)         |
+| =text-align--line-next-word=     | pixel width of the first word of the NEXT line  |
+| =text-align--line-prev-slack=    | unused pixels on the PREVIOUS line              |
+| =text-align--line-justified=     | non-nil while justify stamps are present        |
+| =text-align--line-hash=          | content hash at last stamp (skip unchanged)     |
+
+Two predictions use them:
+- Underflow into this line: after a deletion,
+  =natural - char-px + space-px + next-word <= avail=
+  means the next line's first word flows up.
+- Backward flow of this line's first word: after a deletion inside it,
+  =first-word-px + space-px <= prev-slack=
+  means it now fits on the previous line.  This needs this line's first-word
+  width (not stored yet; it can be kept current from the character-width
+  cache without measuring, like =natural=).
+
+=text-align--line-prev-slack= is the odd one out: it describes the line
+BEFORE the BOL it sits on, so it is written by the previous line's stamp at
+that line's END, not by the line's own stamp.  Storing it on the line that
+needs it avoids a lookup of the previous BOL (a =vertical-motion= -1 or a
+back-link).  It is as fresh as the last stamp of the previous line, and
+like =line-natural= it is not refreshed by the delete ring-walk; absent
+means unknown.  Because every one of these is a hint that can be stale, the
+predictions MUST carry a safety margin (about one character width) and
+treat unknown as "possible".  An over-eager prediction costs one recompute;
+an under-eager one leaves the cache silently wrong, so the margin errs on
+the side of invalidating.  "First word" must match Emacs's actual break
+rule, which has not been verified against hyphens and other break
+characters.
+
 *** Implementation order
 
 1. Two-marker cache, after-change coherence, =face-extra-vline-invalidate=,
    debug validator.  No behaviour change in handlers.
-   IMPLEMENTED on branch =vline-markers= (uncommitted at time of writing).
+   IMPLEMENTED on branch =vline-markers=.
    Public: =face-extra-vline-beg=, =face-extra-vline-next-beg=,
-   =face-extra-vline-invalidate=, =face-extra-vline-debug=.  The cache is
-   invalidated by: =face-extra--invalidate-cache= (font/scale), window width
-   change (=horizontal-layout--window-size-change=), the end of
-   =text-align--post-command-reflow=, and =face-extra--vline-after-change=
-   (non-single-char edits, newline, whitespace or deletion at a boundary).
+   =face-extra-vline-invalidate=, =face-extra-vline-refresh=,
+   =face-extra-vline-debug=.  The cache is invalidated by:
+   =face-extra--invalidate-cache= (font/scale), window width change
+   (=horizontal-layout--window-size-change=), =face-extra--vline-after-change=
+   (ANY deletion, any other non-single-character edit, newline, whitespace
+   inserted at a boundary; text-property-only changes are ignored via
+   =buffer-chars-modified-tick=), and =text-align--post-command-reflow=,
+   which refreshes instead: one =vertical-motion=, cache kept if the line
+   after the cached BOL still starts at the cached next-BOL.
+   Why every deletion invalidates (measured, not assumed): live validator
+   runs showed backspace leaving the cache wrong in both directions, with
+   the true next-BOL later than the marker (a word flowed up from the next
+   line) and the true BOL earlier (a shortened first word flowed up onto
+   the previous line).  Insertions can only wrap a word down, which the
+   overflow prediction and the reflow refresh already catch (54 hits, 0
+   mismatches in one live run).  The rule is deliberately conservative: it
+   costs a deletion key a full recompute, no worse than before the cache
+   existed.  Step 3 below replaces it with a width-based prediction (see
+   "Per-line BOL metadata") that keeps safe deletions as hits.
    NOT yet invalidated (known gaps; the debug validator is the check):
    display overlays that change wrapping without a buffer change
-   (=org-cite-appear=, =org-appear=), pass-3 stamps that change wrapping
-   (the known one-pixel overflow), and the space-deletion fallback path.
+   (=org-cite-appear=, =org-appear=) and pass-3 stamps that change wrapping
+   (the known one-pixel overflow).
    The callbacks' =:before-keystroke= signature is unchanged and still
    receives plain integers.
 2. Context struct and =:pre-change= / =:post-change= dispatch; port

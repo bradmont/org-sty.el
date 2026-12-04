@@ -894,6 +894,37 @@ underflow: when the slack after a deletion would exceed next-word-px plus
 a space width, a word can flow back from the next line and a full
 paragraph reflow is needed.")
 
+(defconst text-align--line-prev-slack-prop 'text-align--line-prev-slack
+  "Text property on visual-line BOL: unused pixels on the PREVIOUS line.
+Value is (zone - natural-px) of the line that ends where this one begins,
+an integer; negative means the previous line already overflows its zone.
+
+Purpose: backward reflow detection.  When characters are deleted from the
+FIRST word of this line, that word may become short enough to fit back onto
+the previous line.  The test is
+  (first-word-px + space-px <= prev-slack)
+and needs only this line's own BOL, with no lookup of the previous line's
+BOL (which would cost a `vertical-motion' -1 or a stored back-link).
+
+Ownership: the value describes the line BEFORE this BOL, so it is written
+by the stamp of that previous line, at its END (= this line's BOL), and not
+by this line's own stamp.  `text-align--stamp' therefore leaves it alone
+when it clears the per-line metadata over [lbeg, lend) at its own BOL and
+instead clears stale copies strictly inside that range.  Written only for
+non-final justified lines, so the first line of a logical line carries none;
+the line after a paragraph's last stamped line does carry one.
+
+Freshness contract: as of the last `text-align--stamp' of the previous
+line.  Typing on the previous line since then is not reflected (the live
+ring-walk keeps `text-align--line-natural-px', not this property), and like
+`text-align--line-natural-prop' it is not refreshed by the delete
+ring-walk.  Absent means unknown.  A consumer must therefore treat it as a
+hint and keep a safety margin; a stale-high value predicts a backward flow
+that does not happen (cost: one recompute), a stale-low value misses one
+\(cost: a stale cache the validator reports).  Cleared with the other
+per-line metadata by `text-align--justify-clear' on mode disable and on
+font or scale changes.  Not touched by `text-align--pre-clear-stamps'.")
+
 (defconst text-align--line-justified-prop 'text-align--line-justified
   "Text property on visual-line BOL: non-nil when justify stamps are present.
 Set to t by `text-align--stamp' after stamps are applied; removed by
@@ -959,11 +990,12 @@ natural-space-px and is stable across keystrokes.  It is cleared by
     ;; Clear line-hash stamps so re-justify runs fresh after a clear.
     ;; This ensures font/scale changes are picked up: when the mode is
     ;; re-applied after text-scale-mode, this runs and invalidates hashes.
-    (remove-text-properties beg end (list text-align--line-hash-prop      nil
-                                          text-align--line-natural-prop   nil
-                                          text-align--line-length-prop    nil
-                                          text-align--line-justified-prop nil
-                                          text-align--line-next-word-prop nil))
+    (remove-text-properties beg end (list text-align--line-hash-prop       nil
+                                          text-align--line-natural-prop    nil
+                                          text-align--line-length-prop     nil
+                                          text-align--line-justified-prop  nil
+                                          text-align--line-next-word-prop  nil
+                                          text-align--line-prev-slack-prop nil))
     ;; Also clear debug lend markers.
     (let ((pos beg))
       (while (< pos end)
@@ -1174,6 +1206,18 @@ is explicitly neutralised before measuring to keep measurements clean."
                                text-align--line-length-prop (- lend lbeg))
             (put-text-property lbeg (1+ lbeg)
                                text-align--line-justified-prop t)
+            ;; Unused pixels on THIS line, recorded at the NEXT line's BOL
+            ;; (= lend) for backward-reflow detection; see
+            ;; `text-align--line-prev-slack-prop'.  Stale copies strictly
+            ;; inside (lbeg, lend) are cleared here; the one AT lbeg belongs
+            ;; to the previous line's stamp and must be left alone, which is
+            ;; why the prop is not in the clear list above.
+            (remove-text-properties (1+ lbeg) lend
+                                    (list text-align--line-prev-slack-prop nil))
+            (when (< lend (point-max))
+              (put-text-property lend (1+ lend)
+                                 text-align--line-prev-slack-prop
+                                 (- zone text-px)))
             ;; Store the pixel width of the first word on the NEXT visual
             ;; line so the delete pre-command path can detect underflow:
             ;; when enough characters are deleted that slack ≥ next-word-px
