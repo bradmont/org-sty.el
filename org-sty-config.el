@@ -229,11 +229,15 @@ quote font-lock keyword) are recalculated with the new theme."
                    ;; installs the (:inherit body) remap on org-footnote.
                    (org-footnote-extra-mode 1)
 
-                   ;; superscripts & subscripts are set relative to 'default rather
-                   ;; than 'body; make them 0.8x 'body
+                   ;; Superscripts & subscripts: 0.8x the height of the face
+                   ;; on the character.  A plain-number (height N) display spec
+                   ;; is a multiple of `default', so it gives the same absolute
+                   ;; size in body and in smaller contexts like footnotes.  The
+                   ;; expression form is evaluated with `height' bound to the
+                   ;; current face's height, so it scales with the context.
                    (setq-local org-script-display
-                               '(((raise -0.3) (height 1.6))
-                                 ((raise 0.3) (height 1.6))
+                               '(((raise -0.3) (height (* 0.8 height)))
+                                 ((raise 0.3) (height (* 0.8 height)))
                                  ((raise -0.5)) ((raise 0.5))))
                    
                    (horizontal-layout-mode 1)
