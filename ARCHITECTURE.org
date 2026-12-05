@@ -365,7 +365,7 @@ Two predictions use them:
   means it now fits on the previous line.  This needs this line's first-word
   width (not stored yet; it is subject to the exactness rule below).
 
-*Exactness rule for word widths (decided; not yet implemented).* A word
+*Exactness rule for word widths (decided; implemented in 3a).* A word
 width used as a prediction input MUST be exact.  A cache-only partial sum
 is not acceptable.  Today's =text-align--measure-chars-px= treats a
 character-width cache miss as 0 px, so the stored next-word width is an
@@ -383,21 +383,22 @@ holds only because the reflow is idempotent.
 
 The rule:
 - If every character of the word is in the cache, use the sum.
-- If ANY character misses, measure the word with =window-text-pixel-size=
-  and use that result (it also accounts for kerning, which a per-character
-  sum cannot).  Never use a partial sum.
+- If ANY character misses, measure that character on its own with
+  =window-text-pixel-size=, cache it, and sum.  (Revised from "measure the
+  whole word", which would also have captured kerning; the char-wise form
+  was chosen so the cache warms as a side effect and the result is the same
+  number whether the cache was cold or warm.)  Never use a partial sum: if
+  a character cannot be measured, the word width is unknown (=nil=).
 - The measurement is allowed in the pre-change phase: the buffer has not
   changed yet and the delete handler already measures the deleted
   character there.
 - Cost: more expensive on a cold buffer, bounded by the number of distinct
-  words touched, and paid once per word if the result is cached (by face and
-  word string; the cache choice is open).  The cost is accepted in exchange
-  for correctness.
-- Open point to verify when implemented: a range that starts at a wrapped
-  visual-line BOL may include the line's =wrap-prefix= width in the
-  measurement.  The word measurement must exclude it (for example by
-  subtracting the known prefix, or by measuring from a position after BOL),
-  otherwise the width is overstated by the margin.
+  (face, character) pairs touched (tens per paragraph), each measured once.
+  The cost is accepted in exchange for correctness.
+- A range that starts at a visual-line BOL includes the line's prefix width
+  in a =window-text-pixel-size= measurement (measured: 44 px vs 8 px).  The
+  word measurement must exclude it; it does, because each character is
+  measured bare (prefix stripped for the call).
 - The same rule covers the stored first-word width of the current line (for
   backward flow) and the per-line =next-word= property written by the stamp.
   The stamp path, which already runs in the walk after display has settled,
@@ -477,6 +478,220 @@ are called.
 - *Removed.* =:before-keystroke= and the =(vbeg vend)= callback signature.
   =text-align= was its only user.
 
+*** Step 3 specifics (three testable chunks)
+
+Step 3 is large, so it lands as three chunks, each live-testable on its own.
+Each chunk is behaviour-visible only where stated.  Everything else must
+behave as the committed step 2.
+
+*3a — Width cache and exact word widths in =face-extra=.*
+- The per-character width cache moves from =text-align= to =face-extra=
+  (=face-extra--char-width-cache=, buffer-local, key shape unchanged:
+  =((FACE . CHAR) . DISPLAY)=).  It is cleared by
+  =face-extra--invalidate-cache= (font, scale, resize), which replaces
+  =text-align--clear-char-width-cache= as its owner.  The old variable name
+  stays as an alias so no =text-align= call site changes in this chunk.
+- Public API (§7.3): =face-extra-char-pixel-width (POS &optional WINDOW)=
+  returns the cached width or measures one character and caches it
+  (=nil= for invisible characters, never cached);
+  =face-extra-word-pixel-width (BEG END &optional WINDOW)= is the sum of
+  =face-extra-char-pixel-width= over the visible characters: a cached
+  character is a lookup, a missing one is measured on its own and cached
+  (decision: miss -> measure char-wise and fill the cache, not measure the
+  whole word).  A partial sum is never returned: the result is =nil= for an
+  empty or fully invisible range, or when no window is available.  Every
+  single-character measurement strips =line-prefix= / =wrap-prefix= from
+  the character for its duration and restores them (see Status below).
+  The cost amortises
+  quickly: a paragraph has tens of distinct (face, char) pairs.  The sum
+  ignores kerning between characters; the debug command below shows how
+  large that is.  Word widths are not cached (open choice, see above).
+- =text-align--stamp= computes =next-word= with the exact API instead of the
+  cache-only =text-align--measure-chars-px= (which is then unused).  The
+  underflow check in =text-align--pre-change= therefore sees a value on
+  every stamped line.
+- A debug command compares, at each stamped line start, a direct
+  measurement of the word against the per-character sum (the kerning
+  difference).  It cannot reveal a prefix in the measurement: both numbers
+  would carry it.
+- Verification: batch ERT for the API with =window-text-pixel-size= stubbed
+  (full hit, miss -> char-wise measure + fill, only missing chars measured,
+  invisible, never partial, prefix stripped during measurement and
+  restored).
+- Status: IMPLEMENTED (uncommitted).  MEASURED live (quote/footnote with a
+  wrap-prefix): the same character is 44 px wide measured at a wrapped line
+  start and 8 px mid-line, so =window-text-pixel-size= DOES include the
+  =wrap-prefix= (and, by the same mechanism, =line-prefix=) of the character
+  at FROM.  An earlier belief that it does not was wrong.  Fix:
+  =face-extra--measure-char-bare= removes both properties at the character
+  for the duration of the measurement (=with-silent-modifications=, restored
+  in =unwind-protect=) and every single-character measurement goes through
+  =face-extra-char-pixel-width=: the post-command ring-walk, the delete
+  pre-change, =text-align--natural-space-px= and the warm command no longer
+  call =window-text-pixel-size= themselves.  Any cache entry written by the
+  old code for a character that began a visual line was inflated by the
+  margin (a possible cause of some earlier natural-width drift; not
+  confirmed).
+
+*3b — =start-beg= for edits that belong to the previous line.*
+- =face-extra--fill-line-context= sets =start-beg= to
+  =(face-extra-line-prev-beg ctx)= when the edit's position lies before
+  =beg=: a backward delete with point at =beg= (the deleted character is the
+  previous line's trailing space), and, once 3c supplies the prediction, an
+  edit inside the first word that is predicted to fit on the previous line.
+  Otherwise =start-beg = beg= as now.
+- =text-align--post-command-delete-restamp= and the reflow start from
+  =start-beg=, and line ends are recomputed from the CLEAN geometry at
+  =start-beg= (never from the pre-edit =beg=, which may now be mid-word).
+  The pre-change clears stamps from =start-beg= to the end of point's line.
+- Deviation from the first draft: when the edit belongs to the previous
+  line, =text-align--pre-change= chooses the =reflow= action, not the
+  single-line restamp.  Removing a line's trailing break space glues its
+  last word to the next line's first word, which then wraps as a whole:
+  BOTH lines change and everything below may shift, so restamping one line
+  would leave the second cleared (ragged) until the idle flush.  The ring
+  and natural width describe point's line, not the line the deleted
+  character belonged to, so the ring path is not taken either (=ring-warm=
+  is forced false), and the reflow does not build a ring for the pre-edit
+  BOL (=text-align--edit-line-beg= nil).  The next keystroke is cold, as it
+  is after any fallback.
+- =prev-beg= is computed in the pre-change phase with one =vertical-motion
+  -1= while the buffer and stamps still match the display.  Only this edit
+  class pays for it (the "previous-line link left by the walk" idea is not
+  implemented: nothing stores it).
+- Status: IMPLEMENTED (uncommitted), batch-verified only (context fill:
+  backspace at BOL, edits inside the line, no previous line).  First-word
+  edits that a prediction says will fit upward need 3c's prediction.
+- Verification (live): backspace at a visual BOL; the =jd= trace shows
+  =PREV-LINE start-beg=..= and a =reflow= starting at the previous line's
+  BOL; the line the deleted character belonged to is re-justified.
+
+*3c — Dispatcher-side natural width and wrap prediction.*  (The =:reserve=
+part of the original 3c is split off as 3d below: it changes the UNITS of
+=natural= and =avail= and so every number the stamp computes, which cannot
+be validated without a window and should not ride along with a change of
+who computes what.)
+
+Units, interim (until 3d): =avail= is the window body width in pixels and
+=natural= is the line width as =text-align--stamp= measures it, that is
+=window-text-pixel-size= over =[lbeg, lend)=, including the line's prefix,
+the right-margin after-string and the trailing break space.  Both are in the
+same units, which is all a comparison needs, and it is what justify uses
+today (=zone = avail= for =justify=).  They are NOT yet the text-only values
+the contract in §2.5a describes.
+
+- Ownership.  The per-line BOL properties =natural=, =next-word= and
+  =prev-slack= are defined by =face-extra= (=face-extra-line-natural-prop=,
+  =face-extra-line-next-word-prop=, =face-extra-line-prev-slack-prop=);
+  =text-align= keeps its =text-align--line-*-prop= names as aliases of the
+  same symbols, so existing writers and its clear function are unchanged.
+  Interim: =text-align--stamp= is still the only writer.
+- Context.  =face-extra--fill-line-context= fills =avail= (window body
+  pixels), =natural= (the stored property at =beg=, nil if never stamped)
+  and, for deletion, =edit-px= (the width of the character about to go,
+  measured with =face-extra-char-pixel-width= if not cached).  For
+  insertion =edit-px= is the cached width of the key about to be typed, or
+  nil; the predictor then uses the same conservative bound justify uses
+  today (cached =?W=, else 1.5 times the cached space width).  There is no
+  extra safety margin on top of that: lines are justified, so a margin of a
+  character would predict overflow on a large share of keystrokes.  (This
+  deviates from the first draft, "about one character width".)
+- Prediction.  A pure function =face-extra--predict-wrap= returns
+  =overflow= when =natural + edit-px > avail= (insertion), =underflow= when
+  =avail - (natural - edit-px) >= next-word + break-space-px= (deletion, the
+  break space being the character before =next-beg=), else nil.  It returns
+  nil when an input is unknown.  The result is passed as =WRAP= to
+  =:pre-change= and stored in =predicted=.  It needs no ring: it reads the
+  stored properties, so it also works on a cold line.
+- Post-change.  Before the handlers run, the dispatcher keeps the stored
+  =natural= of the edited line current (plus the width of the typed
+  character, minus the deleted one; skipped when the edit belongs to the
+  previous line) and discovers wraps the prediction missed: the same two
+  tests on the new numbers.  =WRAP= is passed to =:post-change=.
+- =text-align= consumes =WRAP= and drops its own prediction:
+  =text-align--line-natural-px= and =text-align--line-zone-px= are removed
+  (the ring is valid iff it exists and =ring-lbeg= equals the line's BOL).
+  Overflow or underflow, predicted or discovered, takes the reflow path;
+  otherwise the existing ring-walk / restamp choices stand.  The stale-ring
+  "average character width" heuristic is replaced by the exact test when
+  =natural= is known, and by the conservative default (clear the next
+  line's stamps, reflow) when it is not.
+- No dispatcher code reads the live visual-line cache after a change: the
+  typing-time jit-lock narrowing and the idle-flush start take the line from
+  the context's =start-beg=.  This removes the wasted walk of the
+  paragraph's first visual line on every deletion (measured:
+  =pre-clear [first-line]= on every backspace).
+- Not changed here: =natural= still includes the break space (the C-case
+  =slack=-5= observation stands), and the first-word / =prev-slack= backward
+  prediction (case B) is not built: it needs the first-word width stored per
+  line, which nothing writes yet.
+- Status: IMPLEMENTED (uncommitted), batch-verified only (9 new
+  =fe-wrap/*= tests: predictor, post-change bookkeeping, context fill, WRAP
+  reaching both handlers; clean-copy compile; known 9 failures unchanged).
+  Behaviour differences to expect live: underflow is now predicted on a cold
+  ring too (the old check needed a warm ring); the stale-ring heuristic
+  =slack < 1.5 * average character width= is gone; a discovered wrap
+  (=jd post: wrap=... overrides action=...=) reflows even when the action
+  chosen pre-edit was a ring-walk or restamp; the ring-walk no longer
+  checks overflow itself.  The explicit "clear the next line" on a
+  discovered overflow is not repeated: the reflow's pre-clear covers it.
+- Regression found in the first live run and fixed: the ring-live decisions
+  (=text-align--pre-clear-stamps=, the ring-live skip in
+  =text-align--apply=, =edit-beg= in =text-align--stamp=) still read the
+  live visual-line cache, which a deletion drops.  With the typing walk now
+  narrowed to the context's edit line, every ring-walk deletion was followed
+  by a pre-clear, re-measure and restamp of the edited line, defeating the
+  ring.  They now use =text-align--live-line-beg=: the context's edit line
+  while a typing command runs (no idle time), the cache otherwise.
+- Case B (=backflow=) added after live testing.  Reported: a word typed at
+  the end of line 1 wraps to line 2; backspacing it does not bring the
+  shortened word back to line 1 until almost nothing is left, although it
+  would fit.  Reading the code (not measured): the edit is in the first
+  word of a continuation line, nothing looked at the previous line, whose
+  stamps keep it full, so only line 2 was re-worked.  Now: on a deletion
+  inside the first word of a continuation line, =face-extra--fill-line-metrics=
+  fills =first-word= (exact char-wise width of that word, only for such
+  edits) and =prev-slack= (the BOL property the previous line's stamp
+  writes); =face-extra--backflow-p= is
+  =first-word + first-word-break - edit-px <= prev-slack=.  =first-word= is
+  characters only (so a break at a hyphen can be handled by changing where
+  the word ends); =first-word-break= is the width of the whitespace that
+  ends it, 0 when the word ends at a newline or buffer end (nothing needs
+  room there).  The previous line's own break space is already in its
+  natural width, so it is not added.  The first live run, which had left
+  the space out, predicted one keystroke early: with =prev-slack= 67 the
+  word at 67 px was predicted to flow, the reflow left it where it was, and
+  the keystroke after (62 px, 67 with its space) flowed and the line
+  stamped at =text-px=764= = zone.  Inferred from those two observations:
+  Emacs moves the whole word when the space AFTER it does not fit.  The
+  same reading supports the underflow rule's =+ break-px= (the moved word's
+  trailing space must fit), which retracts the earlier idea of dropping it.
+  =face-extra--predict-wrap= returns =backflow=, taking
+  priority over =underflow=; =face-extra--pre-command= then sets =start-beg=
+  to the previous line (one =vertical-motion= -1, paid only on a
+  prediction), so the existing in-prev path (3b) clears both lines and
+  reflows from there.  The test is deliberately generous (false positive =
+  one idempotent reflow).  Unknown first-word width or prev-slack (line
+  never stamped, e.g. paragraph-final) predicts nothing.
+- Verification: batch ERT for the predictor and the post-change
+  bookkeeping with the context filled by hand; live: a deletion that frees a
+  word reflows once (=jd del-pre= shows =wrap=underflow=) and a deletion that
+  does not no longer does; typing at a full line still wraps cleanly; the
+  =pre-clear= line for the paragraph's first visual line no longer appears
+  on every backspace.
+
+*3d — =:reserve= and text-only natural width.*  (Not started.)  =avail= is
+computed from the registered =:reserve= functions (§2.5a "Capacity");
+=natural= becomes text only and excludes the trailing break space (a natural
+line measured wider than its zone by exactly one space in live traces; the
+measurement must subtract it or stop at the last non-blank character).
+=text-align--stamp= then adds the reserved widths explicitly instead of
+relying on =window-text-pixel-size= including them.  Needed before the
+centre/right ports (step 4).
+
+Not in step 3: the idle-flush timer bug (documented above), the dispatcher-
+owned cascade reflow, and paragraph-final natural width (step 5).
+
 *** Implementation order
 
 1. Two-marker cache, after-change coherence, =face-extra-vline-invalidate=,
@@ -522,7 +737,7 @@ are called.
    verified in batch only (byte-compile, load, registry, dispatcher ERT
    cases).  Live behaviour, in particular deletion after the step-1
    regression, is not yet confirmed.
-3. Move the char-width cache and point-line natural-width tracking from
+3. (Chunks 3a, 3b, 3c — see "Step 3 specifics".)  Move the char-width cache and point-line natural-width tracking from
    =text-align= to =face-extra= (§7.3); add =:reserve=.  The word-width
    inputs to the wrap predictions use the exactness rule (see "Per-line BOL
    metadata"): cache hit for every character, otherwise measure the word.
@@ -881,8 +1096,9 @@ measurements, so property modules never call =window-text-pixel-size= directly:
 (face-extra-char-pixel-width char face &optional window) ; cached by (face . char)
 (face-extra-natural-line-px  beg end  &optional window) ; cached by content-hash
 (face-extra-zone-pixel-width face     &optional window) ; window-width − margins
-(face-extra-word-pixel-width beg end  &optional window) ; exact: cache sum if
-                                                        ; fully warm, else measured
+(face-extra-word-pixel-width beg end  &optional window) ; sum of cached char
+                                                        ; widths, misses measured
+                                                        ; char-wise and cached
 #+end_src
 
 These functions own the caches and invalidation logic centrally. Property

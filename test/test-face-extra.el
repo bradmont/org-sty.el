@@ -609,6 +609,280 @@ The registry is rebound so the real one is untouched."
       (face-extra--pre-command))
     (should-not (face-extra-line-prev-beg face-extra--line-ctx))))
 
+;;; -----------------------------------------------------------------------
+;;; Wrap prediction and natural-width bookkeeping (step 3c)
+;;; -----------------------------------------------------------------------
+
+(defun fe-test--ctx (&rest slots)
+  "Return a line context with SLOTS (a plist: :natural 100 :avail 110 ...)."
+  (let ((ctx (face-extra--make-line)))
+    (setf (face-extra-line-beg ctx) 1
+          (face-extra-line-start-beg ctx) (or (plist-get slots :start-beg) 1)
+          (face-extra-line-natural ctx) (plist-get slots :natural)
+          (face-extra-line-avail ctx) (plist-get slots :avail)
+          (face-extra-line-edit-px ctx) (plist-get slots :px)
+          (face-extra-line-edit-px-bound ctx) (plist-get slots :bound)
+          (face-extra-line-next-word ctx) (plist-get slots :nw)
+          (face-extra-line-break-px ctx) (plist-get slots :sp)
+          (face-extra-line-first-word ctx) (plist-get slots :fw)
+          (face-extra-line-first-word-break ctx) (plist-get slots :fb)
+          (face-extra-line-prev-slack ctx) (plist-get slots :ps))
+    ctx))
+
+(ert-deftest fe-wrap/delete-in-first-word-backflows-when-it-fits-up ()
+  (let ((this-command 'delete-backward-char))
+    ;; A word ending at a newline (:fb 0): 40 - 8 = 32 <= 32 fits.
+    (should (eq 'backflow (face-extra--predict-wrap
+                           (fe-test--ctx :fw 40 :fb 0 :px 8 :ps 35))))
+    (should (eq 'backflow (face-extra--predict-wrap
+                           (fe-test--ctx :fw 40 :fb 0 :px 8 :ps 32))))
+    (should-not (face-extra--predict-wrap
+                 (fe-test--ctx :fw 40 :fb 0 :px 8 :ps 31)))
+    ;; Ending in a space (:fb 5) the space has to fit too: 32 + 5 = 37.
+    (should (eq 'backflow (face-extra--predict-wrap
+                           (fe-test--ctx :fw 40 :fb 5 :px 8 :ps 37))))
+    (should-not (face-extra--predict-wrap
+                 (fe-test--ctx :fw 40 :fb 5 :px 8 :ps 36)))
+    ;; Unknown inputs (including an unmeasurable space): nothing.
+    (should-not (face-extra--predict-wrap (fe-test--ctx :fb 0 :px 8 :ps 99)))
+    (should-not (face-extra--predict-wrap (fe-test--ctx :fw 40 :px 8 :ps 99)))
+    (should-not (face-extra--predict-wrap (fe-test--ctx :fw 40 :fb 0 :ps 99)))
+    (should-not (face-extra--predict-wrap (fe-test--ctx :fw 40 :fb 0 :px 8)))
+    ;; Wins over underflow when both hold.
+    (should (eq 'backflow (face-extra--predict-wrap
+                           (fe-test--ctx :natural 750 :avail 764 :px 8
+                                         :nw 12 :sp 5 :fw 40 :fb 0 :ps 35))))
+    ;; Insertion never backflows.
+    (let ((this-command 'self-insert-command))
+      (should-not (face-extra--predict-wrap
+                   (fe-test--ctx :fw 40 :fb 0 :px 8 :ps 35))))))
+
+(ert-deftest fe-wrap/fill-measures-first-word-only-for-edits-inside-it ()
+  (with-temp-buffer
+    (insert "xx wordle yy")
+    (setq face-extra--char-width-cache nil)
+    (dolist (c '(?w ?o ?r ?d ?l ?e ?\s))
+      (puthash (cons (cons nil c) nil) 10 (face-extra--char-cache)))
+    (put-text-property 4 5 face-extra-line-prev-slack-prop 65)
+    (let ((this-command 'delete-backward-char))
+      (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) nil)))
+        ;; The buffer has no newline, so a line starting at 4 is a
+        ;; continuation.  Line [4,13) starts at `wordle'; point is after
+        ;; the `d', so the deleted character (pos 7) is inside the word.
+        (let ((ctx (face-extra--make-line)))
+          (goto-char 8)
+          (face-extra--fill-line-context ctx 4 13)
+          (should (eq 'continuation (face-extra-line-kind ctx)))
+          (should (= 65 (face-extra-line-prev-slack ctx)))
+          ;; `wordle' (60) in characters; the space after it (10) apart.
+          (should (= 60 (face-extra-line-first-word ctx)))
+          (should (= 10 (face-extra-line-first-word-break ctx)))
+          ;; 60 - 10 + 10 = 60 <= 65, but not <= 59: the space counts.
+          (should (eq 'backflow (face-extra--predict-wrap ctx)))
+          (setf (face-extra-line-prev-slack ctx) 59)
+          (should-not (face-extra--predict-wrap ctx)))
+        ;; Deleting the space after the word (pos 10): not the first word.
+        (let ((ctx (face-extra--make-line)))
+          (goto-char 11)
+          (face-extra--fill-line-context ctx 4 13)
+          (should-not (face-extra-line-first-word ctx)))
+        ;; A first word that ends the buffer needs no break room.
+        (erase-buffer)
+        (insert "xx wordle")
+        (let ((ctx (face-extra--make-line)))
+          (goto-char 8)
+          (face-extra--fill-line-context ctx 4 10)
+          (should (= 60 (face-extra-line-first-word ctx)))
+          (should (= 0 (face-extra-line-first-word-break ctx))))))))
+
+(ert-deftest fe-wrap/insert-overflows-only-when-it-does-not-fit ()
+  (let ((this-command 'self-insert-command))
+    (should (eq 'overflow (face-extra--predict-wrap
+                           (fe-test--ctx :natural 750 :avail 764 :px 15))))
+    (should-not (face-extra--predict-wrap
+                 (fe-test--ctx :natural 750 :avail 764 :px 14)))
+    ;; Uncached key: the conservative bound stands in.
+    (should (eq 'overflow (face-extra--predict-wrap
+                           (fe-test--ctx :natural 750 :avail 764 :bound 20))))
+    (should-not (face-extra--predict-wrap
+                 (fe-test--ctx :natural 750 :avail 764)))))
+
+(ert-deftest fe-wrap/unknown-inputs-predict-nothing ()
+  (let ((this-command 'self-insert-command))
+    (should-not (face-extra--predict-wrap (fe-test--ctx :avail 764 :px 99)))
+    (should-not (face-extra--predict-wrap (fe-test--ctx :natural 750 :px 99)))
+    ;; An edit that belongs to the previous line says nothing about this one.
+    (should-not (face-extra--predict-wrap
+                 (fe-test--ctx :natural 750 :avail 764 :px 99 :start-beg 0)))))
+
+(ert-deftest fe-wrap/delete-underflows-when-next-word-and-space-fit ()
+  (let ((this-command 'delete-backward-char))
+    ;; 764 - (750 - 8) = 22 >= 12 + 5
+    (should (eq 'underflow (face-extra--predict-wrap
+                            (fe-test--ctx :natural 750 :avail 764 :px 8
+                                          :nw 12 :sp 5))))
+    ;; 22 < 18 + 5
+    (should-not (face-extra--predict-wrap
+                 (fe-test--ctx :natural 750 :avail 764 :px 8 :nw 18 :sp 5)))
+    ;; Next-word width or break space unknown: no prediction.
+    (should-not (face-extra--predict-wrap
+                 (fe-test--ctx :natural 750 :avail 764 :px 8 :sp 5)))
+    (should-not (face-extra--predict-wrap
+                 (fe-test--ctx :natural 750 :avail 764 :px 8 :nw 12)))))
+
+(ert-deftest fe-wrap/commands-outside-the-lists-predict-nothing ()
+  (let ((this-command 'evil-change))
+    (should-not (face-extra--predict-wrap
+                 (fe-test--ctx :natural 750 :avail 764 :px 99 :nw 1 :sp 1)))))
+
+(ert-deftest fe-wrap/update-natural-after-insertion ()
+  (with-temp-buffer
+    (insert "abc")
+    (setq face-extra--char-width-cache nil)
+    (puthash (cons (cons nil ?c) nil) 8 (face-extra--char-cache))
+    (goto-char 4)                       ; just typed the `c'
+    (let ((this-command 'self-insert-command))
+      ;; Fits: stored width 100 -> 108, no wrap.
+      (should-not (face-extra--update-natural
+                   (fe-test--ctx :natural 100.0 :avail 110)))
+      (should (= 108.0 (get-text-property 1 face-extra-line-natural-prop)))
+      ;; Does not fit: reported as overflow.
+      (should (eq 'overflow (face-extra--update-natural
+                             (fe-test--ctx :natural 100.0 :avail 105))))
+      (should (= 108.0 (get-text-property 1 face-extra-line-natural-prop))))))
+
+(ert-deftest fe-wrap/update-natural-after-deletion-discovers-underflow ()
+  (with-temp-buffer
+    (insert "ab")
+    (let ((this-command 'delete-backward-char))
+      (should (eq 'underflow
+                  (face-extra--update-natural
+                   (fe-test--ctx :natural 100.0 :avail 110 :px 8 :nw 10 :sp 5))))
+      (should (= 92.0 (get-text-property 1 face-extra-line-natural-prop))))))
+
+(ert-deftest fe-wrap/update-natural-leaves-other-lines-and-unknowns-alone ()
+  (with-temp-buffer
+    (insert "ab")
+    (put-text-property 1 2 face-extra-line-natural-prop 100.0)
+    (let ((this-command 'delete-backward-char))
+      ;; Edit belongs to the previous line: stored width untouched.
+      (should-not (face-extra--update-natural
+                   (fe-test--ctx :natural 100.0 :avail 110 :px 8 :start-beg 0)))
+      (should (= 100.0 (get-text-property 1 face-extra-line-natural-prop)))
+      ;; Width of the deleted character unknown: the stored value is dropped
+      ;; rather than left stale.
+      (should-not (face-extra--update-natural
+                   (fe-test--ctx :natural 100.0 :avail 110)))
+      (should-not (get-text-property 1 face-extra-line-natural-prop)))))
+
+(ert-deftest fe-wrap/fill-reads-stored-metadata-and-deleted-width ()
+  (with-temp-buffer
+    (insert "ab cd")
+    (setq face-extra--char-width-cache nil)
+    (puthash (cons (cons nil ?b) nil) 7 (face-extra--char-cache))
+    (puthash (cons (cons nil ?\s) nil) 5 (face-extra--char-cache))
+    (put-text-property 1 2 face-extra-line-natural-prop 123.0)
+    (put-text-property 1 2 face-extra-line-next-word-prop 31)
+    (goto-char 3)                       ; after `b'
+    (let ((ctx (face-extra--make-line))
+          (this-command 'delete-backward-char))
+      ;; Line [1,4): `ab ' with a break space.
+      (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) nil)))
+        (face-extra--fill-line-context ctx 1 4))
+      (should (= 123.0 (face-extra-line-natural ctx)))
+      (should (= 31 (face-extra-line-next-word ctx)))
+      (should (= 7 (face-extra-line-edit-px ctx)))
+      (should (= 5 (face-extra-line-break-px ctx)))
+      (should-not (face-extra-line-avail ctx)))))
+
+(ert-deftest fe-wrap/wrap-reaches-pre-and-post-handlers ()
+  (fe-test--with-handlers #'fe-test--pre-handler #'fe-test--post-handler
+    (goto-char 5)
+    (cl-letf (((symbol-function 'face-extra--predict-wrap)
+               (lambda (_ctx) 'overflow)))
+      (let ((this-command 'self-insert-command))
+        (face-extra--pre-command)))
+    (should (eq 'overflow (nth 7 (car fe-test--pre-calls))))
+    (face-extra--post-command)
+    ;; The post handler gets the predicted wrap.
+    (should (eq 'overflow (nth 1 (car fe-test--post-calls))))))
+
+(defmacro fe-test--with-fake-prev-line (prev calls &rest body)
+  "Run BODY with `vertical-motion' -1 stubbed to land on PREV.
+CALLS is a symbol counting the calls."
+  (declare (indent 2))
+  `(let ((,calls 0))
+     (cl-letf (((symbol-function 'vertical-motion)
+                (lambda (fe--k &rest _)
+                  (cl-incf ,calls)
+                  (when (= fe--k -1) (goto-char ,prev))
+                  fe--k)))
+       ,@body)))
+
+(ert-deftest fe-wrap/backflow-moves-start-beg-to-previous-line ()
+  (fe-test--with-handlers #'fe-test--pre-handler #'fe-test--post-handler
+    (face-extra--vline-set 13 20)
+    (goto-char 15)
+    (cl-letf (((symbol-function 'face-extra--predict-wrap)
+               (lambda (_ctx) 'backflow)))
+      (fe-test--with-fake-prev-line 6 n
+        (let ((this-command 'delete-backward-char))
+          (face-extra--pre-command))
+        (should (= 1 n))))
+    ;; The handler already sees re-work starting on the previous line, and
+    ;; the context still describes the edited line.
+    (should (= 6 (nth 5 (car fe-test--pre-calls))))
+    (should (= 13 (nth 0 (car fe-test--pre-calls))))
+    (should (eq 'backflow (nth 7 (car fe-test--pre-calls))))
+    (face-extra--post-command)
+    (should (eq 'backflow (nth 1 (car fe-test--post-calls))))))
+
+(ert-deftest fe-ctx-start-beg-is-prev-line-for-backspace-at-bol ()
+  (with-temp-buffer
+    (insert (make-string 40 ?x))
+    (let ((ctx (face-extra--make-line))
+          (this-command 'delete-backward-char))
+      (goto-char 21)
+      (fe-test--with-fake-prev-line 11 n
+        (face-extra--fill-line-context ctx 21 31)
+        (should (= 1 n)))
+      (should (= (face-extra-line-beg ctx) 21))
+      (should (= (face-extra-line-edit-pos ctx) 20))
+      (should (= (face-extra-line-start-beg ctx) 11)))))
+
+(ert-deftest fe-ctx-start-beg-is-beg-for-edits-inside-the-line ()
+  (with-temp-buffer
+    (insert (make-string 40 ?x))
+    (let ((ctx (face-extra--make-line)))
+      (dolist (cmd '(delete-backward-char delete-forward-char
+                     self-insert-command))
+        (let ((this-command cmd))
+          (goto-char 25)
+          (fe-test--with-fake-prev-line 11 n
+            (face-extra--fill-line-context ctx 21 31)
+            ;; No `vertical-motion' unless the edit belongs to the line above.
+            (should (= 0 n)))
+          (should (= (face-extra-line-start-beg ctx) 21))))
+      ;; Forward delete and insertion at BOL itself stay on this line.
+      (dolist (cmd '(delete-forward-char self-insert-command))
+        (let ((this-command cmd))
+          (goto-char 21)
+          (fe-test--with-fake-prev-line 11 n
+            (face-extra--fill-line-context ctx 21 31)
+            (should (= 0 n)))
+          (should (= (face-extra-line-start-beg ctx) 21)))))))
+
+(ert-deftest fe-ctx-start-beg-falls-back-to-beg-without-a-previous-line ()
+  (with-temp-buffer
+    (insert (make-string 40 ?x))
+    (let ((ctx (face-extra--make-line))
+          (this-command 'delete-backward-char))
+      (goto-char 21)
+      ;; Stub lands on BEG itself: no previous visual line.
+      (fe-test--with-fake-prev-line 21 n
+        (face-extra--fill-line-context ctx 21 31))
+      (should (= (face-extra-line-start-beg ctx) 21)))))
+
 (ert-deftest fe-registry-rejects-retired-and-misplaced-change-keys ()
   (let ((face-extra--registry   (copy-hash-table face-extra--registry))
         (face-extra--pass-order (copy-hash-table face-extra--pass-order)))
@@ -657,6 +931,109 @@ The registry is rebound so the real one is untouched."
   (fe-test--with-vline 1 13
     (face-extra--invalidate-cache)
     (should-not (face-extra-vline-beg))))
+
+;;; -----------------------------------------------------------------------
+;;; Character and word widths (step 3a)
+;;; -----------------------------------------------------------------------
+
+(defmacro fe-test--with-measure (text calls &rest body)
+  "Run BODY in a temp buffer holding TEXT with measurement stubbed.
+`window-text-pixel-size' returns 7 px per character in the measured range
+and increments the symbol CALLS; a window is faked."
+  (declare (indent 2))
+  `(with-temp-buffer
+     (insert ,text)
+     (setq face-extra--char-width-cache nil)
+     (let ((,calls 0))
+       (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'fake-win))
+                 ((symbol-function 'window-body-width) (lambda (&rest _) 800))
+                 ((symbol-function 'window-text-pixel-size)
+                  (lambda (_w from to &rest _)
+                    (cl-incf ,calls)
+                    (list (* 7 (- to from)) 20))))
+         ,@body))))
+
+(ert-deftest fe-width/full-cache-sums-without-measuring ()
+  (fe-test--with-measure " abc " n
+    (dolist (c '(?a ?b ?c))
+      (puthash (cons (cons nil c) nil) 5 (face-extra--char-cache)))
+    (should (= 15 (face-extra-word-pixel-width 2 5)))
+    (should (= 0 n))))
+
+(ert-deftest fe-width/miss-measures-chars-and-fills-cache ()
+  (fe-test--with-measure " abc " n
+    ;; Each missing character is measured on its own (7 px each) and cached.
+    (should (= 21 (face-extra-word-pixel-width 2 5)))
+    (should (= 3 n))
+    (should (= 3 (hash-table-count (face-extra--char-cache))))
+    ;; Now fully cached: a second call sums and does not measure.
+    (should (= 21 (face-extra-word-pixel-width 2 5)))
+    (should (= 3 n))))
+
+(ert-deftest fe-width/only-missing-chars-are-measured ()
+  (fe-test--with-measure " abc " n
+    (puthash (cons (cons nil ?a) nil) 5 (face-extra--char-cache))
+    ;; a is cached (5 px); b and c are measured (7 px each).
+    (should (= 19 (face-extra-word-pixel-width 2 5)))
+    (should (= 2 n))))
+
+(ert-deftest fe-width/never-returns-a-partial-sum ()
+  (with-temp-buffer
+    (insert " abc ")
+    (setq face-extra--char-width-cache nil)
+    (puthash (cons (cons nil ?a) nil) 5 (face-extra--char-cache))
+    ;; b and c are missing and no window is available: nil, not 5.
+    (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) nil)))
+      (should-not (face-extra-word-pixel-width 2 5)))))
+
+(ert-deftest fe-width/invisible-and-empty-ranges-are-nil ()
+  (fe-test--with-measure " abc " n
+    (put-text-property 2 5 'invisible t)
+    (should-not (face-extra-word-pixel-width 2 5))
+    (should-not (face-extra-word-pixel-width 3 3))
+    (should-not (face-extra-char-pixel-width 2))
+    (should (= 0 n))
+    (should (= 0 (hash-table-count (face-extra--char-cache))))))
+
+(ert-deftest fe-width/measurement-excludes-line-and-wrap-prefix ()
+  ;; Live: the same character measured 44 px at a wrapped line start and
+  ;; 8 px mid-line, the difference being the wrap-prefix.  The measurement
+  ;; must see the character without either prefix and leave them in place.
+  (with-temp-buffer
+    (insert "x\nabc ")
+    (setq face-extra--char-width-cache nil)
+    (let ((lp '(space :width 9 :height 30))
+          (wp '(space :width 36))
+          (seen nil))
+      (put-text-property 3 4 'line-prefix lp)
+      (put-text-property 3 4 'wrap-prefix wp)
+      (set-buffer-modified-p nil)
+      (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'fake-win))
+                ((symbol-function 'window-body-width) (lambda (&rest _) 800))
+                ((symbol-function 'window-text-pixel-size)
+                 (lambda (_w from to &rest _)
+                   (push (list (get-text-property from 'line-prefix)
+                               (get-text-property from 'wrap-prefix))
+                         seen)
+                   (list (* 7 (- to from)) 20))))
+        (should (= 21 (face-extra-word-pixel-width 3 6))))
+      (should (equal seen '((nil nil) (nil nil) (nil nil))))
+      (should (equal (get-text-property 3 'line-prefix) lp))
+      (should (equal (get-text-property 3 'wrap-prefix) wp))
+      (should-not (buffer-modified-p))
+      (should (= 3 (hash-table-count (face-extra--char-cache)))))))
+
+(ert-deftest fe-width/cache-is-buffer-local-and-cleared-by-invalidate ()
+  (let ((other (generate-new-buffer " *fe-width-other*")))
+    (unwind-protect
+        (with-temp-buffer
+          (puthash 'k 1 (face-extra--char-cache))
+          (should (= 1 (hash-table-count face-extra--char-width-cache)))
+          (with-current-buffer other
+            (should-not face-extra--char-width-cache))
+          (face-extra--invalidate-cache)
+          (should-not face-extra--char-width-cache))
+      (kill-buffer other))))
 
 ;;; -----------------------------------------------------------------------
 ;;; Run

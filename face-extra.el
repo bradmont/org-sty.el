@@ -601,14 +601,122 @@ changes — typically after `org-sty-apply', font-family change, or
 Register with `add-hook':
   (add-hook \\='face-extra-invalidate-cache-functions #\\='my-clear-fn)")
 
+(defvar-local face-extra--char-width-cache nil
+  "Hash table: ((FACE . CHAR) . DISPLAY) → natural pixel width, or nil.
+Owned by `face-extra'; filled by `face-extra-char-pixel-width' and
+`face-extra-word-pixel-width' (and, through the alias
+`text-align--char-width-cache', by the justify code).  Depends on font
+metrics, so it is cleared by `face-extra--invalidate-cache'.  FACE is the
+`font-lock-face' or `face' property at the character, DISPLAY its
+`display' property (nil for ordinary text).")
+
 (defun face-extra--invalidate-cache ()
   "Clear the per-face cache for the current buffer.
 Also runs `face-extra-invalidate-cache-functions' so secondary caches
 that depend on font metrics (e.g. space-width tables) are cleared too.
-Also drops the visual-line cache: font and scale changes alter wrapping."
-  (setq face-extra--face-cache nil)
+Also drops the visual-line cache and the character-width cache: font and
+scale changes alter wrapping and glyph widths."
+  (setq face-extra--face-cache nil
+        face-extra--char-width-cache nil)
   (face-extra-vline-invalidate 'invalidate-cache)
   (run-hooks 'face-extra-invalidate-cache-functions))
+
+;;;; Character and word widths (exact; see ARCHITECTURE.org §2.5a, step 3a)
+
+(defun face-extra--char-cache ()
+  "Return the character-width table for the current buffer, creating it."
+  (or face-extra--char-width-cache
+      (setq face-extra--char-width-cache
+            (make-hash-table :test #'equal))))
+
+(defun face-extra--char-key (pos)
+  "Return the width-cache key for the character at POS."
+  (cons (cons (or (get-text-property pos 'font-lock-face)
+                  (get-text-property pos 'face))
+              (char-after pos))
+        (get-text-property pos 'display)))
+
+(defun face-extra-char-pixel-width (pos &optional window)
+  "Return the natural pixel width of the character at POS, or nil.
+Looks in the character-width cache; on a miss measures the single
+character with `window-text-pixel-size' in WINDOW (default: a window
+showing the current buffer) and caches the result.  Returns nil, without
+measuring or caching, for an invisible character, at the end of the buffer,
+or when no window is available.
+
+A character that starts a visual line usually carries `line-prefix' or
+`wrap-prefix', and `window-text-pixel-size' counts that prefix in the
+width (measured live: 44 px at a wrapped line start against 8 px for the
+same character mid-line).  The measurement therefore strips both
+properties from POS for its duration and restores them, silently, so the
+cached width is the character's own."
+  (let ((ch (char-after pos)))
+    (when (and ch (not (get-text-property pos 'invisible)))
+      (let ((cache (face-extra--char-cache))
+            (key   (face-extra--char-key pos)))
+        (or (gethash key cache)
+            (let ((win (or window (get-buffer-window (current-buffer)))))
+              (when win
+                (let ((w (face-extra--measure-char-bare pos win)))
+                  (puthash key w cache)
+                  w))))))))
+
+(defun face-extra--measure-char-bare (pos win)
+  "Return the pixel width of the character at POS in WIN, without any prefix.
+Temporarily removes `line-prefix' and `wrap-prefix' at POS (see
+`face-extra-char-pixel-width') and puts them back before returning."
+  (let ((lp (get-text-property pos 'line-prefix))
+        (wp (get-text-property pos 'wrap-prefix)))
+    (if (not (or lp wp))
+        (car (window-text-pixel-size
+              win pos (1+ pos) (* 2 (window-body-width win t))))
+      (with-silent-modifications
+        (remove-text-properties pos (1+ pos)
+                                '(line-prefix nil wrap-prefix nil))
+        (unwind-protect
+            (car (window-text-pixel-size
+                  win pos (1+ pos) (* 2 (window-body-width win t))))
+          (when lp (put-text-property pos (1+ pos) 'line-prefix lp))
+          (when wp (put-text-property pos (1+ pos) 'wrap-prefix wp)))))))
+
+(defun face-extra--word-cache-sum (beg end)
+  "Sum cached widths of the visible characters in [BEG, END).
+Return (SUM . COMPLETE).  COMPLETE is nil when any visible character is
+missing from the cache, in which case SUM is a partial sum that MUST NOT
+be used as a width.  Return nil when the range has no visible character.
+Never measures."
+  (let ((cache (face-extra--char-cache))
+        (sum 0) (any nil) (complete t) (pos beg))
+    (while (< pos end)
+      (unless (get-text-property pos 'invisible)
+        (setq any t)
+        (let ((w (gethash (face-extra--char-key pos) cache)))
+          (if w (setq sum (+ sum w)) (setq complete nil))))
+      (setq pos (1+ pos)))
+    (and any (cons sum complete))))
+
+(defun face-extra-word-pixel-width (beg end &optional window)
+  "Return the natural pixel width of the text in [BEG, END), or nil.
+The width is the sum of the per-character widths from
+`face-extra-char-pixel-width': a cached character costs a lookup, a missing
+one is measured on its own and cached, so the cache warms as words are
+asked about.  The sum ignores kerning between characters.
+
+Returns nil, never a partial sum, when the range is empty or fully
+invisible, or when any visible character cannot be measured (no window).
+The range may start at a visual line start: the line prefix is not counted
+\(see `face-extra-char-pixel-width')."
+  (when (< beg end)
+    (let ((win (or window (get-buffer-window (current-buffer))))
+          (sum 0) (any nil) (ok t) (pos beg))
+      (while (and ok (< pos end))
+        (unless (get-text-property pos 'invisible)
+          (let ((w (face-extra-char-pixel-width pos win)))
+            (if w
+                (setq sum (+ sum w) any t)
+              (setq ok nil))))
+        (setq pos (1+ pos)))
+      (and ok any sum))))
 
 (defun face-extra--invalidate-all-caches ()
   "Clear the per-face cache in every live buffer."
@@ -1378,7 +1486,7 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
       ;; different positions always cover the union of all dirty regions.
       (face-extra--schedule-pass3-flush
        (current-buffer)
-       (let ((vb (face-extra-vline-beg)))
+       (let ((vb (face-extra--ctx-edit-beg)))
          (if (and vb (>= vb beg) (<= vb end))
              vb
            beg))
@@ -1395,10 +1503,11 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
       ;;   3. Non-final line → narrow with vertical-motion 0 + 1.
       ;;   4. Visual-final wrap of non-final logical line → skip.
       ;; jit-lock does (goto-char start) before calling registered functions,
-      ;; so (point) = beg (paragraph start), not the user's cursor.  Use
-      ;; `face-extra-vline-beg' (set by pre-command-hook before the keystroke)
-      ;; to find the actual visual line the user is editing.
-      (let ((pt (or (let ((vb (face-extra-vline-beg)))
+      ;; so (point) = beg (paragraph start), not the user's cursor.  Use the
+      ;; line context filled by `face-extra--pre-command' (not the live
+      ;; visual-line cache, which a deletion drops) to find the actual
+      ;; visual line the user is editing.
+      (let ((pt (or (let ((vb (face-extra--ctx-edit-beg)))
                       (and vb (>= vb beg) (< vb end) vb))
                     (point))))
         (cond
@@ -1538,6 +1647,27 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
 ;; the PRE-edit values: that is what makes it safe to read them after the
 ;; global cache has been dropped by a deletion.
 
+;; Per-line metadata the stamping property writes at each visual-line BOL
+;; and the dispatcher reads to predict wraps (ARCHITECTURE.org §2.5a, 3c).
+;; Only `text-align--stamp' writes them today (through its aliases).
+
+(defconst face-extra-line-natural-prop 'face-extra--line-natural
+  "BOL text property: natural width in pixels of this visual line.
+Interim units (until `:reserve', step 3d): the width `window-text-pixel-size'
+reports for the line, including its prefix, any right-margin after-string
+and the trailing break space.  Kept current by `face-extra--post-command'
+after each single-character edit; rewritten by the stamp.")
+
+(defconst face-extra-line-next-word-prop 'face-extra--line-next-word
+  "BOL text property: pixel width of the first word of the NEXT visual line.
+Used to predict underflow after a deletion.")
+
+(defconst face-extra-line-prev-slack-prop 'face-extra--line-prev-slack
+  "BOL text property: unused pixels on the PREVIOUS visual line.
+Written by the previous line's stamp at its end.  Used to predict
+backflow: a deletion that shortens this line's first word until it fits
+the previous line's slack.")
+
 (cl-defstruct (face-extra-line (:constructor face-extra--make-line)
                                (:copier nil))
   "Facts about the visual line being edited, for pass-3 change handlers.
@@ -1550,11 +1680,23 @@ that fills them (ARCHITECTURE.org §2.5a)."
   (kind nil)        ; `first' (line-prefix applies) or `continuation'
   (final-p nil)     ; non-nil if the char before `next-beg' is a newline
   (edit-pos nil)    ; earliest position the command affects
-  (edit-px nil)     ; (later) pixel width of the inserted/deleted character
-  (start-beg nil)   ; BOL where re-work must start; = `beg' for now
-  (avail nil)       ; (later) capacity of the line in pixels
-  (natural nil)     ; (later) natural text width of the line in pixels
-  (predicted nil)   ; (later) non-nil in post-change if pre predicted a wrap
+  (edit-px nil)     ; pixel width of the deleted character (pre), or of the
+                    ; key about to be typed if its width is cached
+  (edit-px-bound nil)    ; conservative width for a typed key not yet cached
+  (start-beg nil)   ; BOL where re-work must start; `beg', or `prev-beg' when
+                    ; the edit position lies before `beg'
+  (avail nil)       ; capacity of the line in pixels (interim: window body)
+  (natural nil)     ; stored natural width of the line, nil if never stamped
+  (next-word nil)   ; stored width of the next line's first word, or nil
+  (break-px nil)    ; width of the break space ending the line (deletion)
+  (first-word nil)  ; width of this line's first word (characters only),
+                    ; when a deletion edits it on a continuation line
+  (first-word-break nil) ; width of the whitespace that ends that word (it
+                    ; must fit too when the word moves up), 0 if the word
+                    ; ends at a newline or buffer end, nil if unknown
+  (prev-slack nil)  ; stored unused pixels on the previous line, or nil
+  (predicted nil)   ; the WRAP predicted pre-edit (`overflow'/`underflow'/
+                    ; `backflow'/nil)
   (phase nil))      ; `pre' or `post'
 
 (defun face-extra-line-prev-beg (ctx)
@@ -1575,6 +1717,16 @@ possible: the buffer still matches the positions CTX holds."
 
 (defvar-local face-extra--line-ctx nil
   "The reusable `face-extra-line' for this buffer, or nil before first use.")
+
+(defun face-extra--ctx-edit-beg ()
+  "Return the BOL of the line the current typing command edits, or nil.
+Taken from the line context filled by `face-extra--pre-command', not from
+the live visual-line cache: a deletion drops that cache, while the context
+keeps the pre-edit line (see ARCHITECTURE.org §2.5a).  Meaningful only
+while a typing command is running; callers gate on
+`face-extra--typing-command-p'."
+  (and face-extra--line-ctx
+       (face-extra-line-start-beg face-extra--line-ctx)))
 
 (defvar-local face-extra--post-change-pending nil
   "Non-nil between a typing command's pre-command and post-command phases.
@@ -1600,14 +1752,189 @@ so non-typing commands cost the post hook one variable test.")
           (point))
         (face-extra-line-edit-px ctx)   nil
         (face-extra-line-start-beg ctx) beg
+        (face-extra-line-edit-px-bound ctx) nil
         (face-extra-line-avail ctx)     nil
         (face-extra-line-natural ctx)   nil
+        (face-extra-line-next-word ctx) nil
+        (face-extra-line-break-px ctx)  nil
+        (face-extra-line-first-word ctx) nil
+        (face-extra-line-first-word-break ctx) nil
+        (face-extra-line-prev-slack ctx) nil
         (face-extra-line-predicted ctx) nil
-        (face-extra-line-phase ctx)     'pre))
+        (face-extra-line-phase ctx)     'pre)
+  ;; The edit belongs to the previous visual line (a backward delete with
+  ;; point at BEG removes that line's last character, normally its trailing
+  ;; break space): re-work must start there.  One `vertical-motion' -1, paid
+  ;; only by this class of edit, while the buffer still matches CTX.
+  (when (< (face-extra-line-edit-pos ctx) beg)
+    (let ((prev (face-extra-line-prev-beg ctx)))
+      (when prev
+        (setf (face-extra-line-start-beg ctx) prev))))
+  (condition-case-unless-debug err
+      (face-extra--fill-line-metrics ctx)
+    (error (message "face-extra: line metrics failed: %S" err))))
 
-(defun face-extra--run-change-handlers (key ctx)
-  "Call every active pass-3 handler registered under KEY with CTX and nil.
-KEY is `:pre-change' or `:post-change'.  An error in a handler is reported
+(defun face-extra--fill-line-metrics (ctx)
+  "Fill CTX's width slots for the current command (pre-change phase).
+Sets `avail' (window body width in pixels; interim units, see
+`face-extra-line-natural-prop'), `natural' and `next-word' (the stored
+BOL properties), and for a single-character edit its pixel width:
+- deletion: `edit-px' is the width of the character about to go, measured
+  without its line prefix if not cached, and `break-px' the width of the
+  space that ends the line;
+- insertion: `edit-px' is the cached width of the key about to be typed, or
+  nil with `edit-px-bound' a conservative stand-in (cached `W', else 1.5
+  spaces) when it is not cached.  The key does not exist yet, so it cannot
+  be measured."
+  (let* ((win  (get-buffer-window (current-buffer)))
+         (beg  (face-extra-line-beg ctx))
+         (next (face-extra-line-next-beg ctx)))
+    (setf (face-extra-line-avail ctx)
+          (and win (window-body-width win t))
+          (face-extra-line-natural ctx)
+          (get-text-property beg face-extra-line-natural-prop)
+          (face-extra-line-next-word ctx)
+          (get-text-property beg face-extra-line-next-word-prop)
+          (face-extra-line-prev-slack ctx)
+          (get-text-property beg face-extra-line-prev-slack-prop))
+    (cond
+     ((memq this-command face-extra--insert-commands)
+      (when (characterp last-command-event)
+        (let* ((face  (or (get-text-property (point) 'font-lock-face)
+                          (get-text-property (point) 'face)))
+               (cache (face-extra--char-cache))
+               (exact (gethash (cons (cons face last-command-event) nil)
+                               cache)))
+          (if exact
+              (setf (face-extra-line-edit-px ctx) exact)
+            (setf (face-extra-line-edit-px-bound ctx)
+                  (or (gethash (cons (cons face ?W) nil) cache)
+                      (let ((sp (gethash (cons (cons face ?\s) nil) cache)))
+                        (and sp (* 1.5 sp)))))))))
+     ((or (memq this-command face-extra--delete-backward-commands)
+          (memq this-command face-extra--delete-forward-commands))
+      (let ((pos (if (memq this-command face-extra--delete-forward-commands)
+                     (point)
+                   (1- (point)))))
+        (when (and (>= pos (point-min)) (< pos (point-max))
+                   (not (eq (char-after pos) ?\n)))
+          (setf (face-extra-line-edit-px ctx)
+                (face-extra-char-pixel-width pos win))
+          ;; Edit inside the first word of a continuation line: its width
+          ;; decides whether the shortened word flows back up.
+          (when (and (eq (face-extra-line-kind ctx) 'continuation)
+                     (>= pos beg))
+            (let ((wend (save-excursion
+                          (goto-char beg)
+                          (skip-chars-forward "^ \t\n")
+                          (point))))
+              (when (< pos wend)
+                ;; Characters only; the whitespace that ends the word is
+                ;; kept apart.  It moves up with the word and has to fit
+                ;; too (a word that fit only without it stayed down), but
+                ;; a word ending at a newline or buffer end needs none.
+                (setf (face-extra-line-first-word ctx)
+                      (face-extra-word-pixel-width beg wend win)
+                      (face-extra-line-first-word-break ctx)
+                      (if (eq (char-after wend) ?\s)
+                          (face-extra-char-pixel-width wend win)
+                        0)))))
+          (when (and next (> next beg)
+                     (eq (char-before next) ?\s))
+            (setf (face-extra-line-break-px ctx)
+                  (face-extra-char-pixel-width (1- next) win)))))))))
+
+(defun face-extra--single-edit-p (ctx)
+  "Non-nil if the edit in CTX is a single-character edit on CTX's own line.
+That is: the context's re-work starts at its own line (the edit does not
+belong to the previous visual line)."
+  (eql (face-extra-line-start-beg ctx) (face-extra-line-beg ctx)))
+
+(defun face-extra--underflow-p (ctx natural)
+  "Non-nil if, with the line at width NATURAL, the next word fits up.
+Uses CTX's `avail', `next-word' and `break-px'.  Nil if any is unknown."
+  (let ((avail (face-extra-line-avail ctx))
+        (nw    (face-extra-line-next-word ctx))
+        (sp    (face-extra-line-break-px ctx)))
+    (and natural avail nw sp
+         (>= (- avail natural) (+ nw sp)))))
+
+(defun face-extra--backflow-p (ctx)
+  "Non-nil if the deletion in CTX shortens the line's first word to fit up.
+That is: the edit is inside the first word of a continuation line, and the
+word without the deleted character, plus the whitespace that ends it
+\(`first-word-break', 0 at a newline), is no wider than the previous
+line's stored slack.  The previous line's own break space is already in
+its natural width.  Nil if any input is unknown."
+  (let ((fw (face-extra-line-first-word ctx))
+        (fb (face-extra-line-first-word-break ctx))
+        (px (face-extra-line-edit-px ctx))
+        (ps (face-extra-line-prev-slack ctx)))
+    (and fw fb px ps (<= (+ (- fw px) fb) ps))))
+
+(defun face-extra--predict-wrap (ctx)
+  "Predict the wrap event the pending command will cause, from CTX.
+Return `overflow' when a typed character would not fit on the line,
+`underflow' when a deletion frees enough room for the first word of the
+next line to flow up, `backflow' when a deletion shortens this line's
+first word enough to fit on the previous line, else nil (also when an
+input is unknown).  `backflow' wins over `underflow': its re-work starts
+earlier and covers both.  No safety margin beyond the conservative
+stand-in width for an uncached key: lines are justified, so a margin of a
+character would predict overflow on a large share of keystrokes.  Pure:
+reads only CTX and `this-command'."
+  (let ((nat   (face-extra-line-natural ctx))
+        (avail (face-extra-line-avail ctx)))
+    (when (face-extra--single-edit-p ctx)
+      (cond
+       ((memq this-command face-extra--insert-commands)
+        (let ((px (or (face-extra-line-edit-px ctx)
+                      (face-extra-line-edit-px-bound ctx))))
+          (and nat avail px (> (+ nat px) avail) 'overflow)))
+       ((or (memq this-command face-extra--delete-backward-commands)
+            (memq this-command face-extra--delete-forward-commands))
+        (let ((px (face-extra-line-edit-px ctx)))
+          (cond
+           ((face-extra--backflow-p ctx) 'backflow)
+           ((and nat avail px (face-extra--underflow-p ctx (- nat px)))
+            'underflow))))))))
+
+(defun face-extra--update-natural (ctx)
+  "Keep the stored natural width current after a single-character edit.
+Called from `face-extra--post-command' before the handlers.  Adds the
+typed character's width or subtracts the deleted one from the property at
+CTX's `beg', and returns the wrap the NEW width implies (`overflow' or
+`underflow') or nil.  Does nothing, returning nil, when the width was not
+stored, the edit belongs to the previous line, or a width is unknown (an
+unusable stored value is removed so nothing predicts from it)."
+  (let ((nat (face-extra-line-natural ctx))
+        (beg (face-extra-line-beg ctx))
+        (ins (memq this-command face-extra--insert-commands)))
+    (when (and nat beg (< beg (point-max)) (face-extra--single-edit-p ctx)
+               (or ins
+                   (memq this-command face-extra--delete-backward-commands)
+                   (memq this-command face-extra--delete-forward-commands)))
+      (let* ((px (if ins
+                     (and (> (point) beg)
+                          (face-extra-char-pixel-width (1- (point))))
+                   (face-extra-line-edit-px ctx)))
+             (new (and px (if ins (+ nat px) (- nat px)))))
+        (with-silent-modifications
+          (if new
+              (put-text-property beg (1+ beg) face-extra-line-natural-prop new)
+            (remove-text-properties beg (1+ beg)
+                                    (list face-extra-line-natural-prop nil))))
+        (and new
+             (if ins
+                 (and (face-extra-line-avail ctx)
+                      (> new (face-extra-line-avail ctx))
+                      'overflow)
+               (and (face-extra--underflow-p ctx new) 'underflow)))))))
+
+(defun face-extra--run-change-handlers (key ctx wrap)
+  "Call every active pass-3 handler registered under KEY with CTX and WRAP.
+KEY is `:pre-change' or `:post-change'; WRAP is `overflow', `underflow',
+`backflow' or nil.  An error in a handler is reported
 with `message' and does not propagate: an error escaping
 `pre-command-hook' or `post-command-hook' makes Emacs drop the function
 from the hook, which would silently end live justification."
@@ -1617,7 +1944,7 @@ from the hook, which would silently end live justification."
            (fn    (plist-get entry key)))
       (when (and fn mode (symbol-value mode))
         (condition-case-unless-debug err
-            (funcall fn ctx nil)
+            (funcall fn ctx wrap)
           (error (message "face-extra: %s handler %S for %S failed: %S"
                           key fn prop err)))))))
 
@@ -1683,7 +2010,20 @@ Under `face-extra-vline-debug' the first two cases are checked against
                                        (face-extra-vline-beg)
                                        (face-extra-vline-next-beg))
         (setq face-extra--post-change-pending t)
-        (face-extra--run-change-handlers :pre-change ctx)))))
+        (let ((wrap (condition-case-unless-debug err
+                        (face-extra--predict-wrap ctx)
+                      (error (message "face-extra: wrap prediction failed: %S"
+                                      err)
+                             nil))))
+          (setf (face-extra-line-predicted ctx) wrap)
+          ;; Backflow moves the break on the PREVIOUS line: re-work starts
+          ;; there.  One `vertical-motion' -1, paid only when predicted,
+          ;; while the buffer still matches CTX.
+          (when (eq wrap 'backflow)
+            (let ((prev (face-extra-line-prev-beg ctx)))
+              (when prev
+                (setf (face-extra-line-start-beg ctx) prev))))
+          (face-extra--run-change-handlers :pre-change ctx wrap))))))
 
 (defun face-extra--post-command ()
   "Dispatch `:post-change' handlers after a typing command.
@@ -1692,13 +2032,21 @@ Permanent buffer-local `post-command-hook' member, installed by
 unrelated post-command hooks, as the one-shot hooks it replaces did.  Does
 nothing unless `face-extra--pre-command' armed it.  Handlers receive the
 same `face-extra-line' the `:pre-change' handlers saw, with `phase' set to
-`post'."
+`post'.  WRAP is the wrap predicted before the edit, else the one the new
+natural width implies (`face-extra--update-natural'), which also keeps the
+stored width of the edited line current."
   (when face-extra--post-change-pending
     (setq face-extra--post-change-pending nil)
     (let ((ctx face-extra--line-ctx))
       (when ctx
         (setf (face-extra-line-phase ctx) 'post)
-        (face-extra--run-change-handlers :post-change ctx)))))
+        (let* ((found (condition-case-unless-debug err
+                          (face-extra--update-natural ctx)
+                        (error (message "face-extra: natural update failed: %S"
+                                        err)
+                               nil)))
+               (wrap  (or (face-extra-line-predicted ctx) found)))
+          (face-extra--run-change-handlers :post-change ctx wrap))))))
 
 (defun face-extra--vline-validate (why)
   "Compare the visual-line cache with `vertical-motion' at point; repair it.
