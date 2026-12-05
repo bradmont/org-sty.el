@@ -626,6 +626,8 @@ The registry is rebound so the real one is untouched."
           (face-extra-line-break-px ctx) (plist-get slots :sp)
           (face-extra-line-first-word ctx) (plist-get slots :fw)
           (face-extra-line-first-word-break ctx) (plist-get slots :fb)
+          (face-extra-line-first-word-edit ctx) (plist-get slots :fwe)
+          (face-extra-line-edit-pos ctx) (plist-get slots :pos)
           (face-extra-line-prev-slack ctx) (plist-get slots :ps))
     ctx))
 
@@ -837,6 +839,129 @@ CALLS is a symbol counting the calls."
     (face-extra--post-command)
     (should (eq 'backflow (nth 1 (car fe-test--post-calls))))))
 
+;;; -----------------------------------------------------------------------
+;;; Safe deletions keep the visual-line cache (step 3d)
+;;; -----------------------------------------------------------------------
+
+(ert-deftest fe-safe/verdict-needs-every-input ()
+  (with-temp-buffer
+    (insert "I am a fish and so are you")
+    (let ((this-command 'delete-backward-char)
+          (full '(:natural 700 :avail 764 :px 8 :nw 40 :sp 5 :pos 3)))
+      ;; Everything known, no wrap, a letter: safe.
+      (should (face-extra--boundary-safe-p (apply #'fe-test--ctx full) nil))
+      ;; A predicted wrap is never safe.
+      (should-not (face-extra--boundary-safe-p (apply #'fe-test--ctx full)
+                                               'underflow))
+      ;; Any unknown input: cannot tell.
+      (dolist (k '(:natural :avail :px :nw :sp :pos))
+        (let ((slots (copy-sequence full)))
+          (setq slots (cl-loop for (key val) on slots by #'cddr
+                               unless (eq key k) append (list key val)))
+          (should-not (face-extra--boundary-safe-p
+                       (apply #'fe-test--ctx slots) nil))))
+      ;; Whitespace can glue words: never safe.
+      (should-not (face-extra--boundary-safe-p
+                   (apply #'fe-test--ctx :pos 2 (cl-loop for (k v) on full
+                                                         by #'cddr
+                                                         unless (eq k :pos)
+                                                         append (list k v)))
+                   nil))
+      ;; The edit belongs to the previous line.
+      (should-not (face-extra--boundary-safe-p
+                   (apply #'fe-test--ctx :start-beg 0 full) nil))
+      ;; Insertions are not covered.
+      (let ((this-command 'self-insert-command))
+        (should-not (face-extra--boundary-safe-p (apply #'fe-test--ctx full)
+                                                 nil))))))
+
+(ert-deftest fe-safe/first-word-edit-also-needs-backflow-inputs ()
+  (with-temp-buffer
+    (insert "I am a fish and so are you")
+    (let ((this-command 'delete-backward-char)
+          (base '(:natural 700 :avail 764 :px 8 :nw 40 :sp 5 :pos 3 :fwe t)))
+      (should-not (face-extra--boundary-safe-p (apply #'fe-test--ctx base) nil))
+      (should-not (face-extra--boundary-safe-p
+                   (apply #'fe-test--ctx :fw 40 :fb 5 base) nil))
+      (should (face-extra--boundary-safe-p
+               (apply #'fe-test--ctx :fw 40 :fb 5 :ps 30 base) nil)))))
+
+(ert-deftest fe-restamp/fontifies-before-it-measures ()
+  ;; Measuring an unfontified line re-enters the pass-3 walk, which stamps
+  ;; the line; a second stamp over that would store the justified width as
+  ;; the natural one.  The restamp therefore fontifies first and stamps
+  ;; itself only a line the walk did not stamp.
+  (skip-unless (require 'horizontal-layout nil t))
+  (dolist (walk-stamps '(t nil))
+    (with-temp-buffer
+      (insert "I am a fish and so are you")
+      (let ((ctx (face-extra--make-line))
+            (events nil))
+        (setf (face-extra-line-beg ctx) 1
+              (face-extra-line-start-beg ctx) 1)
+        (cl-letf (((symbol-function 'vertical-motion)
+                   (lambda (&rest _) (goto-char 13) 1))
+                  ((symbol-function 'jit-lock-fontify-now)
+                   (lambda (&rest _)
+                     (push 'fontify events)
+                     (when walk-stamps
+                       (put-text-property 1 2 text-align--line-justified-prop
+                                          t))))
+                  ((symbol-function 'text-align--stamp)
+                   (lambda (&rest _) (push 'stamp events))))
+          (text-align--post-command-delete-restamp ctx))
+        (should (equal (nreverse events)
+                       (if walk-stamps '(fontify) '(fontify stamp))))))))
+
+(defmacro fe-test--with-verdict (verdict &rest body)
+  "Run BODY in the handler scratch buffer with `boundary-safe' set to VERDICT."
+  (declare (indent 1))
+  `(fe-test--with-handlers #'fe-test--pre-handler #'fe-test--post-handler
+     (cl-letf (((symbol-function 'face-extra--boundary-safe-p)
+                (lambda (&rest _) ,verdict)))
+       ,@body)))
+
+(ert-deftest fe-safe/judged-deletion-keeps-the-cache ()
+  (fe-test--with-verdict t
+    (goto-char 6)
+    (let ((this-command 'delete-backward-char))
+      (face-extra--pre-command)
+      (delete-region 5 6))
+    ;; Markers moved with the deletion: line [1,12).
+    (should (= 1 (face-extra-vline-beg)))
+    (should (= 12 (face-extra-vline-next-beg)))))
+
+(ert-deftest fe-safe/other-deletions-still-invalidate ()
+  ;; Not judged safe.
+  (fe-test--with-verdict nil
+    (goto-char 6)
+    (let ((this-command 'delete-backward-char))
+      (face-extra--pre-command)
+      (delete-region 5 6))
+    (should-not (face-extra-vline-beg)))
+  ;; Judged safe, but a different deletion than the one judged.
+  (fe-test--with-verdict t
+    (goto-char 6)
+    (let ((this-command 'delete-backward-char))
+      (face-extra--pre-command)
+      (delete-region 8 9))
+    (should-not (face-extra-vline-beg)))
+  ;; Judged safe, but more than one character went.
+  (fe-test--with-verdict t
+    (goto-char 6)
+    (let ((this-command 'delete-backward-char))
+      (face-extra--pre-command)
+      (delete-region 4 6))
+    (should-not (face-extra-vline-beg)))
+  ;; A verdict does not outlive its command.
+  (fe-test--with-verdict t
+    (goto-char 6)
+    (let ((this-command 'delete-backward-char))
+      (face-extra--pre-command))
+    (face-extra--post-command)
+    (delete-region 5 6)
+    (should-not (face-extra-vline-beg))))
+
 (ert-deftest fe-ctx-start-beg-is-prev-line-for-backspace-at-bol ()
   (with-temp-buffer
     (insert (make-string 40 ?x))
@@ -1034,33 +1159,6 @@ and increments the symbol CALLS; a window is faked."
           (face-extra--invalidate-cache)
           (should-not face-extra--char-width-cache))
       (kill-buffer other))))
-
-(ert-deftest fe-restamp/fontifies-before-it-measures ()
-  ;; Measuring an unfontified line re-enters the pass-3 walk, which stamps
-  ;; the line; a second stamp over that would store the justified width as
-  ;; the natural one.  The restamp therefore fontifies first and stamps
-  ;; itself only a line the walk did not stamp.
-  (skip-unless (require 'horizontal-layout nil t))
-  (dolist (walk-stamps '(t nil))
-    (with-temp-buffer
-      (insert "I am a fish and so are you")
-      (let ((ctx (face-extra--make-line))
-            (events nil))
-        (setf (face-extra-line-beg ctx) 1
-              (face-extra-line-start-beg ctx) 1)
-        (cl-letf (((symbol-function 'vertical-motion)
-                   (lambda (&rest _) (goto-char 13) 1))
-                  ((symbol-function 'jit-lock-fontify-now)
-                   (lambda (&rest _)
-                     (push 'fontify events)
-                     (when walk-stamps
-                       (put-text-property 1 2 text-align--line-justified-prop
-                                          t))))
-                  ((symbol-function 'text-align--stamp)
-                   (lambda (&rest _) (push 'stamp events))))
-          (text-align--post-command-delete-restamp ctx))
-        (should (equal (nreverse events)
-                       (if walk-stamps '(fontify) '(fontify stamp))))))))
 
 ;;; -----------------------------------------------------------------------
 ;;; Run

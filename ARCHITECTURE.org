@@ -216,8 +216,10 @@ value read from it beyond the call.  Fields:
 - =final-p= :: non-nil if this is the last visual line of its logical line.
 - =avail= :: capacity of this line in pixels: window body width minus the
   summed reservations of the pass-2/3 properties (see "Capacity" below).
-- =natural= :: natural width in pixels of this line's text alone — no justify
-  stamps, no reserved prefix/margin contributions.  =nil= if unknown.
+- =natural= :: natural width in pixels of this line — no justify stamps.
+  It INCLUDES the trailing break space (the fit tests need it; see step 3d)
+  and, until =:reserve= exists, the line prefix and right-margin
+  contribution as measured.  =nil= if unknown.
 - =edit-pos= :: earliest buffer position the current command will affect
   (pre-change) or did affect (post-change).
 - =edit-px= :: pixel width of the inserted or deleted character, when known.
@@ -324,8 +326,9 @@ per line =kind=.  Reservations are declared in canonical character widths of
 the face at the position (§7.2) and converted using the cached natural space
 width for that face; they are never multiplied by =frame-char-width= (§7.1).
 Registration key (working name): =:reserve (fn FACE KIND)= returning a width
-in space-widths.  =natural= is text only; each property adds its own
-contribution when it needs a total.
+in space-widths.  Once reservations exist, =natural= excludes them (but still
+includes the trailing break space); each property adds its own contribution
+when it needs a total.
 
 *** First step scope
 
@@ -567,18 +570,19 @@ behave as the committed step 2.
   BOL; the line the deleted character belonged to is re-justified.
 
 *3c — Dispatcher-side natural width and wrap prediction.*  (The =:reserve=
-part of the original 3c is split off as 3d below: it changes the UNITS of
+part of the original 3c moved to step 4: it changes the UNITS of
 =natural= and =avail= and so every number the stamp computes, which cannot
 be validated without a window and should not ride along with a change of
 who computes what.)
 
-Units, interim (until 3d): =avail= is the window body width in pixels and
+Units, interim (until step 4): =avail= is the window body width in pixels and
 =natural= is the line width as =text-align--stamp= measures it, that is
 =window-text-pixel-size= over =[lbeg, lend)=, including the line's prefix,
 the right-margin after-string and the trailing break space.  Both are in the
 same units, which is all a comparison needs, and it is what justify uses
-today (=zone = avail= for =justify=).  They are NOT yet the text-only values
-the contract in §2.5a describes.
+today (=zone = avail= for =justify=).  The trailing break space stays in
+=natural= by decision (see 3d).  Only the reserved prefix/margin
+contributions differ from the §2.5a contract, until =:reserve= (step 4).
 
 - Ownership.  The per-line BOL properties =natural=, =next-word= and
   =prev-slack= are defined by =face-extra= (=face-extra-line-natural-prop=,
@@ -680,14 +684,67 @@ the contract in §2.5a describes.
   =pre-clear= line for the paragraph's first visual line no longer appears
   on every backspace.
 
-*3d — =:reserve= and text-only natural width.*  (Not started.)  =avail= is
-computed from the registered =:reserve= functions (§2.5a "Capacity");
-=natural= becomes text only and excludes the trailing break space (a natural
-line measured wider than its zone by exactly one space in live traces; the
-measurement must subtract it or stop at the last non-blank character).
-=text-align--stamp= then adds the reserved widths explicitly instead of
-relying on =window-text-pixel-size= including them.  Needed before the
-centre/right ports (step 4).
+*3d — Safe deletions keep the visual-line cache.*  (IMPLEMENTED, uncommitted,
+batch-verified only: =face-extra--boundary-safe-p= sets the context slot
+=boundary-safe= in =face-extra--pre-command=; =face-extra--deletion-kept-p=
+reads it in the after-change hook; 4 =fe-safe/*= tests.  Not yet run live.
+Replaces the former 3d, =:reserve= and text-only natural width; see the
+decision below.)
+
+Goal: stop dropping the visual-line cache on EVERY deletion
+(=face-extra--vline-after-change=), which costs the next keystroke a
+recompute (two =vertical-motion= calls) and is the last reason a typing
+command reads the live cache at all.  The rule was only ever a stand-in
+until the wrap events could be predicted from widths; 3c supplies the
+predictions.
+
+Design.  A deletion keeps the cache when the pre-change phase established
+that no line boundary can move:
+- it is a single-character deletion on the context's own line (not the
+  previous line's trailing space), and the deleted character is not
+  whitespace (deleting whitespace can glue two words and change where the
+  line breaks, as 3b found);
+- =face-extra--predict-wrap= returned nil AND every input it needed was
+  known: =natural=, =avail=, =edit-px=, =next-word=, =break-px=, and, when
+  the edit is inside the line's first word of a continuation line,
+  =first-word=, =first-word-break= and =prev-slack=.  An unknown input means
+  "cannot tell", which keeps today's behaviour (drop the cache);
+- a predicted wrap (=overflow=, =underflow=, =backflow=) drops or refreshes
+  it as today.
+The markers already shift correctly for a deletion inside the line.  The
+check lives where the pre-change phase can leave its verdict (a context
+slot, e.g. =boundary-safe=) for the after-change hook to read; insertion,
+newline and multi-character rules are unchanged.
+
+Verification: batch ERT for the verdict (each input unknown in turn, a
+space, an edit at BOL); live with =face-extra-vline-debug= on, where
+validator mismatches on backspace must stay at zero, and the stats should
+show deletion hits where they were misses.  A miss that the prediction
+cannot see (a wrap the cached widths do not explain) shows up there as a
+mismatch, which is the signal to tighten the rule.
+
+Decision recorded after 3c was committed: =natural= is NOT made text only.
+It stays the fit width, INCLUDING the trailing break space; the earlier
+plan to exclude it is withdrawn.
+- It is the right quantity for every fit test.  Live evidence (backflow
+  trace, step 3c): a word of 67 px against 67 px of previous-line slack
+  stayed down; it moved up when it was 62 px plus its 5 px space, and the
+  line stamped at =text-px=764= = zone.  So the break space that ends a
+  word must fit, except at a newline or buffer end.  The predictors carry
+  it explicitly (=break-px=, =first-word-break=).
+- The original motivation (a line measured one space wider than its zone,
+  "case C": =text-px=769 zone=764=) came from a walk run with stale stamps
+  on the line and was never reproduced on a clean measurement.
+- Justify aimed at a text-only width would put the last visible character
+  at the margin and let the space hang; the confirmed "justify stamps cause
+  one-word overflow" bug (AGENTS.md) is the same risk.
+- Possible cosmetic follow-up, NOT a requirement: right-aligned text ends
+  one space short of the margin and centred text sits half a space left.
+  Step 4 should look at whether that is visible; if so, subtract the
+  trailing space at the point of use there, leaving stored values alone.
+=:reserve= is unchanged by this: it stays in step 4, where the right margin
+shows what =avail= has to account for; until then =avail= is the window
+body width in pixels (interim definition above).
 
 Not in step 3: the idle-flush timer bug (documented above), the dispatcher-
 owned cascade reflow, and paragraph-final natural width (step 5).
@@ -702,7 +759,7 @@ owned cascade reflow, and paragraph-final natural width (step 5).
    =face-extra-vline-debug=.  The cache is invalidated by:
    =face-extra--invalidate-cache= (font/scale), window width change
    (=horizontal-layout--window-size-change=), =face-extra--vline-after-change=
-   (ANY deletion, any other non-single-character edit, newline, whitespace
+   (any deletion not judged boundary-safe by step 3d, any other non-single-character edit, newline, whitespace
    inserted at a boundary; text-property-only changes are ignored via
    =buffer-chars-modified-tick=), and =text-align--post-command-reflow=,
    which refreshes instead: one =vertical-motion=, cache kept if the line
@@ -737,13 +794,18 @@ owned cascade reflow, and paragraph-final natural width (step 5).
    verified in batch only (byte-compile, load, registry, dispatcher ERT
    cases).  Live behaviour, in particular deletion after the step-1
    regression, is not yet confirmed.
-3. (Chunks 3a, 3b, 3c — see "Step 3 specifics".)  Move the char-width cache and point-line natural-width tracking from
-   =text-align= to =face-extra= (§7.3); add =:reserve=.  The word-width
+3. (Chunks 3a, 3b, 3c — see "Step 3 specifics"; DONE, committed as
+   =2942a3b=.  3d, safe deletions keeping the visual-line cache, is the
+   remaining chunk.)
+   Move the char-width cache and point-line natural-width tracking from
+   =text-align= to =face-extra= (§7.3); =:reserve= moved to step 4.  The word-width
    inputs to the wrap predictions use the exactness rule (see "Per-line BOL
    metadata"): cache hit for every character, otherwise measure the word.
    This replaces the cache-only =text-align--measure-chars-px= sum.
 4. Port centre/right to use =natural= and =avail=; make the right margin use
-   the shared natural width.
+   the shared natural width; =:reserve= for =avail=.  =natural= keeps the
+   trailing break space (see 3d); check whether centre/right then look
+   visibly off by a space before adding any correction.
 5. Natural width for final lines.
 
 *** Ideas to investigate later (not planned work)
@@ -796,12 +858,13 @@ labelled.
   selection for typing-time work comes from the context.
 - *Cold per-character cache* (CONFIRMED: 1 entry before warming, 36 after;
   all =next-word= props nil).  Covered by the exactness rule above.
-- *=text-px= appears to include the trailing break space* (INFERRED from one
-  trace: a natural line measured 769 against zone 764, and the space width is
-  5 px).  A line within one space of full then gets =slack <= 0=, no
-  distribution and no ring, so the next keystroke goes cold.  Step 3
-  constraint: =natural= is defined as text only, so its measurement must
-  exclude the trailing break space; verify before predictions depend on it.
+- *=text-px= includes the trailing break space* (the observation: a natural
+  line measured 769 against zone 764, and the space width is 5 px).  A line
+  within one space of full then gets =slack <= 0=, no distribution and no
+  ring, so the next keystroke goes cold.  RESOLVED BY DECISION: the space is
+  part of =natural= because it has to fit (step 3c backflow trace); the
+  earlier constraint "natural is text only" is withdrawn.  The 769 reading
+  itself came from a walk with stale stamps and was not reproduced.
 - *Backspace at a visual BOL* restamps the pre-edit BOL (mid-word after the
   join) and measures a partial line (693 px against a true 738 px).  This is
   the =start-beg= case in "Earliest affected line"; step 3 fixes it.
@@ -1106,7 +1169,8 @@ modules call them and need not know what is cached or how. Invalidation is
 driven by =face-extra-invalidate-cache-functions=.
 
 Scope note: the first step of this refactor is described in §2.5a (point's
-line only; capacity via declared reservations; natural width is text only).
+line only; capacity via declared reservations; natural width includes the
+trailing break space).
 =face-extra-zone-pixel-width= above is superseded by the =avail= field of the
 line context and the =:reserve= registration key.
 

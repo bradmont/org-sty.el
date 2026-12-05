@@ -1694,6 +1694,10 @@ that fills them (ARCHITECTURE.org §2.5a)."
   (first-word-break nil) ; width of the whitespace that ends that word (it
                     ; must fit too when the word moves up), 0 if the word
                     ; ends at a newline or buffer end, nil if unknown
+  (first-word-edit nil) ; non-nil when a deletion edits the first word of a
+                    ; continuation line (`first-word' then applies)
+  (boundary-safe nil) ; set pre-edit: non-nil if this deletion cannot move
+                    ; any line boundary, so the visual-line cache stays valid
   (prev-slack nil)  ; stored unused pixels on the previous line, or nil
   (predicted nil)   ; the WRAP predicted pre-edit (`overflow'/`underflow'/
                     ; `backflow'/nil)
@@ -1759,6 +1763,8 @@ so non-typing commands cost the post hook one variable test.")
         (face-extra-line-break-px ctx)  nil
         (face-extra-line-first-word ctx) nil
         (face-extra-line-first-word-break ctx) nil
+        (face-extra-line-first-word-edit ctx) nil
+        (face-extra-line-boundary-safe ctx) nil
         (face-extra-line-prev-slack ctx) nil
         (face-extra-line-predicted ctx) nil
         (face-extra-line-phase ctx)     'pre)
@@ -1833,7 +1839,8 @@ BOL properties), and for a single-character edit its pixel width:
                 ;; kept apart.  It moves up with the word and has to fit
                 ;; too (a word that fit only without it stayed down), but
                 ;; a word ending at a newline or buffer end needs none.
-                (setf (face-extra-line-first-word ctx)
+                (setf (face-extra-line-first-word-edit ctx) t
+                      (face-extra-line-first-word ctx)
                       (face-extra-word-pixel-width beg wend win)
                       (face-extra-line-first-word-break ctx)
                       (if (eq (char-after wend) ?\s)
@@ -1898,6 +1905,34 @@ reads only CTX and `this-command'."
            ((face-extra--backflow-p ctx) 'backflow)
            ((and nat avail px (face-extra--underflow-p ctx (- nat px)))
             'underflow))))))))
+
+(defun face-extra--boundary-safe-p (ctx wrap)
+  "Non-nil if the pending deletion in CTX cannot move any line boundary.
+WRAP is what `face-extra--predict-wrap' returned.  True only for a
+single-character, non-whitespace deletion on CTX's own line, with no wrap
+predicted and every input of the three predictions known: the line's
+`natural', `avail', `edit-px', `next-word' and `break-px' (underflow), and,
+when the edit is inside the first word of a continuation line,
+`first-word', `first-word-break' and `prev-slack' (backflow).  An unknown
+input means \"cannot tell\", which is nil.  Whitespace is excluded: deleting
+it can glue two words and change where the line breaks.  Pure."
+  (let ((pos (face-extra-line-edit-pos ctx)))
+    (and (null wrap)
+         (or (memq this-command face-extra--delete-backward-commands)
+             (memq this-command face-extra--delete-forward-commands))
+         (face-extra--single-edit-p ctx)
+         pos (>= pos (point-min)) (< pos (point-max))
+         (not (memq (char-after pos) '(?\s ?\t ?\n)))
+         (face-extra-line-natural ctx)
+         (face-extra-line-avail ctx)
+         (face-extra-line-edit-px ctx)
+         (face-extra-line-next-word ctx)
+         (face-extra-line-break-px ctx)
+         (or (not (face-extra-line-first-word-edit ctx))
+             (and (face-extra-line-first-word ctx)
+                  (face-extra-line-first-word-break ctx)
+                  (face-extra-line-prev-slack ctx)))
+         t)))
 
 (defun face-extra--update-natural (ctx)
   "Keep the stored natural width current after a single-character edit.
@@ -2015,7 +2050,11 @@ Under `face-extra-vline-debug' the first two cases are checked against
                       (error (message "face-extra: wrap prediction failed: %S"
                                       err)
                              nil))))
-          (setf (face-extra-line-predicted ctx) wrap)
+          (setf (face-extra-line-predicted ctx) wrap
+                (face-extra-line-boundary-safe ctx)
+                (condition-case-unless-debug nil
+                    (face-extra--boundary-safe-p ctx wrap)
+                  (error nil)))
           ;; Backflow moves the break on the PREVIOUS line: re-work starts
           ;; there.  One `vertical-motion' -1, paid only when predicted,
           ;; while the buffer still matches CTX.
@@ -2081,15 +2120,16 @@ Changes that only alter text properties are ignored (see
 The markers already follow ordinary single-character insertion inside
 the line.  What they cannot know is when an edit changes which line a
 boundary belongs to, so the cache is dropped for:
-- ANY deletion.  A shorter line can pull a word up from the next line
-  (the true next BOL moves later than the marker) and a shortened first
-  word can move up onto the previous line (the true BOL moves earlier).
-  Both depend on measured widths the cache does not have; observed live
-  as validator mismatches on backspace.  Insertions do not need this: they
-  can only wrap a word DOWN, which the overflow prediction and the
-  reflow's `face-extra-vline-refresh' already handle.  Conservative on
-  purpose; a width-based prediction can later keep safe deletions as hits
-  (ARCHITECTURE.org §2.5a);
+- any deletion EXCEPT one the pre-change phase judged boundary-safe
+  (`face-extra--deletion-kept-p').  A shorter line can pull a word up from
+  the next line (the true next BOL moves later than the marker) and a
+  shortened first word can move up onto the previous line (the true BOL
+  moves earlier); observed live as validator mismatches on backspace.  Both
+  are predicted from stored widths (underflow, backflow), so a
+  non-whitespace single-character deletion for which no wrap is predicted
+  and every input is known keeps the cache.  Insertions do not need this:
+  they can only wrap a word DOWN, which the overflow prediction and the
+  reflow's `face-extra-vline-refresh' already handle;
 - any other change that is not a single-character insertion
   (yank, undo, evil replace, multi-character completion, ...);
 - a newline inserted anywhere (splits the line);
@@ -2101,6 +2141,22 @@ boundary belongs to, so the cache is dropped for:
     (unless (eql tick face-extra--vline-chars-tick)
       (setq face-extra--vline-chars-tick tick)
       (face-extra--vline-after-char-change beg end len))))
+
+(defun face-extra--deletion-kept-p (beg len vb)
+  "Non-nil if the deletion of LEN characters at BEG leaves the cache valid.
+VB is the cached line's BOL.  True only when this command's pre-change phase
+judged exactly this deletion boundary-safe (see
+`face-extra--boundary-safe-p'): the line context is still in its `pre'
+phase, describes the cached line, and its edit position is BEG.  The
+markers have already moved with the deletion."
+  (let ((ctx face-extra--line-ctx))
+    (and ctx
+         face-extra--post-change-pending
+         (= len 1)
+         (face-extra-line-boundary-safe ctx)
+         (eq (face-extra-line-phase ctx) 'pre)
+         (eql (face-extra-line-edit-pos ctx) beg)
+         (eql (face-extra-line-beg ctx) vb))))
 
 (defun face-extra--vline-after-char-change (beg end len)
   "Handle a real character change BEG END LEN.
@@ -2120,7 +2176,10 @@ See `face-extra--vline-after-change' for the rules."
             (face-extra-vline-invalidate 'after-change-space-at-boundary)))))
        ;; Any deletion: see the docstring of `face-extra--vline-after-change'.
        ((and (= beg end) (> len 0))
-        (face-extra-vline-invalidate 'after-change-delete))
+        (if (face-extra--deletion-kept-p beg len vb)
+            (when face-extra-vline-debug
+              (face-extra--vline-count 'delete-kept))
+          (face-extra-vline-invalidate 'after-change-delete)))
        (t
         (when face-extra-vline-debug
           (message "face-extra vline: multi-char change beg=%d end=%d len=%d cmd=%s"
