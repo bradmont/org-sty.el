@@ -1035,6 +1035,33 @@ and increments the symbol CALLS; a window is faked."
           (should-not face-extra--char-width-cache))
       (kill-buffer other))))
 
+(ert-deftest fe-restamp/fontifies-before-it-measures ()
+  ;; Measuring an unfontified line re-enters the pass-3 walk, which stamps
+  ;; the line; a second stamp over that would store the justified width as
+  ;; the natural one.  The restamp therefore fontifies first and stamps
+  ;; itself only a line the walk did not stamp.
+  (skip-unless (require 'horizontal-layout nil t))
+  (dolist (walk-stamps '(t nil))
+    (with-temp-buffer
+      (insert "I am a fish and so are you")
+      (let ((ctx (face-extra--make-line))
+            (events nil))
+        (setf (face-extra-line-beg ctx) 1
+              (face-extra-line-start-beg ctx) 1)
+        (cl-letf (((symbol-function 'vertical-motion)
+                   (lambda (&rest _) (goto-char 13) 1))
+                  ((symbol-function 'jit-lock-fontify-now)
+                   (lambda (&rest _)
+                     (push 'fontify events)
+                     (when walk-stamps
+                       (put-text-property 1 2 text-align--line-justified-prop
+                                          t))))
+                  ((symbol-function 'text-align--stamp)
+                   (lambda (&rest _) (push 'stamp events))))
+          (text-align--post-command-delete-restamp ctx))
+        (should (equal (nreverse events)
+                       (if walk-stamps '(fontify) '(fontify stamp))))))))
+
 ;;; -----------------------------------------------------------------------
 ;;; Run
 ;;; -----------------------------------------------------------------------

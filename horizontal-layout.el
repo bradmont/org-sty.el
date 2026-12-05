@@ -1770,7 +1770,18 @@ instead."
         (when text-align--debug-delete
           (message "jd del-restamp: lbeg=%s lend=%s" lbeg lend))
         (when (< lbeg lend)
-          (text-align--stamp lbeg lend 'justify nil))
+          ;; The edit left the line unfontified.  Measuring it in
+          ;; `text-align--stamp' makes redisplay fontify it, which runs the
+          ;; pass-3 walk INSIDE that measurement: the walk justifies the
+          ;; line, the outer measurement then reads the stamped width
+          ;; (text-px = zone, slack 0) and overwrites the line's stored
+          ;; natural width with it (measured: 764 stored for a 741 px
+          ;; line, so the next underflow was predicted far too late).
+          ;; Fontify first, outside any measurement; the walk stamps the
+          ;; line, and only a line it did not stamp is stamped here.
+          (jit-lock-fontify-now lbeg lend)
+          (unless (get-text-property lbeg text-align--line-justified-prop)
+            (text-align--stamp lbeg lend 'justify nil)))
         (when text-align--debug-delete
           (message "jd del-restamp: after stamp ring=%s ring-lbeg=%s natural=%s final=%s justified=%s"
                    (and text-align--space-ring t)
