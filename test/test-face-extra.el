@@ -496,6 +496,129 @@ Restores original values on exit."
     (should-not (face-extra-vline-beg))
     (should-not (face-extra-vline-next-beg))))
 
+;;; -----------------------------------------------------------------------
+;;; Pass-3 :pre-change / :post-change dispatch and the line context
+;;; -----------------------------------------------------------------------
+
+(defvar fe-test-ctx-mode nil "Owning mode variable for the dispatch tests.")
+(defvar fe-test--pre-calls nil "List of (CTX-COPY WRAP) from the pre handler.")
+(defvar fe-test--post-calls nil "List of (CTX WRAP PHASE BEG NEXT) per post call.")
+
+(defun fe-test--pre-handler (ctx wrap)
+  (push (list (face-extra-line-beg ctx) (face-extra-line-next-beg ctx)
+              (face-extra-line-kind ctx) (face-extra-line-final-p ctx)
+              (face-extra-line-edit-pos ctx) (face-extra-line-start-beg ctx)
+              (face-extra-line-phase ctx) wrap)
+        fe-test--pre-calls))
+
+(defun fe-test--post-handler (ctx wrap)
+  ;; Record what the handler could see: the context (pre-edit positions)
+  ;; and what the global cache says right now.
+  (push (list ctx wrap (face-extra-line-phase ctx)
+              (face-extra-line-beg ctx) (face-extra-line-next-beg ctx)
+              (face-extra-vline-beg))
+        fe-test--post-calls))
+
+(defmacro fe-test--with-handlers (pre post &rest body)
+  "Run BODY with a scratch pass-3 property using handlers PRE and POST.
+The registry is rebound so the real one is untouched."
+  (declare (indent 2))
+  `(let ((face-extra--registry   (copy-hash-table face-extra--registry))
+         (face-extra--pass-order (copy-hash-table face-extra--pass-order))
+         (fe-test--pre-calls nil)
+         (fe-test--post-calls nil))
+     (face-extra-define-property 'fe-test-ctx
+       :pass 3 :mode 'fe-test-ctx-mode :apply #'ignore
+       :pre-change ,pre :post-change ,post)
+     (fe-test--with-vline 1 13
+       (setq-local fe-test-ctx-mode t)
+       ,@body)))
+
+(ert-deftest fe-ctx-filled-and-passed-on-pre-change ()
+  (fe-test--with-handlers #'fe-test--pre-handler nil
+    (goto-char 5)
+    (let ((this-command 'self-insert-command))
+      (face-extra--pre-command))
+    (should (equal fe-test--pre-calls
+                   ;; beg next kind final-p edit-pos start-beg phase wrap
+                   '((1 13 first nil 5 1 pre nil))))
+    (should face-extra--post-change-pending)))
+
+(ert-deftest fe-ctx-edit-pos-for-backward-delete-is-previous-char ()
+  (fe-test--with-handlers #'fe-test--pre-handler nil
+    (goto-char 5)
+    (let ((this-command 'delete-backward-char))
+      (face-extra--pre-command))
+    (should (= (nth 4 (car fe-test--pre-calls)) 4))))
+
+(ert-deftest fe-ctx-post-change-runs-once-with-same-struct ()
+  (fe-test--with-handlers #'fe-test--pre-handler #'fe-test--post-handler
+    (goto-char 5)
+    (let ((this-command 'self-insert-command))
+      (face-extra--pre-command))
+    (face-extra--post-command)
+    (should (= (length fe-test--post-calls) 1))
+    (should (eq (car (car fe-test--post-calls)) face-extra--line-ctx))
+    (should (eq (nth 2 (car fe-test--post-calls)) 'post))
+    (should-not (nth 1 (car fe-test--post-calls)))
+    (should-not face-extra--post-change-pending)
+    ;; A second post-command without a typing pre-command does nothing.
+    (face-extra--post-command)
+    (should (= (length fe-test--post-calls) 1))))
+
+(ert-deftest fe-ctx-non-typing-command-dispatches-nothing ()
+  (fe-test--with-handlers #'fe-test--pre-handler #'fe-test--post-handler
+    (goto-char 5)
+    (let ((this-command 'forward-char))
+      (face-extra--pre-command))
+    (face-extra--post-command)
+    (should-not fe-test--pre-calls)
+    (should-not fe-test--post-calls)
+    (should-not face-extra--post-change-pending)))
+
+(ert-deftest fe-ctx-post-change-sees-pre-edit-line-after-cache-dropped ()
+  ;; The regression this design fixes: a deletion drops the global cache
+  ;; between pre-command and post-command, and post handlers that read the
+  ;; cache then silently did nothing.  The context keeps the pre-edit line.
+  (fe-test--with-handlers #'fe-test--pre-handler #'fe-test--post-handler
+    (goto-char 6)
+    (let ((this-command 'delete-backward-char))
+      (face-extra--pre-command)
+      (delete-region 5 6))
+    (should-not (face-extra-vline-beg))              ; cache is gone ...
+    (face-extra--post-command)
+    (let ((call (car fe-test--post-calls)))
+      (should (= (nth 3 call) 1))                    ; ... context is not
+      (should (= (nth 4 call) 13))
+      (should-not (nth 5 call)))))                   ; global cache nil
+
+(ert-deftest fe-ctx-handler-error-does-not-escape ()
+  (fe-test--with-handlers (lambda (_c _w) (error "boom")) #'fe-test--post-handler
+    (goto-char 5)
+    (let ((this-command 'self-insert-command)
+          (inhibit-message t))
+      (should (progn (face-extra--pre-command) t))
+      ;; The failing pre handler must not stop the post phase.
+      (face-extra--post-command))
+    (should (= (length fe-test--post-calls) 1))))
+
+(ert-deftest fe-ctx-prev-beg-is-nil-at-buffer-start-and-cached ()
+  (fe-test--with-handlers #'fe-test--pre-handler nil
+    (goto-char 5)
+    (let ((this-command 'self-insert-command))
+      (face-extra--pre-command))
+    (should-not (face-extra-line-prev-beg face-extra--line-ctx))))
+
+(ert-deftest fe-registry-rejects-retired-and-misplaced-change-keys ()
+  (let ((face-extra--registry   (copy-hash-table face-extra--registry))
+        (face-extra--pass-order (copy-hash-table face-extra--pass-order)))
+    (should-error (face-extra-define-property 'fe-test-ctx
+                    :pass 3 :mode 'fe-test-ctx-mode :apply #'ignore
+                    :before-keystroke #'ignore))
+    (should-error (face-extra-define-property 'fe-test-ctx
+                    :pass 2 :mode 'fe-test-ctx-mode :apply #'ignore
+                    :pre-change #'ignore))))
+
 (ert-deftest fe-vline-property-only-change-keeps-cache ()
   ;; Stamping text properties calls `after-change-functions' with the same
   ;; arguments as a one-character replacement; it must not drop the cache.

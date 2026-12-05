@@ -202,7 +202,8 @@ PLIST must contain:
   :mode   The minor-mode symbol that owns this property (e.g.
           `variable-spacing-mode').  Required.  The dispatcher checks
           `(symbol-value :mode)' before invoking :apply, :before-pass3-walk,
-          or :before-keystroke in any buffer.  This is how globally-registered
+          :pre-change or :post-change in any buffer.  This is how
+          globally-registered
           properties are suppressed in buffers where the owning mode is
           not active — the check lives in the dispatcher, not in the
           individual callback functions.
@@ -215,8 +216,18 @@ Optional:
   :before-pass3-walk  Function called with (beg end) before the pass-3
               visual-line walk.  Used to clear stale pass-3 stamps so
               `vertical-motion' sees natural character widths.
-  :before-keystroke  Function called with (vline-beg vline-end) from
-              `pre-command-hook' before each editing keystroke.
+  :pre-change  Pass 3 only.  Function called with (CTX WRAP) from
+              `pre-command-hook' before each editing keystroke.  CTX is the
+              `face-extra-line' context (the line point is on, as plain
+              integers); WRAP is `overflow', `underflow' or nil (always nil
+              for now; see ARCHITECTURE.org §2.5a).
+  :post-change  Pass 3 only.  Function called with (CTX WRAP) from
+              `post-command-hook' after each editing keystroke, before
+              redisplay.  CTX is the SAME struct the :pre-change handler
+              saw, so its positions are the pre-edit ones.  Handlers MUST
+              NOT use `face-extra-vline-beg' or `face-extra-vline-next-beg'
+              here to find the edited line: the cache is dropped on any
+              deletion.
 
 Properties are registered at load time, once globally, and remain in
 the registry permanently.  Buffer-local lifecycle is managed via
@@ -227,9 +238,14 @@ the registry permanently.  Buffer-local lifecycle is managed via
         (apply-fn     (plist-get plist :apply))
         (clear-fn     (plist-get plist :clear))
         (before-pass3-walk (plist-get plist :before-pass3-walk))
-        (before-keystroke  (plist-get plist :before-keystroke)))
+        (pre-change        (plist-get plist :pre-change))
+        (post-change       (plist-get plist :post-change)))
     (unless (memql pass '(0 1 2 3))
       (error "face-extra-define-property: :pass must be 0, 1, 2, or 3 (got %S)" pass))
+    (when (plist-member plist :before-keystroke)
+      (error "face-extra-define-property: :before-keystroke was replaced by :pre-change/:post-change"))
+    (when (and (or pre-change post-change) (not (eql pass 3)))
+      (error "face-extra-define-property: :pre-change/:post-change are valid for pass 3 only"))
     (unless (symbolp mode)
       (error "face-extra-define-property: :mode must be a symbol (got %S)" mode))
     (unless mode
@@ -244,7 +260,7 @@ the registry permanently.  Buffer-local lifecycle is managed via
       (puthash ref-key
                (list :pass pass :mode mode :after after :apply apply-fn
                      :clear clear-fn :before-pass3-walk before-pass3-walk
-                     :before-keystroke before-keystroke)
+                     :pre-change pre-change :post-change post-change)
                face-extra--registry)
       (when (> pass 0)
         (face-extra--sort-pass pass))
@@ -297,7 +313,7 @@ per-walk allocation that drives GC during active typing.")
   "When non-nil, skip visual-line narrowing in `face-extra--dispatch-pass3'.
 Consumed (reset to nil) at the start of the narrowing check so it applies
 to exactly one jit-lock cycle.  Set by callers such as
-`text-align--pre-command-justify' when overflow is detected and the full
+`text-align--pre-change' when overflow is detected and the full
 logical-line walk is needed on the very next redisplay cycle.")
 
 (defvar-local face-extra--pass3-last-flushed-beg nil
@@ -472,8 +488,9 @@ When nil, geometry is settled and the walk may proceed.")
 
 ;; Typing commands are classified by what the live-justify code can model.
 ;; `face-extra--typing-command-p' is the union and is the single gate for
-;; passes 1–2 narrowing, pass-3 debounce and `:before-keystroke' dispatch.
-;; `text-align--pre-command-justify' consults the individual lists.  Quoted
+;; passes 1–2 narrowing, pass-3 debounce and `:pre-change'/`:post-change'
+;; dispatch.
+;; `text-align--pre-change' consults the individual lists.  Quoted
 ;; literals: allocated once at load, never rebuilt per call; do not mutate
 ;; them destructively (use `add-to-list', which conses a new head).
 
@@ -530,8 +547,8 @@ really inserts or deletes exactly one character at the stated position.")
     evil-replace)
   "Union of the four classified command lists, ordered by frequency.
 This is the single gate for passes 1–2 narrowing, the pass-3 debounce and
-`:before-keystroke' dispatch (via `face-extra--typing-command-p'), so one
-`memq' short-circuits near the head of the list for common keystrokes
+`:pre-change'/`:post-change' dispatch (via `face-extra--typing-command-p'),
+so one `memq' short-circuits near the head of the list for common keystrokes
 instead of scanning four lists in turn.  Most frequent first: in Org buffers
 `self-insert-command' is remapped to `org-self-insert-command' and
 `delete-backward-char' to `org-delete-backward-char', so the Org variants
@@ -1512,18 +1529,112 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
           (setq face-extra--pass3-last-flushed-end
                 (max rend (or face-extra--pass3-last-flushed-end rend))))))))))))) ; closes let force-full, when run-p, let* wins/run-p
 
+;;;; Line context passed to pass-3 `:pre-change' / `:post-change' handlers
+;;
+;; See ARCHITECTURE.org §2.5a.  One mutable instance per buffer, reused for
+;; every keystroke (per-keystroke allocation was a measured GC cost), filled
+;; by `face-extra--pre-command' from the visual-line cache as PLAIN INTEGERS.
+;; The post-change handler receives the same instance, so its positions are
+;; the PRE-edit values: that is what makes it safe to read them after the
+;; global cache has been dropped by a deletion.
+
+(cl-defstruct (face-extra-line (:constructor face-extra--make-line)
+                               (:copier nil))
+  "Facts about the visual line being edited, for pass-3 change handlers.
+Read-only for handlers; never retain the struct or its values past the
+call.  Slots marked (later) are nil until the step of the line-context plan
+that fills them (ARCHITECTURE.org §2.5a)."
+  (beg nil)         ; visual BOL of point's line, integer
+  (next-beg nil)    ; BOL of the next visual line (exclusive end), integer
+  (prev-beg-cache nil)   ; cache for `face-extra-line-prev-beg'; do not read
+  (kind nil)        ; `first' (line-prefix applies) or `continuation'
+  (final-p nil)     ; non-nil if the char before `next-beg' is a newline
+  (edit-pos nil)    ; earliest position the command affects
+  (edit-px nil)     ; (later) pixel width of the inserted/deleted character
+  (start-beg nil)   ; BOL where re-work must start; = `beg' for now
+  (avail nil)       ; (later) capacity of the line in pixels
+  (natural nil)     ; (later) natural text width of the line in pixels
+  (predicted nil)   ; (later) non-nil in post-change if pre predicted a wrap
+  (phase nil))      ; `pre' or `post'
+
+(defun face-extra-line-prev-beg (ctx)
+  "Return the BOL of the visual line before CTX's, or nil if there is none.
+Computed on demand with `vertical-motion' -1 and remembered in CTX, so only
+handlers that need it pay for it.  Call it in the pre-change phase where
+possible: the buffer still matches the positions CTX holds."
+  (or (face-extra-line-prev-beg-cache ctx)
+      (setf (face-extra-line-prev-beg-cache ctx)
+            (let ((beg (face-extra-line-beg ctx)))
+              (when (and beg (> beg (point-min)))
+                (let ((prev (save-excursion
+                              (goto-char beg)
+                              (let ((fontification-functions nil))
+                                (vertical-motion -1))
+                              (point))))
+                  (and (< prev beg) prev)))))))
+
+(defvar-local face-extra--line-ctx nil
+  "The reusable `face-extra-line' for this buffer, or nil before first use.")
+
+(defvar-local face-extra--post-change-pending nil
+  "Non-nil between a typing command's pre-command and post-command phases.
+Set by `face-extra--pre-command', consumed by `face-extra--post-command',
+so non-typing commands cost the post hook one variable test.")
+
+(defun face-extra--fill-line-context (ctx beg next)
+  "Fill CTX for the visual line [BEG, NEXT) and the current command."
+  (setf (face-extra-line-beg ctx)       beg
+        (face-extra-line-next-beg ctx)  next
+        (face-extra-line-prev-beg-cache ctx) nil
+        (face-extra-line-kind ctx)
+        (if (= beg (save-excursion
+                     (goto-char beg)
+                     (line-beginning-position)))
+            'first
+          'continuation)
+        (face-extra-line-final-p ctx)   (and (> next beg)
+                                             (eq (char-before next) ?\n))
+        (face-extra-line-edit-pos ctx)
+        (if (memq this-command face-extra--delete-backward-commands)
+            (max (point-min) (1- (point)))
+          (point))
+        (face-extra-line-edit-px ctx)   nil
+        (face-extra-line-start-beg ctx) beg
+        (face-extra-line-avail ctx)     nil
+        (face-extra-line-natural ctx)   nil
+        (face-extra-line-predicted ctx) nil
+        (face-extra-line-phase ctx)     'pre))
+
+(defun face-extra--run-change-handlers (key ctx)
+  "Call every active pass-3 handler registered under KEY with CTX and nil.
+KEY is `:pre-change' or `:post-change'.  An error in a handler is reported
+with `message' and does not propagate: an error escaping
+`pre-command-hook' or `post-command-hook' makes Emacs drop the function
+from the hook, which would silently end live justification."
+  (dolist (prop (gethash 3 face-extra--pass-order))
+    (let* ((entry (gethash (cons prop 3) face-extra--registry))
+           (mode  (plist-get entry :mode))
+           (fn    (plist-get entry key)))
+      (when (and fn mode (symbol-value mode))
+        (condition-case-unless-debug err
+            (funcall fn ctx nil)
+          (error (message "face-extra: %s handler %S for %S failed: %S"
+                          key fn prop err)))))))
+
 (defun face-extra--pre-command ()
-  "Dispatch `:before-keystroke' callbacks for registered pass-3 properties.
+  "Dispatch `:pre-change' handlers for registered pass-3 properties.
 Added to `pre-command-hook' buffer-locally by
 `face-extra--enable-dispatch-pass3'.
 
 Fires only for self-inserting and deletion commands — the cases where a
 single keystroke may alter line width and cause a justified line to
 overflow before jit-lock can re-measure.  Other commands (navigation,
-etc.) are skipped immediately.
+etc.) are skipped immediately.  For those commands it also arms
+`face-extra--post-change-pending' so `face-extra--post-command' runs the
+`:post-change' handlers.
 
 Maintains the visual-line cache (see `face-extra-vline-beg' and
-`face-extra-vline-next-beg'), which the callbacks receive as VBEG and VEND:
+`face-extra-vline-next-beg'), then fills the line context from it:
 - If point is within [beg, next) the cached line is reused: no
   `vertical-motion' call.
 - If point is exactly at `next' (it has just crossed onto the next line,
@@ -1562,11 +1673,32 @@ Under `face-extra-vline-debug' the first two cases are checked against
             (setq vbeg (point))
             (vertical-motion 1)
             (face-extra--vline-set vbeg (point))))))
-      ;; Plain integers for the callbacks: a callback that edits the
-      ;; buffer must not see its arguments shift under it.
-      (let ((vbeg (face-extra-vline-beg))
-            (vend (face-extra-vline-next-beg)))
-        (face-extra--pre-command-dispatch vbeg vend)))))
+      ;; Plain integers in the context: a handler that edits the buffer must
+      ;; not see its positions shift under it, and the post-change handler
+      ;; must still see the pre-edit line after a deletion has dropped the
+      ;; global cache.
+      (let ((ctx (or face-extra--line-ctx
+                     (setq face-extra--line-ctx (face-extra--make-line)))))
+        (face-extra--fill-line-context ctx
+                                       (face-extra-vline-beg)
+                                       (face-extra-vline-next-beg))
+        (setq face-extra--post-change-pending t)
+        (face-extra--run-change-handlers :pre-change ctx)))))
+
+(defun face-extra--post-command ()
+  "Dispatch `:post-change' handlers after a typing command.
+Permanent buffer-local `post-command-hook' member, installed by
+`face-extra--enable-dispatch-pass3' at depth -50 so it runs before
+unrelated post-command hooks, as the one-shot hooks it replaces did.  Does
+nothing unless `face-extra--pre-command' armed it.  Handlers receive the
+same `face-extra-line' the `:pre-change' handlers saw, with `phase' set to
+`post'."
+  (when face-extra--post-change-pending
+    (setq face-extra--post-change-pending nil)
+    (let ((ctx face-extra--line-ctx))
+      (when ctx
+        (setf (face-extra-line-phase ctx) 'post)
+        (face-extra--run-change-handlers :post-change ctx)))))
 
 (defun face-extra--vline-validate (why)
   "Compare the visual-line cache with `vertical-motion' at point; repair it.
@@ -1647,18 +1779,10 @@ See `face-extra--vline-after-change' for the rules."
                    beg end len this-command))
         (face-extra-vline-invalidate 'after-change-multi))))))
 
-(defun face-extra--pre-command-dispatch (vbeg vend)
-  "Call each pass-3 property's `:before-keystroke' with VBEG and VEND."
-  (dolist (prop (gethash 3 face-extra--pass-order))
-    (let* ((entry   (gethash (cons prop 3) face-extra--registry))
-           (mode    (plist-get entry :mode))
-           (pre-cmd (plist-get entry :before-keystroke)))
-      (when (and pre-cmd mode (symbol-value mode))
-        (funcall pre-cmd vbeg vend)))))
-
 (defun face-extra--enable-dispatch-pass3 ()
   "Register `face-extra--dispatch-pass3' as a jit-lock function.
-Also adds `face-extra--pre-command' to `pre-command-hook' and
+Also adds `face-extra--pre-command' to `pre-command-hook',
+`face-extra--post-command' to `post-command-hook' and
 `face-extra--vline-after-change' to `after-change-functions',
 buffer-locally.
 `jit-lock-register' is buffer-local; this must be called in each buffer
@@ -1666,6 +1790,7 @@ that requires pass-3 dispatch.  Called by `face-extra-mode-require' (via
 `face-extra--enable-dispatch') when pass-3 properties exist.  Idempotent."
   (jit-lock-register #'face-extra--dispatch-pass3)
   (add-hook 'pre-command-hook #'face-extra--pre-command nil t)
+  (add-hook 'post-command-hook #'face-extra--post-command -50 t)
   (add-hook 'after-change-functions #'face-extra--vline-after-change nil t))
 
 (defun face-extra--disable-dispatch-pass3 ()
@@ -1675,7 +1800,10 @@ drops the visual-line cache.
 Called by `face-extra-mode-release' when the ref count reaches zero."
   (jit-lock-unregister #'face-extra--dispatch-pass3)
   (remove-hook 'pre-command-hook #'face-extra--pre-command t)
+  (remove-hook 'post-command-hook #'face-extra--post-command t)
   (remove-hook 'after-change-functions #'face-extra--vline-after-change t)
+  (setq face-extra--post-change-pending nil
+        face-extra--line-ctx nil)
   (face-extra-vline-invalidate 'disable))
 
 
