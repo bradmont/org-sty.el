@@ -996,6 +996,14 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
     still runs per keystroke.  A measurement, not a fix (A/B profile of a
     one-line change); deferring the cap to an idle callback only reorders
     the work.
+  - NOT DONE, scheduled, a correctness fix found by the sampled check: a
+    line that crosses the end of the walked range (`crosses-rend=t`, e.g.
+    the visual line starting at a hidden `#+begin_quote` line) keeps
+    justify stamps on its tail outside the pre-clear, so its layout and the
+    record stored from it are not natural.  Candidate: when a laid-out line
+    ends past `rend`, clear the stamps from `rend` to its end
+    (`:before-pass3-walk`) and lay that line out again before it is stamped
+    and recorded.  See the live-check entry above for the log line.
   - NOT CODE: the personal-config bidi / auto-composition switch (above).
 
 - **Step 8d — predicted line ends** (OPTIONAL, deferred by decision: the
@@ -1011,15 +1019,74 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
   visibly wrong line break; validate with `face-extra-chain-sample` and
   start only if a profile after the passes 1–2 work still shows the ripple.
 
-- **NEW WORK AFTER THIS BRANCH — passes 1–2 (and 0) cost.**  The same
-  profile attributes about 18.8% to `face-extra--dispatch` passes 0–2
+- **Profiling checklist (do ALL before starting the profiler).**  Turn off
+  `flyspell-mode` and `emojify-mode` (both showed up as triggers, not
+  causes, and swamp the report).  `(setq face-extra-chain-sample nil)` in
+  the buffer so the sampled check does not add a layout per fifth hop.  Do
+  not use `M-x` while the profiler runs: vertico/marginalia completion
+  cost 1063 samples (6.6%) in profile 3.  Start with `(profiler-start
+  'cpu)` and stop with `(run-with-timer 90 nil #'profiler-stop)`, type for
+  the 90 s, then `M-x profiler-report`.  Expand with `C-u RET` on an entry,
+  or the `my/profiler-expand-all` snippet given in chat (not in the repo).
+  Primitives called from compiled code do not get their own frames, so
+  `vertical-motion`, `window-text-pixel-size` and friends show up as SELF
+  time of the Lisp function that calls them.
+
+- **Profile 3 (thesis buffer, compiled, about 16,000 samples; after the
+  pass-1 skip).**  Passes 0–2 inside `face-extra--dispatch`: about 1,520
+  samples, 9.5% of the total (it was 18.8% in profile 2; sessions differ,
+  compare shares, not samples).  `variable-spacing--apply-ratio` 4.3% to
+  0.7% (115 samples, `variable-spacing--stamped-p` 95 of them),
+  `body-face--org-add-face` 4.8% to 2.9% (472), `horizontal-layout--apply-
+  margin-left` 1.0% (159); the per-span `cl-some`/`cl-find`/`cl-remove-if-
+  not` residue is about 120 samples (0.8%), so the per-span cache (item 2
+  of the passes 1–2 list) is NOT worth doing.  Other shares: Org's own
+  font-lock keywords about 12%, Org unfontify 3.4%; `face-extra--post-
+  command` 35%, all of it `text-align--post-command-reflow` (the pass-3
+  walk 16%, of which `text-align--stamp` 9% and `line-end-from` 6%, and a
+  forced `jit-lock-function` from its `(window-end win t)` 16%);
+  `face-extra--dispatch-pass3` under redisplay 16.6%, of which
+  `line-end-from` 710 and about 1,950 samples (12%) of SELF time; the same
+  function nested in the reflow's forced jit-lock (1,269 samples) has about
+  970 of self time.  About 2,900 samples (18%) of `face-extra--dispatch-
+  pass3` self time is the top unexplained item.  *Inferred, not measured:*
+  it is the typing narrowing at the top of the function, `(vertical-motion
+  0)` then `(vertical-motion 1)` from the edit position, each of which lays
+  the logical line out from its start up to the point (so a paragraph of 20
+  visual lines costs about 10 line layouts per call, twice), on every
+  jit-lock call while typing.  Candidate: take the visual line from the
+  line context / the two-marker cache (`face-extra-vline-beg`,
+  `face-extra-vline-next-beg`) and fall back to `vertical-motion` only when
+  the cache is invalid.  Check first by reading the walk: the narrowing is
+  the only `vertical-motion` pair outside `face-extra--line-end-from`.
+  Not ours: `projectile-update-mode-line-on-window-change` 4.5% (it runs
+  `all-completions` through orderless), M-x completion 6.6% (profiling
+  artefact, see the checklist).
+
+- **Passes 1–2 (and 0) cost — STARTED on this branch (item 1 done, item 2
+  dropped, see Profile 3 above).**  Profile 2 attributed about 18.8% to
+  `face-extra--dispatch` passes 0–2
   (`body-face--org-add-face` 4.8%, `variable-spacing--apply-ratio` 4.3%,
   `horizontal-layout--apply-margin-left` 1.5%), because on typing they
   narrow to the LOGICAL line (the whole paragraph) every keystroke.
-  Separate job, do not start inside the `vline-markers` branch.  Read
+  Originally scheduled after the branch; brought forward by decision.  Read
   (not measured, not yet profiled per item) findings, quick candidates
   first:
-  1. *Pass 1 skip-if-equal (`variable-spacing--apply-ratio`).*  It clears
+  1. *Pass 1 skip-if-equal (`variable-spacing--apply-ratio`).*  IMPLEMENTED
+     (uncommitted), in a safer form than the sentinel-value idea below:
+     `variable-spacing--stamped-p` skips when `line-prefix` AND
+     `wrap-prefix` are `eq` to the cached spacer over the whole span and the
+     sentinel is set.  The sentinel stays `t`.  A span carrying a pass-2
+     margin (a composed prefix) is not `eq`, so it is rewritten as before,
+     which keeps the clean-up of a stale margin when a span stops having
+     one (skipping those would have lost it).  Body paragraphs carry no
+     pass-2 margin in `org-sty-config.el` (margins are on quote, verse and
+     footnote), so they skip.  Counters to read live:
+     `(list variable-spacing--stamp-skips variable-spacing--stamp-writes)`.
+     Batch tests: `vs/apply-ratio/second-identical-call-writes-nothing` and
+     three more (the other 15 failures in `test-variable-spacing.el` are
+     pre-existing: stale API, same 15 at HEAD).  Original idea, kept for
+     the record: it clears
      `line-prefix`, `wrap-prefix` and the sentinel over the span and puts
      all three back, every time, though font-lock's unfontify does not
      remove them (`line-prefix`/`wrap-prefix` are not in

@@ -285,6 +285,25 @@ carries a `variable-spacing-ratio'."
 ;;;; face-extra registration and apply function
 ;;;; ----------------------------------------------------------------
 
+(defvar-local variable-spacing--stamp-skips 0
+  "Spans `variable-spacing--apply-ratio' found already stamped and left alone.")
+
+(defvar-local variable-spacing--stamp-writes 0
+  "Spans `variable-spacing--apply-ratio' cleared and stamped.
+Read both counters to see how often the skip applies, for example after a
+few minutes of typing: (list variable-spacing--stamp-skips
+variable-spacing--stamp-writes).")
+
+(defun variable-spacing--stamped-p (beg end spacer)
+  "Return non-nil if BEG..END already carries exactly the stamp for SPACER.
+That is: `line-prefix' and `wrap-prefix' are both `eq' to SPACER over the
+whole range and the `variable-spacing--prop' sentinel is set.  A span
+carrying a pass-2 margin (a composed prefix, never `eq' to SPACER) is not
+stamped in this sense, so it is rewritten and the margin re-composed."
+  (and (not (text-property-not-all beg end 'line-prefix spacer))
+       (not (text-property-not-all beg end 'wrap-prefix spacer))
+       (not (text-property-not-all beg end variable-spacing--prop t))))
+
 (defun variable-spacing--apply-ratio (beg end value)
   "Stamp a line-spacing pixel spacer for VALUE on BEG..END.
 
@@ -293,8 +312,9 @@ Called once per span by the face-extra inline dispatcher.  Applies
 `line-prefix', `wrap-prefix', and the sentinel `variable-spacing--prop'
 text properties.
 
-Stale spacing is cleared before application.  Spacer height uses two
-measurement paths:
+Stale spacing is cleared before application, unless the span already
+carries exactly this stamp (`variable-spacing--stamped-p'), in which case
+nothing is touched.  Spacer height uses two measurement paths:
 
   Explicit ratio — VALUE is set directly on the face at BEG (buffer-local
   via `face-extra-add-relative' or global via `face-extra-add').  The
@@ -311,36 +331,41 @@ The persistent cache `variable-spacing--spacer-cache' (keyed by
 most once per unique pair per cache-invalidation cycle."
   ;; Mode guard enforced by dispatcher via :mode 'variable-spacing-mode.
   (when (and (numberp value) (> value 0))
-    (with-silent-modifications
-      (variable-spacing-clear beg end)
-      (let* ((f    (or (get-text-property beg 'font-lock-face)
-                       (get-text-property beg 'face)))
-             (face (cond ((symbolp f) f)
-                         ((listp f)   (cl-find-if #'symbolp f))
-                         (t           nil)))
-             ;; Explicit-p: ratio is set directly on this face (level 1 or 2),
-             ;; not only through inheritance.
-             (explicit-p
-              (and face
-                   (or (and face-extra--local-properties
-                            (not (eq (gethash (cons face 'variable-spacing-ratio)
-                                              face-extra--local-properties
-                                              :face-extra-unset)
-                                     :face-extra-unset)))
-                       (get face 'variable-spacing-ratio))))
-             (measure-face (if explicit-p face 'body))
-             (cache-key    (cons value measure-face))
-             (cache        (or variable-spacing--spacer-cache
-                               (setq variable-spacing--spacer-cache
-                                     (make-hash-table :test #'equal))))
-             (spacer       (or (gethash cache-key cache)
-                               (let ((s (variable-spacing--spacer
-                                         value measure-face)))
-                                 (puthash cache-key s cache)
-                                 s))))
-        (put-text-property beg end 'line-prefix spacer)
-        (put-text-property beg end 'wrap-prefix spacer)
-        (put-text-property beg end variable-spacing--prop t)))))
+    (let* ((f    (or (get-text-property beg 'font-lock-face)
+                     (get-text-property beg 'face)))
+           (face (cond ((symbolp f) f)
+                       ((listp f)   (cl-find-if #'symbolp f))
+                       (t           nil)))
+           ;; Explicit-p: ratio is set directly on this face (level 1 or 2),
+           ;; not only through inheritance.
+           (explicit-p
+            (and face
+                 (or (and face-extra--local-properties
+                          (not (eq (gethash (cons face 'variable-spacing-ratio)
+                                            face-extra--local-properties
+                                            :face-extra-unset)
+                                   :face-extra-unset)))
+                     (get face 'variable-spacing-ratio))))
+           (measure-face (if explicit-p face 'body))
+           (cache-key    (cons value measure-face))
+           (cache        (or variable-spacing--spacer-cache
+                             (setq variable-spacing--spacer-cache
+                                   (make-hash-table :test #'equal))))
+           (spacer       (or (gethash cache-key cache)
+                             (let ((s (variable-spacing--spacer
+                                       value measure-face)))
+                               (puthash cache-key s cache)
+                               s))))
+      (if (variable-spacing--stamped-p beg end spacer)
+          (setq variable-spacing--stamp-skips
+                (1+ variable-spacing--stamp-skips))
+        (setq variable-spacing--stamp-writes
+              (1+ variable-spacing--stamp-writes))
+        (with-silent-modifications
+          (variable-spacing-clear beg end)
+          (put-text-property beg end 'line-prefix spacer)
+          (put-text-property beg end 'wrap-prefix spacer)
+          (put-text-property beg end variable-spacing--prop t))))))
 
 (defun variable-spacing--clear-ratio (_cookie)
   "No-op :clear function for `variable-spacing-ratio' registration.

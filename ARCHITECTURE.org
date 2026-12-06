@@ -136,27 +136,37 @@ no general dependency resolver is needed.
 
 ** 2.4a Stale-stamp clearing for passes 1–2
 
-Pass-1/2 stamps (=line-prefix=, =wrap-prefix=, and per-module sentinels) are
-cleared automatically by =font-lock-unfontify-region= before each
-re-fontification.  This is the mechanism that removes stale stamps when a
-face changes on a region (e.g. text wrapped in =#+begin_quote=, shifting
-from =body= to =org-quote=).
+*Current behaviour (the original design, below, is superseded).*  Pass-1/2
+stamps (=line-prefix=, =wrap-prefix=, and per-module sentinels) are NOT
+cleared by =font-lock-unfontify-region=: no module adds them to
+=font-lock-extra-managed-props= any more (removing them from it fixed the
+justify overflow, see AGENTS.md), and Org's =org-unfontify-region= does not
+remove them either (read: it removes =face=, =invisible=, =mouse-face=,
+=keymap= and a few more).  They survive every refontification, so on a
+typing keystroke the dispatcher's walk re-applies stamps that are already
+there.  Consequences:
+- A pass-1/2 =:apply= clears the stale stamp in its span before stamping,
+  and the clearing is also what removes a stamp left by a previous face.
+- *Skip when identical (pass 1, =variable-spacing--apply-ratio=).*  The
+  apply function may skip clearing and writing when the span already carries
+  exactly what it would write: =line-prefix= and =wrap-prefix= are both
+  =eq= to the cached spacer over the whole span, and the sentinel is set.
+  The spacer objects are cached per (ratio . face), so =eq= is the right
+  test, and it is by construction about the span's own resolved face and
+  ratio: text typed into a span inherits its neighbour's properties and
+  passes; a span whose face changed gets another spacer and is restamped;
+  a cleared cache (font, scale) creates new objects and restamps.  A pass-2
+  stamp (a composed prefix) is never =eq= to the spacer, so a span carrying
+  one is rewritten as before, which also keeps the incidental clean-up of a
+  stale margin when a span stops having one.
+- Pass-3 stamps use =:before-pass3-walk= callbacks (see §2.5) because
+  pass-3 runs at idle time, not in the same jit-lock cycle as unfontify.
 
-Concretely: each property-mode enable body adds =line-prefix=, =wrap-prefix=,
-and its own sentinel text properties to =font-lock-extra-managed-props=
-(buffer-local) using =make-local-variable= + =cl-pushnew=.
-=font-lock-unfontify-region= clears all managed properties before fontify
-runs; the =:after= advice on =font-lock-fontify-keywords-region= then
-re-applies correct stamps for the new face in the same jit-lock cycle.
-
-Consequences:
-- =:apply= functions for passes 1–2 MUST be idempotent but need not clear
-  their own stamps defensively at the top — the region they receive is
-  already clean.  Existing internal =clear= calls are harmless no-ops and
-  may be retained for safety.
-- Pass-3 stamps are NOT cleared this way.  Pass-3 uses =:before-pass3-walk=
-  callbacks (see §2.5) because pass-3 runs at idle time, not in the same
-  jit-lock cycle as unfontify.
+*Original design (not what the code does).*  Each property-mode enable body
+added the three properties to =font-lock-extra-managed-props= so that
+=font-lock-unfontify-region= cleared them before every fontify and the
+=:after= advice re-applied correct stamps in the same cycle; =:apply=
+functions then needed no defensive clear.
 
 ** 2.5 Pass 3 — Line-break-dependent
 
@@ -1356,6 +1366,16 @@ the stored records for the line's end before it lays the line out.
      unfontified, so that is a separate change.  A measurement, not a fix.
   3. *Docstring.*  DONE.  =text-align--post-command-reflow= describes the
      hop.
+  4. *Lines crossing the end of the walked range.*  NOT DONE, scheduled; a
+     correctness fix found by the sampled check (=crosses-rend=t=, the
+     visual line that starts at a hidden =#+begin_quote= line and runs on
+     into the first content line).  The pre-clear removes justify stamps
+     only inside the range, so the tail of a crossing line keeps its
+     stamps; the line is then laid out with them, and the record stored
+     from that layout is not the natural one.  Candidate: when a laid-out
+     line ends past =rend=, clear the stamps from =rend= to its end
+     (=:before-pass3-walk=) and lay that one line out again before it is
+     stamped and recorded: one extra layout, only for such lines.
 - 8d: predicted ends, OPTIONAL and deferred by decision.  A word-wrap
   ripple near the top of a paragraph changes every line below it, so no
   record is intact and the stop rule cannot stop early; only predicting

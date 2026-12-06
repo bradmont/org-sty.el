@@ -412,6 +412,95 @@ This is the multi-face version of the org-quote spacing bug."
                        (cdr entry))))))))
 
 ;;; -----------------------------------------------------------------------
+;;; Skip when already stamped
+;;; -----------------------------------------------------------------------
+
+(defmacro vs-test--with-stub-spacer (clears &rest body)
+  "Run BODY in a temp buffer with the spacer measurement stubbed.
+`variable-spacing--spacer' returns a fresh spec each call (so `eq' tells
+a cached spacer from a new one).  CLEARS counts `variable-spacing-clear'
+calls."
+  (declare (indent 1))
+  `(vs-test--with-buffer
+     (insert "hello world, hello world")
+     (setq variable-spacing--spacer-cache nil
+           variable-spacing--stamp-skips 0
+           variable-spacing--stamp-writes 0)
+     (let ((,clears 0)
+           (orig (symbol-function 'variable-spacing-clear)))
+       (cl-letf (((symbol-function 'variable-spacing--spacer)
+                  (lambda (_ratio _face) (list 'space :width 0 :height '(30))))
+                 ((symbol-function 'variable-spacing-clear)
+                  (lambda (&rest args)
+                    (cl-incf ,clears)
+                    (apply orig args))))
+         ,@body))))
+
+(ert-deftest vs/apply-ratio/second-identical-call-writes-nothing ()
+  (vs-test--with-stub-spacer clears
+    (variable-spacing--apply-ratio 1 12 1.6)
+    (let ((pfx (get-text-property 1 'line-prefix)))
+      (should pfx)
+      (should (eq pfx (get-text-property 11 'wrap-prefix)))
+      (should (= 1 clears))
+      (should (= 1 variable-spacing--stamp-writes))
+      ;; Same span again: skipped, the very same object stays.
+      (variable-spacing--apply-ratio 1 12 1.6)
+      (should (= 1 clears))
+      (should (= 1 variable-spacing--stamp-skips))
+      (should (eq pfx (get-text-property 1 'line-prefix)))
+      ;; A sub-span is also already stamped.
+      (variable-spacing--apply-ratio 3 8 1.6)
+      (should (= 2 variable-spacing--stamp-skips)))))
+
+(ert-deftest vs/apply-ratio/anything-different-is-rewritten ()
+  ;; Part of the span unstamped.
+  (vs-test--with-stub-spacer clears
+    (variable-spacing--apply-ratio 1 6 1.6)
+    (variable-spacing--apply-ratio 1 12 1.6)
+    (should (= 2 variable-spacing--stamp-writes))
+    (should (get-text-property 11 variable-spacing--prop)))
+  ;; A composed (pass-2) prefix is not the spacer: rewritten, margin gone.
+  (vs-test--with-stub-spacer clears
+    (variable-spacing--apply-ratio 1 12 1.6)
+    (let ((spacer (get-text-property 1 'line-prefix)))
+      (put-text-property 1 12 'line-prefix (list 'space :width 4))
+      (variable-spacing--apply-ratio 1 12 1.6)
+      (should (= 2 variable-spacing--stamp-writes))
+      (should (eq spacer (get-text-property 5 'line-prefix)))))
+  ;; Sentinel or wrap-prefix missing.
+  (vs-test--with-stub-spacer clears
+    (variable-spacing--apply-ratio 1 12 1.6)
+    (remove-text-properties 1 12 (list variable-spacing--prop nil))
+    (variable-spacing--apply-ratio 1 12 1.6)
+    (should (= 2 variable-spacing--stamp-writes))
+    (should (get-text-property 5 variable-spacing--prop)))
+  (vs-test--with-stub-spacer clears
+    (variable-spacing--apply-ratio 1 12 1.6)
+    (remove-text-properties 5 7 '(wrap-prefix nil))
+    (variable-spacing--apply-ratio 1 12 1.6)
+    (should (= 2 variable-spacing--stamp-writes))
+    (should (get-text-property 5 'wrap-prefix))))
+
+(ert-deftest vs/apply-ratio/new-spacer-after-cache-clear-is-restamped ()
+  ;; A font or scale change clears the cache; the new spacer objects are
+  ;; not `eq' to the old, so the span is restamped.
+  (vs-test--with-stub-spacer clears
+    (variable-spacing--apply-ratio 1 12 1.6)
+    (let ((old (get-text-property 1 'line-prefix)))
+      (variable-spacing--clear-spacer-cache)
+      (variable-spacing--apply-ratio 1 12 1.6)
+      (should (= 2 variable-spacing--stamp-writes))
+      (should-not (eq old (get-text-property 1 'line-prefix))))))
+
+(ert-deftest vs/apply-ratio/zero-or-missing-ratio-touches-nothing ()
+  (vs-test--with-stub-spacer clears
+    (variable-spacing--apply-ratio 1 12 0)
+    (variable-spacing--apply-ratio 1 12 nil)
+    (should (= 0 clears))
+    (should-not (get-text-property 1 'line-prefix))))
+
+;;; -----------------------------------------------------------------------
 ;;; Run
 ;;; -----------------------------------------------------------------------
 
