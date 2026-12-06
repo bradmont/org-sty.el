@@ -629,6 +629,19 @@ next line's first word flows up, and look for repeated
 observation that pass-3 `pre-clear`/`apply` also runs on lines of OTHER
 paragraphs during typing.
 
+**Right-aligned wrapped lines end one space short of the edge** (KNOWN, minor, deferred cleanup):
+With `text-align right`, the break space that ends a wrapped line hangs
+inside the zone, so the visible text ends about one space (5 px at body
+size) short of the right edge.  Centre was corrected (the text is shifted
+right by `min(space, slack) / 2`, `text-align--trailing-space-px`); right
+cannot be corrected with the offset, because the line already ends exactly
+at the edge and the space must fit there too: shifting the text right makes
+Emacs wrap the last word down (the one-word-overflow bug).  Possible way
+out, not tried: display the break space with zero width when the next word
+is wider than `zone - text`, so nothing can be pulled up into the gap; it
+needs its own stamp and clearing.  Details: ARCHITECTURE.org §2.5a, "Step 4
+specifics", chunk 4c.
+
 **Footnote definition gap collapses when org-cite-appear expands a citation** (UNFIXED):
 When `org-cite-appear-mode` is active and the cursor moves into a footnote
 definition that contains a citation, `org-cite-appear` re-renders the citation

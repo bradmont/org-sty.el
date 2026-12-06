@@ -1070,6 +1070,21 @@ not modify `line-prefix', this restoration is a no-op."
     ;; explicit text-align-clear means a clean slate on next enable/flush.
     (setq text-align--char-width-cache nil)))
 
+(defun text-align--trailing-space-px (lbeg lend win)
+  "Return the pixel width of the whitespace that ends the line [LBEG, LEND).
+That is the break space a word-wrapped line carries at its end, which the
+line's measured width includes.  0 for a paragraph-final line (its end is a
+newline or the end of the buffer) and when nothing ends the line.  Widths
+come from the character-width cache in WIN; an unmeasurable character
+counts 0."
+  (if (or (<= lend lbeg) (>= lend (point-max)) (eq (char-before lend) ?\n))
+      0
+    (let ((px 0) (pos (1- lend)))
+      (while (and (>= pos lbeg) (memq (char-after pos) '(?\s ?\t)))
+        (setq px (+ px (or (face-extra-char-pixel-width pos win) 0))
+              pos (1- pos)))
+      px)))
+
 (defun text-align--stamp (lbeg lend value &optional precomputed-natural-px)
   "Stamp a margin-aware alignment prefix for the visual line LBEG..LEND.
 
@@ -1080,10 +1095,11 @@ accounts for any left/right margins on the face at LBEG:
   justify — slack distributed across interword spaces  [display props]
 where zone = avail - left_px - right_px.
 
-margin-left and margin-right are resolved from the face cache and
-converted to pixels via `frame-char-width' (approximate but sufficient;
-`frame-char-width' is horizontal and unaffected by the floor-height
-remap that makes `frame-char-height' unreliable in WP buffers).
+The margins (and the hanging indent on continuation lines) come from
+`face-extra-line-reserve': the properties declare them through `:reserve'
+and one `:width' unit is `face-extra-space-unit-px' (measured: the frame's
+column width, whatever the face).  For center/right the prefix is
+neutralised before measuring, so `text-px' is the text alone.
 
 `center', `right', and `justify' are all values of the same `text-align'
 property, so each visual line produces exactly one measurement regardless
@@ -1120,48 +1136,35 @@ given, is such a stored value and is used as is."
   (let* ((win   (get-buffer-window (current-buffer)))
          (avail (and win (window-body-width win t))))
     (when avail
-      (let* (;; Margin values for the face at lbeg.
-             (f        (or (get-text-property lbeg 'font-lock-face)
-                           (get-text-property lbeg 'face)))
-             ;; Use cl-some across ALL faces so multi-face positions like
-             ;; (org-link-id org-quote) correctly resolve the margin values
-             ;; from org-quote rather than missing them on org-link-id.
-             (faces    (cond ((symbolp f) (list f))
-                             ((listp f)   (cl-remove-if-not #'symbolp f))
-                             (t           nil)))
-             (char-w   (frame-char-width))
-             (left-px  (* char-w (or (cl-some (lambda (fa)
-                                                (face-extra--resolve-property
-                                                 fa 'horizontal-layout-margin-left))
-                                              faces)
-                                     0)))
-             (right-px (* char-w (or (cl-some (lambda (fa)
-                                                (face-extra--resolve-property
-                                                 fa 'horizontal-layout-margin-right))
-                                              faces)
-                                     0)))
-             ;; line-prefix fires at logical BOL; wrap-prefix fires at
+      (let* (;; line-prefix fires at logical BOL; wrap-prefix fires at
              ;; continuation visual-line starts.
              (logical-bol-p (= lbeg (save-excursion
                                       (goto-char lbeg)
                                       (line-beginning-position))))
+             ;; What the line reserves, in pixels (margins, and the
+             ;; hanging indent on continuation lines): declared by the
+             ;; properties through `:reserve' and summed over every face at
+             ;; lbeg, so a multi-face position such as (org-link-id
+             ;; org-quote) finds the margin on org-quote.  One :width unit
+             ;; is `face-extra-space-unit-px', not the width of the face's
+             ;; own characters.  (ARCHITECTURE.org §2.5a, step 4.)
+             (reserve  (face-extra-line-reserve
+                        lbeg (if logical-bol-p 'first 'continuation)))
+             (left-px  (car reserve))
+             (right-px (cdr reserve))
              ;; justify: what the measurement below contains besides the
              ;; text.  Step 1 of --apply-margin-right-pass3 restores
              ;; line-prefix/wrap-prefix at lbeg to left (+ hang), and step 2
              ;; stamps the right-margin after-string (justify only — see
              ;; comment there), so `window-text-pixel-size' returns
              ;;   left_visual + body + right_visual.
-             ;; `face-extra-line-reserve' declares those same widths
-             ;; (ARCHITECTURE.org §2.5a, step 4).  Subtracting them from
-             ;; both the zone and the measurement leaves the slack as it
-             ;; was and makes `natural' text only, in the units `avail' of
-             ;; the line context uses.  center/right measure with the
-             ;; prefix neutralised, so nothing is subtracted for them.
+             ;; Those are the declared widths.  Subtracting them from both
+             ;; the zone and the measurement leaves the slack as it was and
+             ;; makes `natural' text only, in the units `avail' of the line
+             ;; context uses.  center/right measure with the prefix
+             ;; neutralised (below), so nothing is subtracted for them.
              (reserved-px (if (eq value 'justify)
-                              (let ((r (face-extra-line-reserve
-                                        lbeg (if logical-bol-p
-                                                 'first 'continuation))))
-                                (+ (car r) (cdr r)))
+                              (+ left-px right-px)
                             0))
              ;; Zone width for alignment/justification.
              ;; center, right: zone = avail - left - right; alignment offset
@@ -1171,11 +1174,16 @@ given, is such a stored value and is used as is."
                            (- avail reserved-px)
                          (- avail left-px right-px)))
              (prefix-prop   (if logical-bol-p 'line-prefix 'wrap-prefix))
-             (existing      (horizontal-layout--unwrap-spec
-                             (get-text-property lbeg prefix-prop)))
+             (saved-prefix  (get-text-property lbeg prefix-prop))
+             (existing      (horizontal-layout--unwrap-spec saved-prefix))
              (height        (and existing (plist-get (cdr existing) :height)))
-             ;; Neutralise any prior alignment stamp before measuring.
-             (_ (when (get-text-property lbeg text-align--prop)
+             (was-stamped   (get-text-property lbeg text-align--prop))
+             ;; Neutralise the prefix before measuring: always for
+             ;; center/right (so the measurement is the text alone, the
+             ;; same on a line's first stamp and on every later one — the
+             ;; margin prefix used to be counted on the first only), and for
+             ;; justify only when a previous alignment stamp is present.
+             (_ (when (or was-stamped (memq value '(center right)))
                   (if height
                       (put-text-property lbeg (1+ lbeg) prefix-prop
                                          `(space :width 0 :height ,height))
@@ -1197,15 +1205,35 @@ given, is such a stored value and is used as is."
         (cond
          ;; ── center / right ─────────────────────────────────────────
          ((memq value '(center right))
-          (when (> zone text-px)
-            (let* ((offset (pcase value
-                             ('center (+ left-px (/ (- zone text-px) 2)))
-                             ('right  (- avail right-px text-px))))
-                   (prefix (if height
-                               `(space :align-to (,offset) :height ,height)
-                             `(space :align-to (,offset)))))
-              (put-text-property lbeg (1+ lbeg) prefix-prop prefix)
-              (put-text-property lbeg (1+ lbeg) text-align--prop t))))
+          (if (> zone text-px)
+              (let* ((offset (pcase value
+                               ;; The measured width includes the break
+                               ;; space that ends a wrapped line, which
+                               ;; hangs at the line's right.  Move the
+                               ;; text right by half of it so the TEXT is
+                               ;; centred, but never by more than half the
+                               ;; slack: the space must still fit inside
+                               ;; the zone or Emacs wraps the last word.
+                               ;; `right' cannot be corrected: the line
+                               ;; already ends exactly at the edge and its
+                               ;; space must fit there too.
+                               ('center (+ left-px
+                                           (/ (- zone text-px) 2)
+                                           (/ (min (text-align--trailing-space-px
+                                                    lbeg lend win)
+                                                   (- zone text-px))
+                                              2)))
+                               ('right  (- avail right-px text-px))))
+                     (prefix (if height
+                                 `(space :align-to (,offset) :height ,height)
+                               `(space :align-to (,offset)))))
+                (put-text-property lbeg (1+ lbeg) prefix-prop prefix)
+                (put-text-property lbeg (1+ lbeg) text-align--prop t))
+            ;; The line fills its zone: no stamp.  Put the margin prefix
+            ;; back (it was neutralised for the measurement).  A previous
+            ;; alignment stamp is not restored; it stays neutral.
+            (when (and saved-prefix (not was-stamped))
+              (put-text-property lbeg (1+ lbeg) prefix-prop saved-prefix))))
 
          ;; ── justify ────────────────────────────────────────────────
          ;; Skip the last line of a paragraph (ends with \n) — it should

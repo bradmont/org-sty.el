@@ -925,6 +925,65 @@ the centred document title (no margin) looks as before; temporarily give a
 paragraph face =text-align right= with and without a margin-left and check
 the right edge and that the first stamp equals the second.
 
+4c as decided before coding (refines the above):
+- The two formulas are algebraically what the code already has
+  (=left + (zone - natural)/2= and =avail_body - right - natural=, with
+  =zone = avail_body - left - right=), so the change is in the INPUTS, not
+  the arithmetic: =left= and =right= come from =face-extra-line-reserve=
+  (unit-correct, and =left= includes the hanging indent on continuation
+  lines, which the old code ignored) instead of =frame-char-width= times
+  the margin of the first face that has one.
+- The measurement becomes deterministic.  Today the prefix at the line's
+  first character is neutralised only when a previous alignment stamp is
+  present (=text-align--prop=); on a line's FIRST stamp the margin prefix is
+  still in place and counted by =window-text-pixel-size= (reading, see
+  "Reading: current centre/right code").  Now, for centre/right, the prefix
+  is always neutralised to =(space :width 0 [:height H])= before measuring,
+  so =natural= is the text alone, the same number on the first and every
+  later stamp.  If no stamp results (the line fills the zone) and what was
+  there was the margin prefix, it is put back untouched; if it was a
+  previous alignment stamp it stays neutral, as before.
+- Justify is untouched: its measurement keeps the prefix and the
+  after-string (4b).
+- Known gap: on the first line of a block the margin is an overlay
+  =before-string=, not the prefix; whether the measurement counts it is not
+  known, and a centred or right-aligned face with a margin on a block's
+  first line may be off by that margin.  Not addressed.
+- The trailing-space question, answered by the live look (user): both
+  centre and right work, and the break space that ends a wrapped line
+  shows: right-aligned text ends about a space short of the edge, and
+  centred text sits to the left by half a space.  Reasoning (not tried):
+  the measured width includes that space, and the fit rule measured in step
+  3c says a break space must fit inside the line, so
+  - centre can be corrected safely: shift the text right by
+    =min(space, slack) / 2=.  The line ends at or before
+    =left + zone=, so the space still fits and the wrap cannot change.
+    IMPLEMENTED (=text-align--trailing-space-px=; wrapped lines only, a
+    paragraph-final line has no break space).
+  - right CANNOT be corrected by the offset: the line already ends exactly
+    at the edge and the space fills the last slot; moving the text right
+    pushes the space past the edge and Emacs wraps the last word down (the
+    known one-word-overflow bug).  Left as is.  Possible ways out, neither
+    tried: (1) display the break space with zero width when the next word
+    is wider than =zone - text= (then nothing can be pulled up into the
+    gap, so the wrap is unchanged), which needs the stamp cleared like the
+    justify stamps; (2) accept it as the right-hand "hanging whitespace"
+    of a word processor.
+- Observed (user, not investigated): centring does not take effect on
+  =#+title:=.  Possible cause, reading only: alignment is decided from the
+  faces at the line's first character, which on a title line is the
+  =#+title:= keyword (=org-document-info-keyword=, hidden by
+  =org-title-fold-mode=), not =org-document-title=, so =text-align= is not
+  found there.  Not part of step 4.
+- Status: IMPLEMENTED (uncommitted).  Batch: 8 =hl/stamp-align/*= tests
+  (offsets from the reservation, prefix neutral during the measurement on
+  the first stamp, first and later stamps agree, a line filling its zone
+  keeps its margin, hang on continuation lines, the centre shift and its
+  clamp, no shift on a paragraph-final line); clean compile;
+  =face-extra= suite unchanged.  Live (user): centre and right on a body
+  paragraph work; the break-space observation above led to the centre
+  shift, which has NOT been looked at live yet.
+
 *4d — Right margin (tentative; decide after 4c).*  The right margin is
 today a pass-2 prefix narrowing during the walk, restored to left-only in
 pass 3 with the margin carried by an after-string (the "double subtract"

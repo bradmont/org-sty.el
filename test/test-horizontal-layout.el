@@ -438,5 +438,100 @@ width added to the interword spaces."
         (text-align--stamp 7 16 'justify))
       (should (eq 'continuation kind)))))
 
+;;; -----------------------------------------------------------------------
+;;; Centre / right on the reservation (step 4c)
+;;; -----------------------------------------------------------------------
+
+(defun hl-test--stamp-align (value lbeg lend reserve measured
+                                   &optional twice space-px)
+  "Stamp [LBEG,LEND) of a test line with centre/right VALUE.
+The line starts with the margin prefix (space :width 4 :height 30).  RESERVE
+is a (LEFT . RIGHT) pair or a function of the line kind; MEASURED is what
+`window-text-pixel-size' returns (body 800 px).  A space measures SPACE-PX
+\(default 5).  With TWICE, stamp a second
+time.  Return (PREFIX-AFTER SEEN-DURING-MEASURE MARKER-P KINDS) where PREFIX-AFTER
+is the prefix property at LBEG, SEEN-DURING-MEASURE the value it had while
+`window-text-pixel-size' ran (last call), MARKER-P the alignment sentinel, and
+KINDS the line kinds asked of `face-extra-line-reserve'."
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff")
+    (let* ((logical (= lbeg 1))
+           (prop    (if logical 'line-prefix 'wrap-prefix))
+           (seen nil) (kinds nil))
+      (put-text-property lbeg (1+ lbeg) prop '(space :width 4 :height 30))
+      (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'fake-win))
+                ((symbol-function 'window-body-width) (lambda (&rest _) 800))
+                ((symbol-function 'window-text-pixel-size)
+                 (lambda (&rest _)
+                   (setq seen (get-text-property lbeg prop))
+                   (list measured 20)))
+                ((symbol-function 'face-extra-char-pixel-width)
+                 (lambda (&rest _) (or space-px 5)))
+                ((symbol-function 'face-extra-line-reserve)
+                 (lambda (_pos kind)
+                   (push kind kinds)
+                   (if (functionp reserve) (funcall reserve kind) reserve))))
+        (text-align--stamp lbeg lend value)
+        (when twice (text-align--stamp lbeg lend value)))
+      (list (get-text-property lbeg prop) seen
+            (get-text-property lbeg text-align--prop) (nreverse kinds)))))
+
+(ert-deftest hl/stamp-align/center-offsets-from-the-reservation ()
+  ;; zone = 800 - 36 - 18 = 746; (746 - 400) / 2 = 173; offset = 36 + 173,
+  ;; plus half the 5 px break space that ends this wrapped line (2 px).
+  (let ((r (hl-test--stamp-align 'center 1 13 '(36 . 18) 400)))
+    (should (equal '(space :align-to (211) :height 30) (nth 0 r)))
+    (should (nth 2 r))))
+
+(ert-deftest hl/stamp-align/center-shift-never-exceeds-half-the-slack ()
+  ;; Slack 2 px: the space (5 px) must still fit, so the shift is 1 px.
+  (let ((r (hl-test--stamp-align 'center 1 13 '(36 . 18) 744)))
+    (should (equal '(space :align-to (38) :height 30) (nth 0 r))))
+  ;; A wider space cannot push past the slack either.
+  (let ((r (hl-test--stamp-align 'center 1 13 '(36 . 18) 400 nil 900)))
+    (should (equal '(space :align-to (382) :height 30) (nth 0 r)))))
+
+(ert-deftest hl/stamp-align/paragraph-final-line-has-no-shift ()
+  ;; The last line of the buffer ends in no break space: plain centring.
+  (let ((r (hl-test--stamp-align 'center 13 18 '(36 . 18) 100)))
+    ;; 36 + (746 - 100) / 2 = 359.
+    (should (equal '(space :align-to (359) :height 30)
+                   (nth 0 r)))))
+
+(ert-deftest hl/stamp-align/right-ends-at-the-right-reservation ()
+  ;; 800 - 18 - 400 = 382: the text ends 18 px (the margin) from the edge.
+  (let ((r (hl-test--stamp-align 'right 1 13 '(36 . 18) 400)))
+    (should (equal '(space :align-to (382) :height 30) (nth 0 r)))))
+
+(ert-deftest hl/stamp-align/measures-without-the-prefix-on-the-first-stamp ()
+  ;; The margin prefix used to be counted on a line's first stamp only.
+  (let ((r (hl-test--stamp-align 'center 1 13 '(36 . 0) 400)))
+    (should (equal '(space :width 0 :height 30) (nth 1 r)))))
+
+(ert-deftest hl/stamp-align/first-and-later-stamps-agree ()
+  (let ((once  (hl-test--stamp-align 'center 1 13 '(36 . 18) 400))
+        (twice (hl-test--stamp-align 'center 1 13 '(36 . 18) 400 t)))
+    (should (equal (nth 0 once) (nth 0 twice)))
+    (should (equal '(space :width 0 :height 30) (nth 1 twice)))))
+
+(ert-deftest hl/stamp-align/line-filling-the-zone-keeps-its-margin ()
+  ;; zone 746; a 750 px line gets no stamp, and the margin prefix that was
+  ;; neutralised for the measurement is put back.
+  (let ((r (hl-test--stamp-align 'center 1 13 '(36 . 18) 750)))
+    (should (equal '(space :width 4 :height 30) (nth 0 r)))
+    (should-not (nth 2 r))))
+
+(ert-deftest hl/stamp-align/continuation-line-includes-the-hang ()
+  ;; Mid logical line, so a continuation: the reservation carries the
+  ;; hanging indent (63 px = 36 + 27), which the old code ignored.
+  (let ((r (hl-test--stamp-align
+            'center 7 16
+            (lambda (kind) (if (eq kind 'continuation) '(63 . 0) '(36 . 0)))
+            400)))
+    ;; zone 800 - 63 = 737; 63 + (737 - 400) / 2 = 231, plus 2 px for half
+    ;; of the 5 px break space ending this wrapped line.
+    (should (equal '(space :align-to (233) :height 30) (nth 0 r)))
+    (should (equal '(continuation) (nth 3 r)))))
+
 (provide 'test-horizontal-layout)
 ;;; test-horizontal-layout.el ends here
