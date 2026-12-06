@@ -689,13 +689,27 @@ scale changes alter wrapping and glyph widths, and the stored line records
               (char-after pos))
         (get-text-property pos 'display)))
 
+(defun face-extra--key-unreliable-p (pos)
+  "Non-nil if the cache key at POS cannot yet name the face POS renders in.
+That is the case, in a buffer fontified by jit-lock, for text that is
+not fontified and has no `face' or `font-lock-face' at all: it gets its
+face when fontified, and a measurement would trigger that fontification
+\(running pass-3 walks from inside ours) and be cached under a key with no
+face.  Text typed into a styled run is also not yet fontified (jit-lock
+marks every change) but inherits its neighbour's face, so it is reliable."
+  (and (bound-and-true-p jit-lock-mode)
+       (not (get-text-property pos 'fontified))
+       (not (get-text-property pos 'font-lock-face))
+       (not (get-text-property pos 'face))))
+
 (defun face-extra-char-pixel-width (pos &optional window)
   "Return the natural pixel width of the character at POS, or nil.
 Looks in the character-width cache; on a miss measures the single
 character with `window-text-pixel-size' in WINDOW (default: a window
 showing the current buffer) and caches the result.  Returns nil, without
 measuring or caching, for an invisible character, at the end of the buffer,
-or when no window is available.
+when no window is available, or for text that has not been fontified and
+has no face yet (see `face-extra--key-unreliable-p').
 
 A character that starts a visual line usually carries `line-prefix' or
 `wrap-prefix', and `window-text-pixel-size' counts that prefix in the
@@ -704,7 +718,8 @@ same character mid-line).  The measurement therefore strips both
 properties from POS for its duration and restores them, silently, so the
 cached width is the character's own."
   (let ((ch (char-after pos)))
-    (when (and ch (not (get-text-property pos 'invisible)))
+    (when (and ch (not (get-text-property pos 'invisible))
+               (not (face-extra--key-unreliable-p pos)))
       (let ((cache (face-extra--char-cache))
             (key   (face-extra--char-key pos)))
         (or (gethash key cache)
@@ -1340,13 +1355,98 @@ Counted in debug mode too, where each is also a check.")
 (defvar-local face-extra--chain-mismatches 0
   "Hops that disagreed with `vertical-motion' while `face-extra-chain-debug'.")
 
+(defvar-local face-extra--chain-sample-tick 0
+  "Hops seen since the counters were reset, for `face-extra-chain-sample'.")
+
 (defun face-extra-chain-stats-reset ()
   "Zero the line-record counters in the current buffer."
   (interactive)
   (setq face-extra--chain-hops 0
         face-extra--chain-layouts 0
         face-extra--chain-checks 0
-        face-extra--chain-mismatches 0))
+        face-extra--chain-mismatches 0
+        face-extra--chain-sample-tick 0))
+
+;; Sampled validation (cheap enough to leave on): every Nth hop is also laid
+;; out and compared, so the layout cost is about 1/N of the debug mode's.
+
+(defcustom face-extra-chain-sample nil
+  "When a positive integer N, validate every Nth hop against the layout.
+A validated hop is also laid out with `vertical-motion' and compared; the
+layout wins, a disagreement is counted in `face-extra--chain-mismatches',
+messaged and, if `face-extra-chain-log-file' is set, logged there with
+its context.  Costs about 1/N of `face-extra-chain-debug'.  Nil: off."
+  :type '(choice (const :tag "Off" nil) (integer :tag "Every Nth hop"))
+  :group 'face-extra)
+(make-variable-buffer-local 'face-extra-chain-sample)
+
+(defcustom face-extra-chain-log-file nil
+  "File to which sampled and debug checks append their results, or nil.
+Mismatches are logged with context as they happen; a summary of the
+counters is appended about once a minute while checks run.  Each line
+starts with a time stamp and the buffer name."
+  :type '(choice (const nil) file)
+  :group 'face-extra)
+
+(defvar-local face-extra--chain-summary-time nil
+  "Time (`float-time') of the last summary line logged from this buffer.")
+
+(defconst face-extra--chain-summary-interval 60
+  "Seconds between summary lines in `face-extra-chain-log-file'.")
+
+(defun face-extra--chain-validate-p ()
+  "Return non-nil if the hop being taken is to be checked against a layout.
+True in debug mode, and for every Nth hop when `face-extra-chain-sample'
+is a positive integer N."
+  (or face-extra-chain-debug
+      (and (natnump face-extra-chain-sample)
+           (> face-extra-chain-sample 0)
+           (zerop (mod (setq face-extra--chain-sample-tick
+                             (1+ face-extra--chain-sample-tick))
+                       face-extra-chain-sample)))))
+
+(defun face-extra--chain-counters ()
+  "Return the line-record counters of this buffer as a string."
+  (format "hops=%d layouts=%d checks=%d mismatches=%d sample=%s debug=%s"
+          face-extra--chain-hops face-extra--chain-layouts
+          face-extra--chain-checks face-extra--chain-mismatches
+          face-extra-chain-sample (and face-extra-chain-debug t)))
+
+(defun face-extra--chain-log (text)
+  "Append TEXT, with a time stamp and the buffer name, to the log file.
+Does nothing when `face-extra-chain-log-file' is nil.  Errors are
+swallowed: logging must never break a walk."
+  (when face-extra-chain-log-file
+    (condition-case nil
+        (write-region (format "%s [%s] %s\n"
+                              (format-time-string "%F %T")
+                              (buffer-name) text)
+                      nil face-extra-chain-log-file 'append 'silent)
+      (error nil))))
+
+(defun face-extra--chain-log-summary ()
+  "Log the counters if a minute has passed since the last summary."
+  (when face-extra-chain-log-file
+    (let ((now (float-time)))
+      (when (or (null face-extra--chain-summary-time)
+                (>= (- now face-extra--chain-summary-time)
+                    face-extra--chain-summary-interval))
+        (setq face-extra--chain-summary-time now)
+        (face-extra--chain-log (concat "summary " (face-extra--chain-counters)))))))
+
+(defun face-extra--chain-context (lbeg far)
+  "Return a string of context for a mismatch on the line starting at LBEG.
+FAR is the farther of the two ends.  Gives the counters, the last 12
+keys typed (oldest first), the pixel width of the window showing the
+buffer, the buffer's modification tick and the start of the line's text."
+  (let* ((win (get-buffer-window (current-buffer) t))
+         (keys (recent-keys)))
+    (format "%s keys=%S win-px=%s tick=%d text=%S"
+            (face-extra--chain-counters)
+            (key-description (substring keys (max 0 (- (length keys) 12))))
+            (and win (window-body-width win t))
+            (buffer-chars-modified-tick)
+            (buffer-substring-no-properties lbeg (min far (+ lbeg 40))))))
 
 (defun face-extra--intact-line-end (lbeg)
   "Return the end of the visual line at LBEG from stored records, or nil.
@@ -1399,11 +1499,11 @@ when no record is intact, one `vertical-motion' finds it and its value is
 returned (0 at the end of the buffer).  Point is left at the end either
 way.  REND, the end of the range being walked, is used only to describe a
 mismatch.  `face-extra-chain-enabled' nil disables hopping; see also
-`face-extra-chain-debug'."
+`face-extra-chain-debug' and `face-extra-chain-sample'."
   (let ((hop (and chain-p face-extra-chain-enabled
                   (face-extra--intact-line-end lbeg))))
     (cond
-     ((and hop face-extra-chain-debug)
+     ((and hop (face-extra--chain-validate-p))
       (goto-char lbeg)
       (let ((moved (let ((fontification-functions nil)) (vertical-motion 1)))
             (true  (point)))
@@ -1411,8 +1511,13 @@ mismatch.  `face-extra-chain-enabled' nil disables hopping; see also
               face-extra--chain-checks (1+ face-extra--chain-checks))
         (unless (= true hop)
           (setq face-extra--chain-mismatches (1+ face-extra--chain-mismatches))
-          (message "face-extra chain MISMATCH %s"
-                   (face-extra--chain-describe lbeg hop true rend)))
+          (let ((report (concat (face-extra--chain-describe lbeg hop true rend)
+                                " "
+                                (face-extra--chain-context
+                                 lbeg (max hop true)))))
+            (message "face-extra chain MISMATCH %s" report)
+            (face-extra--chain-log (concat "MISMATCH " report))))
+        (face-extra--chain-log-summary)
         moved))
      (hop
       (setq face-extra--chain-hops (1+ face-extra--chain-hops))

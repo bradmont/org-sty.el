@@ -747,6 +747,23 @@ WRAP is the predicted wrap event."
     (face-extra-bump-layout-gen)
     (should-not (text-align--intact-end 1))))
 
+(ert-deftest hl/chain/window-width-breaks-the-record ()
+  ;; A width change the size-change hook has not reported yet (it runs
+  ;; after the redisplay) must still make the records stale.
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff gg hh\n")
+    (let ((width 800))
+      (cl-letf (((symbol-function 'get-buffer-window)
+                 (lambda (&rest _) 'fake-win))
+                ((symbol-function 'window-body-width)
+                 (lambda (&rest _) width)))
+        (hl-test--chain-record 1 10)
+        (should (= 10 (text-align--intact-end 1)))
+        (setq width 900)
+        (should-not (text-align--intact-end 1))
+        (setq width 800)
+        (should (= 10 (text-align--intact-end 1)))))))
+
 (ert-deftest hl/chain/face-at-line-start-breaks-the-record ()
   ;; A margin from a different face moves the wrap.
   (with-temp-buffer

@@ -1170,7 +1170,7 @@ the pass-3 and flush work on that paragraph; check the spacing after.
 paragraphs with =cmd=org-self-insert-command=; the idle flush covers the
 edited paragraph only; no whole-window flush after it.
 
-*** Step 8 specifics — reflow cost proportional to the cascade (8a/8b built; 8c not started)
+*** Step 8 specifics — reflow cost proportional to the cascade (8a/8b/8c built; 8d optional)
 
 *Goal.*  Re-lay-out only the visual lines whose content or boundaries
 change.  A reflow starts no earlier than line N-1 (the backflow case) and
@@ -1266,7 +1266,7 @@ the width, so an intact line needs no layout to find its end.
    hop and every stop, compute the end with =vertical-motion= as well,
    compare, count hits and mismatches in a stats table, and message each
    mismatch with the positions.  Part of 8a, not a later addition.
-7. *Later (8c).*  Compute a line's end from cached widths with the same
+7. *Later (8d, optional).*  Compute a line's end from cached widths with the same
    arithmetic as =face-extra--predict-wrap= and verify with one
    =vertical-motion= at the stop line, so a cascade step costs no layout.
    Not before 8a and 8b are measured.
@@ -1293,7 +1293,12 @@ the stored records for the line's end before it lays the line out.
   hash, as written by =text-align--stamp= and =text-align--apply=);
   =text-align--line-hash= is the hash, now over: the line text plus the
   first word after a wrapped line, the face at BOL, the =invisible= and
-  =display= runs (justify stamps excluded) and =face-extra--layout-gen=.
+  =display= runs (justify stamps excluded), =face-extra--layout-gen= and
+  the pixel width of the text area of the buffer's window (added after the
+  sampled check logged four mismatches in one walk while the buffer loaded
+  and a config resized the frame: =window-size-change-functions= is thought
+  to run after the redisplay that changed the width, so the generation
+  bump came too late for that walk).
   The same function backs the old hash-hit shortcut and
   =text-align--store-final-natural=.
 - =face-extra--layout-gen= is bumped by =face-extra-bump-layout-gen=, which
@@ -1305,6 +1310,12 @@ the stored records for the line's end before it lays the line out.
   =-mismatches=; reset with =face-extra-chain-stats-reset=.  Evaluate
   =(list face-extra--chain-hops face-extra--chain-layouts)= to see how many
   lines were hopped.
+- Sampled validation, cheap enough to leave on: =face-extra-chain-sample= N
+  checks every Nth hop like the debug mode does (the layout wins), and
+  =face-extra-chain-log-file= receives each mismatch with its context and a
+  counter summary about once a minute.  No timer: the summary is written
+  from the check itself.  The validated hop costs one layout, so the added
+  cost is about 1/N of the debug mode's.
 - Known gaps, to be found with the validator: a display overlay that
   changes wrapping without a buffer change (=org-cite-appear=,
   =org-appear=) is seen only through =display=/=invisible= char-properties
@@ -1315,26 +1326,26 @@ the stored records for the line's end before it lays the line out.
   =face-extra-chain-debug= on for a session, mismatches stay at zero; the
   profile's =vertical-motion= under pass 3 drops, hops outnumber layouts
   after the first display.
-- 8c: not started.  Measured state after 8a+8b (compiled profile, thesis
+- 8c (cheap items; done except the =window-end= experiment).  Measured state after 8a+8b (compiled profile, thesis
   buffer, about 27,700 samples; layout was about 49% before): layout about
   10% (=vertical-motion= folded into =face-extra--line-end-from= self time:
   857 redisplay walk, 1497 reflow walk, 316 under reflow's =window-end=);
   hash and hop tests about 0.4%; =face-extra--post-command= 38%, all of it
   =text-align--post-command-reflow= (19% =jit-lock-function= forced by its
   =(window-end win t)=, 15% the pass-3 walk, of which =text-align--stamp=
-  9%, mostly =window-text-pixel-size= on changed lines).  Candidates, in
-  order, each measured before the next:
-  1. *Predicted ends.*  A word-wrap ripple near the top of a paragraph
-     changes every line below it, so no record is intact and the stop rule
-     cannot stop early; only predicting each line's end from cached widths
-     (the arithmetic of =face-extra--predict-wrap=, verified by one
-     =vertical-motion= at the stop line) removes that layout cost.
-  2. *Unfontified measurement.*  =face-extra-char-pixel-width= should return
-     nil when the =fontified= property is nil: its cache key
-     =((face . char) . display)= is read before =window-text-pixel-size=
-     triggers fontification (so the key is wrong for unfontified text), and
-     the measurement itself triggers jit-lock and so pass-3 walks.
-  3. *=(window-end win t)=.*  It is used in the reflow's range cap,
+  9%, mostly =window-text-pixel-size= on changed lines).  8c is now only
+  the cheap items; predicted ends are split out as 8d (below).
+  1. *Unfontified measurement.*  DONE.  =face-extra-char-pixel-width=
+     returns nil, measuring and caching nothing, for text that is
+     unfontified AND has no =face=/=font-lock-face=, in a jit-lock buffer
+     (=face-extra--key-unreliable-p=): its cache key
+     =((face . char) . display)= would name no face, and the measurement
+     would trigger jit-lock and so pass-3 walks from inside ours.  Not
+     "nil whenever =fontified= is nil": jit-lock marks every changed
+     character =fontified nil= (=jit-lock-after-change=), but text typed
+     into a styled run inherits its neighbour's face, so its key is right
+     and live justify needs its width.  Speed share not measured.
+  2. *=(window-end win t)=.*  NOT DONE, an experiment.  It is used in the reflow's range cap,
      =face-extra--window-scroll=, =face-extra--after-ensure= and
      =horizontal-layout--window-size-change=.  Passing nil is NOT expected
      to save the fontification: redisplay fontifies the same text moments
@@ -1343,11 +1354,21 @@ the stored records for the line's end before it lays the line out.
      input is pending but the forced layout still runs on every keystroke.
      With hops the cap itself could go, but text past the window may be
      unfontified, so that is a separate change.  A measurement, not a fix.
-  4. *Docstring.*  =text-align--post-command-reflow= claims cost
-     proportional to the cascade; correct it once 8c lands.
+  3. *Docstring.*  DONE.  =text-align--post-command-reflow= describes the
+     hop.
+- 8d: predicted ends, OPTIONAL and deferred by decision.  A word-wrap
+  ripple near the top of a paragraph changes every line below it, so no
+  record is intact and the stop rule cannot stop early; only predicting
+  each line's end from cached widths (the arithmetic of
+  =face-extra--predict-wrap=, verified by one =vertical-motion= at the stop
+  line) removes that layout cost.  Ceiling: the reflow walk's layout share,
+  about 5.4% of samples, and none for typing at the end of a paragraph.
+  Largest and riskiest piece (a wrong prediction is a visibly wrong line
+  break; validate with =face-extra-chain-sample=).  Start only if a profile
+  after the passes 1-2 work still shows the ripple.
   Passes 0-2 cost (about 18.8% of the same profile; they narrow to the
-  logical line on typing) is NOT part of 8c; it is recorded in AGENTS.md as
-  new work after this branch.
+  logical line on typing) is NOT part of step 8; it is recorded in
+  AGENTS.md as new work after this branch, and comes before 8d.
 
 *Not changed.*  Typing still never walks chunks ahead of the edit (step 7).
 Right-margin and justify-overflow bugs are separate.
@@ -1415,9 +1436,11 @@ Right-margin and justify-overflow bugs are separate.
 7. Typing must not process the chunks ahead.  Design: "Step 7 specifics".
    DONE (committed =b2e87e9=).
 8. Reflow cost proportional to the cascade (8a/8b merged: the walk hops
-   over intact line records; 8c predicted line ends).  Design and what was
+   over intact line records; 8c cheap cleanups; 8d predicted line ends).  Design and what was
    built: "Step 8 specifics".  8a/8b implemented, batch-tested, checked
-   live (layout share about 49% to about 10%); 8c not started.
+   live (layout share about 49% to about 10%); 8c (cheap items) done
+   except the =window-end= experiment; 8d (predicted ends) optional,
+   deferred.
 
 *** Ideas to investigate later (not planned work)
 

@@ -1638,9 +1638,13 @@ the text of the line and, for a wrapped line, the first word after it (a
 shortened word there can flow up and move this line's end), the face at LBEG
 \(margins), the `invisible' and `display' runs in that range (our own
 justify stamps excluded: they are cleared before every walk and rewritten
-after it), and `face-extra--layout-gen' (font, scale, window width).  Known
-gap: a face change inside the line that alters widths without altering the
-text is not seen."
+after it), `face-extra--layout-gen' (font, scale, window width) and the
+pixel width of the text area of the window showing the buffer.  The width is
+there as well because `window-size-change-functions' runs after the
+redisplay that changed it (inferred, not verified): a walk made during that
+redisplay would otherwise trust records made at the old width, as when a
+config resizes the frame while the buffer loads.  Known gap: a face change
+inside the line that alters widths without altering the text is not seen."
   (let* ((hend (if (eq (char-after (1- lend)) ?\n)
                    lend
                  (save-excursion
@@ -1661,6 +1665,8 @@ text is not seen."
       (setq pos (next-single-char-property-change pos 'display nil hend)))
     (sxhash-equal
      (list face-extra--layout-gen
+           (let ((win (get-buffer-window (current-buffer))))
+             (and win (window-body-width win t)))
            (or (get-text-property lbeg 'font-lock-face)
                (get-text-property lbeg 'face))
            (buffer-substring-no-properties lbeg hend)
@@ -1969,10 +1975,13 @@ Called from `text-align--post-change' (and directly from
 `text-align--post-command-ring-walk' on overflow).  CTX is the pre-edit
 `face-extra-line' context.  Performs a pass-3 walk starting from the
 edited visual line so the cascade from a line overflow is corrected
-before redisplay.  The content-hash check in `text-align--apply'
-short-circuits the walk at the first clean line after the cascade,
-making the cost proportional to the cascade length rather than the full
-paragraph.  The paragraph end is still needed to bound the walk."
+before redisplay.  The walk starts at the paragraph's first line, or the
+edited line when known, and ends at the paragraph or window end.  A line
+with an intact stored record is hopped, not laid out
+\(`face-extra--line-end-from'), so the layout cost follows the cascade
+\(the lines whose boundaries moved).  Every line is still restamped, and
+the content hash in `text-align--apply' skips the measurement for the
+lines that did not change."
   (let* ((para  (face-extra--paragraph-bounds (point) (point)))
          (cbeg  (face-extra-line-start-beg ctx))
          (start (or (and cbeg

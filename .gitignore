@@ -1,2 +1,5 @@
 # Byte-compiled files
 *.elc
+
+# Temporary line-record check log (face-extra-chain-sample)
+test/chain-log.txt

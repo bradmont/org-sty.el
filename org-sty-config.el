@@ -25,6 +25,16 @@
 (require 'org-footnote-extra)
 (require 'variable-spacing)
 
+;; TEMPORARY (step 8 line-record check): where `face-extra-chain-sample'
+;; appends its mismatches and counter summaries.  Remove this, the two
+;; lines in `wp-eval' that use it, and `test/chain-log.txt' in .gitignore
+;; once no mismatch has shown up for long enough, or step 8 is done.
+(defconst org-sty-config--chain-log
+  (expand-file-name
+   "test/chain-log.txt"
+   (file-name-directory (or load-file-name buffer-file-name
+                            default-directory))))
+
 ;; Tracks the currently installed inline-quote font-lock keyword so that
 ;; re-applying the style (e.g. after a theme change) can remove the old
 ;; keyword before installing a fresh one with the updated background colour.
@@ -249,6 +259,11 @@ quote font-lock keyword) are recalculated with the new theme."
                    (text-align-mode 1)
                    ;(face-extra-add-relative 'body 'text-align 'right)
                    (face-extra-add-relative 'body 'text-align 'justify)
+                   ;; TEMPORARY: validate every 5th line-record hop against
+                   ;; a real layout and log mismatches (with context) and
+                   ;; counter summaries to test/chain-log.txt.
+                   (setq face-extra-chain-log-file org-sty-config--chain-log)
+                   (setq-local face-extra-chain-sample 5)
                    ;; Stop-gap: wipe and refontify the paragraph(s) around
                    ;; point after RET, to clear stale display artefacts.
                    (face-extra-reset-on-return-mode 1)

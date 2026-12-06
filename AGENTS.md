@@ -930,42 +930,144 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
   a display overlay or a width-changing face change that leaves the text
   unchanged).
 
-- **Step 8c — remaining reflow cost** (NOT started; details and the
-  measured shares are in ARCHITECTURE.org "Step 8c").  Candidates, in the
-  order I would try them, each to be measured before the next:
-  1. Predict line ends from cached widths (the cascade ripple: a wrap near
-     the top of a paragraph changes every line below, so no record is
-     intact and every line is laid out; this is the largest remaining share
-     of the reflow walk).
-  2. Stop `face-extra-char-pixel-width` measuring unfontified characters
-     (return nil when the `fontified` property is nil; its cache key is
-     also read before `window-text-pixel-size` triggers fontification).
-  3. `(window-end win t)` in `text-align--post-command-reflow`,
-     `face-extra--window-scroll`, `face-extra--after-ensure` and
-     `horizontal-layout--window-size-change`.  Passing nil would NOT save
-     the fontification: redisplay fontifies the same text a moment later
-     (inferred, not measured), and nil may return a stale value.  The one
-     possible gain is during fast typing, when redisplay is skipped while
-     input is pending but the forced layout still runs per keystroke.
-     Treat as a measurement, not a fix; deferring the cap to an idle
-     callback only reorders the work.
-  4. Fix the `text-align--post-command-reflow` docstring, which claims
-     cost proportional to the cascade (true only of measurement, before
-     step 8).
-  5. Personal-config bidi / auto-composition switch (above).
+- **Step 8 live check, left on (TEMPORARY).**  `face-extra-chain-sample` N
+  validates every Nth hop with a real layout (about 1/N of the debug
+  mode's cost; the layout wins, so a validated line is healed) and
+  `face-extra-chain-log-file` receives each mismatch with context (the
+  `describe` string, counters, the last 12 keys, window pixel width, buffer
+  tick, the start of the line's text) plus a counter summary line about
+  once a minute while checks run.  `org-sty-config.el` enables N=5 in
+  `wp-eval` and logs to `test/chain-log.txt` (gitignored).  Read it with
+  `grep MISMATCH test/chain-log.txt`; the last `summary` line has the
+  rates.  *First sampled session (thesis buffer, 388 checks):* 5
+  mismatches.  Four in ONE walk while the buffer loaded (continuation lines
+  with no display runs, `rend=3044`, `gen=32`, ends off by -24, +6, +6, +12
+  characters; the config resizes the frame there): the hash now includes the
+  window's text-area pixel width, retest by reloading.  One on scroll, a
+  footnote definition line with 2 display runs, true end 4 characters
+  (`[fn:`?) past the record: not diagnosed, left with the known footnote
+  layout errors.  Typing, paste, RET, text scale, a jump to fresh text:
+  no mismatch.  *Later sessions:* the load burst did not come back with the
+  width in the hash, but a reload that barely ran the walk (1 check) proves
+  nothing; one more mismatch at 12:46:46 predates the width hash (record 134
+  characters, layout 11, window 759 px: a record made at a wider window).
+  *One with `crosses-rend=t` (12:55:55):* the line starting at a
+  `#+begin_quote` line (hidden by `org-block-appear`, so its visual line
+  runs on into the first content line), the walk range ending at the end of
+  that begin line (`rend` 13 characters after `lbeg`), record 118765, layout
+  118750, 13 display runs.  That is the case suspected after the first live
+  run: a line that crosses the end of the walked range keeps justify stamps
+  on its tail outside the pre-clear, so its layout, and the record stored
+  from it, are not the natural ones.  Not yet fixed.  Candidate: when a
+  laid-out line ends past `rend`, clear the stamps from `rend` to its end
+  (`:before-pass3-walk`) and lay that one line out again before it is
+  stamped and recorded; one extra layout, only for such lines.  The old
+  code recomputed every walk so it never lasted; with hops a bad record
+  persists until the line's text changes or the layout generation bumps.  Remove the config lines (and the `defconst` at the top of
+  `org-sty-config.el`) when no mismatch has appeared for long enough or
+  step 8 is done; the code in `face-extra.el` can stay as a switch.
+
+- **Step 8c — cheap reflow cleanups** (DONE except the experiment and the
+  config line; details and the measured shares are in ARCHITECTURE.org
+  "Step 8c").
+  - DONE: `face-extra-char-pixel-width` no longer measures text that is
+    unfontified AND has no face, in a jit-lock buffer
+    (`face-extra--key-unreliable-p`; returns nil, caches nothing).  NOT the
+    blunt "nil whenever `fontified` is nil" I first proposed: jit-lock
+    marks EVERY changed character `fontified nil` (`jit-lock-after-change`,
+    read), and just-typed text inherits its neighbour's face, so it has a
+    right key and the live-justify ring walk needs its width; returning nil
+    for it would have made every keystroke reclaim 0 px.  Callers: the
+    ones that use `(or ... 0)` (`text-align--trailing-space-px`, the ring
+    walk) either see styled text or count an unfontified trailing space as
+    0 until the next walk; the rest treat nil as unknown.  Its speed share
+    is NOT measured (it stops measurements, and the nested jit-lock walks
+    they trigger, on text that was not fontified yet); it mainly removes a
+    wrong-key cache entry.  Batch tests: `fe-width/unfontified-*`.
+  - DONE: the `text-align--post-command-reflow` docstring describes the
+    hop (cost follows the cascade, every line still restamped).
+  - NOT DONE, an experiment: `(window-end win t)` in
+    `text-align--post-command-reflow`, `face-extra--window-scroll`,
+    `face-extra--after-ensure` and `horizontal-layout--window-size-change`.
+    Passing nil would NOT save the fontification: redisplay fontifies the
+    same text a moment later (inferred, not measured), and nil may return a
+    stale value.  The one possible gain is during fast typing, when
+    redisplay is skipped while input is pending but the forced layout
+    still runs per keystroke.  A measurement, not a fix (A/B profile of a
+    one-line change); deferring the cap to an idle callback only reorders
+    the work.
+  - NOT CODE: the personal-config bidi / auto-composition switch (above).
+
+- **Step 8d — predicted line ends** (OPTIONAL, deferred by decision: the
+  passes 1–2 work below comes first, because it is a bigger share of the
+  profile now).  Predict each line's end from cached widths (the
+  arithmetic of `face-extra--predict-wrap`), verified by one
+  `vertical-motion` at the stop line, so a cascade step costs no layout.
+  It targets the ripple: a wrap near the top of a paragraph changes every
+  line below, so no record is intact and every line is laid out.
+  Ceiling: the reflow walk's layout share, about 5.4% of samples in the
+  last profile, and zero for typing at the end of a paragraph (no
+  ripple).  The largest and riskiest piece: a wrong prediction is a
+  visibly wrong line break; validate with `face-extra-chain-sample` and
+  start only if a profile after the passes 1–2 work still shows the ripple.
 
 - **NEW WORK AFTER THIS BRANCH — passes 1–2 (and 0) cost.**  The same
   profile attributes about 18.8% to `face-extra--dispatch` passes 0–2
   (`body-face--org-add-face` 4.8%, `variable-spacing--apply-ratio` 4.3%,
   `horizontal-layout--apply-margin-left` 1.5%), because on typing they
-  narrow to the LOGICAL line (the whole paragraph) every keystroke.  Cheap
-  candidate: skip-if-equal writes, i.e. compare the existing `line-prefix`,
-  `wrap-prefix` and `variable-spacing--spacing` sentinel to the cached
-  spacer with `eq` over the span before `variable-spacing-clear` plus
-  `put-text-property` (and the same in `horizontal-layout-clear`).  Bigger
-  candidate: the tag-gate design under "Mid-paragraph spacing goes crazy"
-  (skip spans whose tag is current).  Not examined for safety; separate
-  job, do not start inside the `vline-markers` branch.
+  narrow to the LOGICAL line (the whole paragraph) every keystroke.
+  Separate job, do not start inside the `vline-markers` branch.  Read
+  (not measured, not yet profiled per item) findings, quick candidates
+  first:
+  1. *Pass 1 skip-if-equal (`variable-spacing--apply-ratio`).*  It clears
+     `line-prefix`, `wrap-prefix` and the sentinel over the span and puts
+     all three back, every time, though font-lock's unfontify does not
+     remove them (`line-prefix`/`wrap-prefix` are not in
+     `font-lock-extra-managed-props`), so on a typing keystroke it rewrites
+     identical values.  A check on `line-prefix` itself cannot work: pass 2
+     replaces it with a composed string.  Instead store the spacer object as
+     the VALUE of the `variable-spacing--spacing` sentinel (it is only ever
+     tested for truthiness: `variable-spacing-clear` and the tests) and skip
+     when `(not (text-property-not-all beg end variable-spacing--prop
+     spacer))`.  The spacer is cached, so `eq` works, and the check is by
+     construction about the span's own resolved face and ratio: text typed
+     into a span inherits the neighbour's properties and passes, a span
+     whose face changed fails and is restamped.  Side effects to check: pass
+     1 no longer wipes pass-3 `line-prefix` alignment stamps or an
+     `org-indent` prefix in a skipped span (the first is probably good; the
+     second only matters if `org-indent-mode` is ever on).
+  2. *Per-span overhead in the `face-extra--dispatch` walk.*  For every span
+     the walk recomputes `suppressed` (a `maphash` over
+     `face-extra--local-properties` for each face) and, for every property,
+     a `cl-some`/`cl-find` through the face cache.  Both are pure functions
+     of the face list, the local properties and the registry, and every
+     change of local properties already calls `face-extra--invalidate-cache`
+     (`face-extra-add-relative`, `face-extra-remove`), so the result can be
+     stored in the per-face cache entry (for example `:suppressed`, and the
+     resolved value per property) and cleared with it.  This is the "cl-some
+     etc." residue of the 18.8%; its share is not separated in the profile.
+  3. *Pass 2 (`horizontal-layout--apply-margin-left`, 1.5%).*  It calls
+     `horizontal-layout-clear` (which allocates a fresh propertized spacer
+     per run), composes and puts three properties per run.  A skip needs a
+     tag that cannot go stale when pass 1 does restamp: pass 1's clear
+     removes `line-prefix` but not `horizontal-layout--prop`, so a bare
+     marker would wrongly skip.  Tag it with the composed object and check
+     `eq` against the live `line-prefix`.  Small share; do after 1 and 2.
+     The right-margin pass-2 overlays (delete and recreate per span?) were
+     not read.
+  4. *Pass 0 (`body-face--org-add-face`, 4.8%).*  Runs over the whole chunk
+     (not narrowed), and `body-face-remove-body-face` scans for stale
+     `body` stamps that font-lock's unfontify has already removed on the
+     jit-lock path.  Needed after Org re-fontifies, so the room is in the
+     redundant removal scan and in `add-face-text-property` calls; not
+     examined further.
+  5. *Narrowing.*  Once 1 and 2 make an unchanged span cheap, the logical-
+     line narrowing of passes 1–2 can be removed (it is the suspected root
+     cause of "Mid-paragraph spacing goes crazy"); then update
+     ARCHITECTURE.org §2.4.
+  Bigger candidate: the full tag-gate design under "Mid-paragraph spacing
+  goes crazy" (skip spans whose tag is current), of which 1 is the first
+  instance.
 
 - **Skip pass-3 flush for lines unchanged since last justify.** PARTIAL —
   the content hash only skips the *measurement*, not the re-stamp or the

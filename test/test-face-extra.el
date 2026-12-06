@@ -1120,6 +1120,37 @@ and increments the symbol CALLS; a window is faked."
     (should (= 0 n))
     (should (= 0 (hash-table-count (face-extra--char-cache))))))
 
+(ert-deftest fe-width/unfontified-faceless-text-is-not-measured ()
+  ;; Under jit-lock, text with no `fontified' and no face will be given its
+  ;; face by the fontification a measurement triggers: not measured, not
+  ;; cached (the key would name no face), and a word through it is unknown.
+  (fe-test--with-measure " abc " n
+    (setq-local jit-lock-mode t)
+    (should-not (face-extra-char-pixel-width 2))
+    (should-not (face-extra-word-pixel-width 2 5))
+    (should (= 0 n))
+    (should (= 0 (hash-table-count (face-extra--char-cache))))))
+
+(ert-deftest fe-width/unfontified-text-with-a-face-is-measured ()
+  ;; Just-typed text is marked unfontified by jit-lock but inherits the
+  ;; neighbour's face, so its key is right and live justify needs its width.
+  (fe-test--with-measure " abc " n
+    (setq-local jit-lock-mode t)
+    (put-text-property 2 3 'face 'body)
+    (should (= 7 (face-extra-char-pixel-width 2)))
+    (should (= 1 n))
+    (should (gethash (cons (cons 'body ?a) nil) (face-extra--char-cache))))
+  ;; Fontified text without a face is ordinary text and is measured.
+  (fe-test--with-measure " abc " n
+    (setq-local jit-lock-mode t)
+    (put-text-property 2 3 'fontified t)
+    (should (= 7 (face-extra-char-pixel-width 2)))
+    (should (= 1 n)))
+  ;; Without jit-lock the guard does not apply.
+  (fe-test--with-measure " abc " n
+    (should (= 7 (face-extra-char-pixel-width 2)))
+    (should (= 1 n))))
+
 (ert-deftest fe-width/measurement-excludes-line-and-wrap-prefix ()
   ;; Live: the same character measured 44 px at a wrapped line start and
   ;; 8 px mid-line, the difference being the wrap-prefix.  The measurement
@@ -1472,6 +1503,75 @@ callback.  Tables are copies, so the global registry is untouched."
         (face-extra--line-end-from 5 t))
       (should (= 15 (point)))
       (should (= 1 face-extra--chain-mismatches)))))
+
+(ert-deftest fe-chain/sample-validates-every-nth-hop-only ()
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (p) (+ p 10))))
+    (fe-chain--with-layout-counter n
+      (face-extra-chain-stats-reset)
+      (setq face-extra-chain-sample 3)
+      (dotimes (_ 9) (face-extra--line-end-from 5 t))
+      (should (= 9 face-extra--chain-hops))
+      (should (= 3 face-extra--chain-checks))
+      (should (= 3 n))
+      (should (= 0 face-extra--chain-mismatches))))
+  ;; Off (nil, zero): never validates.
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (p) (+ p 10))))
+    (fe-chain--with-layout-counter n
+      (face-extra-chain-stats-reset)
+      (dolist (s '(nil 0))
+        (setq face-extra-chain-sample s)
+        (dotimes (_ 4) (face-extra--line-end-from 5 t)))
+      (should (= 0 n))
+      (should (= 0 face-extra--chain-checks)))))
+
+(ert-deftest fe-chain/sample-mismatch-is-logged-with-context ()
+  (let ((file (make-temp-file "fe-chain-log")))
+    (unwind-protect
+        (fe-chain--with-providers '((a fe-chain-mode-a (lambda (p) (+ p 4))))
+          (fe-chain--with-layout-counter n
+            (face-extra-chain-stats-reset)
+            (let ((face-extra-chain-log-file file))
+              (setq face-extra-chain-sample 1)
+              (cl-letf (((symbol-function 'message) #'ignore))
+                (face-extra--line-end-from 5 t))
+              (should (= 15 (point)))      ; the layout wins
+              (should (= 1 face-extra--chain-mismatches))
+              (let ((log (with-temp-buffer
+                           (insert-file-contents file)
+                           (buffer-string))))
+                (should (string-match-p "MISMATCH lbeg=5 record-end=9 true-end=15"
+                                        log))
+                (should (string-match-p "mismatches=1 sample=1" log))
+                (should (string-match-p "keys=" log))
+                (should (string-match-p "text=\"xxxxxxxxxx" log))
+                ;; The summary line follows the first check.
+                (should (string-match-p "summary hops=1" log))))))
+      (delete-file file))))
+
+(ert-deftest fe-chain/log-summary-is-rate-limited-and-optional ()
+  (let ((file (make-temp-file "fe-chain-log")))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((face-extra-chain-log-file file))
+            (face-extra--chain-log-summary)
+            (face-extra--chain-log-summary) ; within the interval: no line
+            (setq face-extra--chain-summary-time
+                  (- (float-time) face-extra--chain-summary-interval 1))
+            (face-extra--chain-log-summary)
+            (should (= 2 (with-temp-buffer
+                           (insert-file-contents file)
+                           (count-lines (point-min) (point-max)))))))
+      (delete-file file)))
+  ;; No file: nothing is written and nothing fails.
+  (with-temp-buffer
+    (let ((face-extra-chain-log-file nil))
+      (face-extra--chain-log-summary)
+      (should-not face-extra--chain-summary-time))))
+
+(ert-deftest fe-chain/log-failure-never-breaks-the-walk ()
+  (with-temp-buffer
+    (let ((face-extra-chain-log-file "/nonexistent-dir/xyz/log"))
+      (should-not (face-extra--chain-log "text")))))
 
 (ert-deftest fe-chain/invalidate-cache-bumps-the-layout-generation ()
   (with-temp-buffer
