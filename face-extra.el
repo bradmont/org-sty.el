@@ -581,6 +581,15 @@ matching classified list AND to this one (near the front if it is frequent):
 A single `memq' on the frequency-ordered `face-extra--typing-commands'."
   (memq command face-extra--typing-commands))
 
+(defsubst face-extra--current-typing-command-p ()
+  "Return non-nil if the command being run, or just finished, is typing.
+Redisplay and jit-lock run after a command and before the next key is
+read with `this-command' nil and Emacs not yet idle; the command they
+belong to is then `last-command'.  The debounce gates of passes 1-3 use
+this, not `this-command' alone, so those runs are narrowed like a run
+inside the command (ARCHITECTURE.org §2.5a, step 6)."
+  (face-extra--typing-command-p (or this-command last-command)))
+
 (defvar face-extra--pass3-flush-delay 0.05
   "Idle delay in seconds before the deferred full-paragraph pass-3 flush runs.
 During active typing, pass-3 processes only the visual line at point;
@@ -1103,9 +1112,12 @@ Steps:
       (let ((passes-beg beg)
             (passes-end end))
         (when (and (null (current-idle-time))
-                   (face-extra--typing-command-p this-command))
-          (let ((pt (point)))
-            (if (and (>= pt beg) (< pt end))
+                   (face-extra--current-typing-command-p))
+          ;; The edited line from the line context, not `(point)' (which
+          ;; is the chunk start inside jit-lock; step 7).  nil: the edit
+          ;; is not in this chunk, so skip it.
+          (let ((pt (face-extra--typing-edit-pos beg end)))
+            (if pt
                 (save-excursion
                   (goto-char pt)
                   (setq passes-beg (line-beginning-position)
@@ -1261,6 +1273,21 @@ Returns a (BEG . END) cons, or nil if the region is empty after clipping."
     (when (< beg end)
       (cons beg end))))
 
+(defun face-extra--record-flushed (b e)
+  "Record that [B, E) was flushed, for `face-extra--window-scroll'.
+Merge with the previously recorded region when the two overlap or touch;
+otherwise replace it.  A plain min/max would claim the gap between two
+disjoint flushes as flushed, and a plain replace would make a small flush
+of the edited paragraph forget that the whole window was flushed, so the
+next scroll event would schedule a whole-window flush again."
+  (let ((ob face-extra--pass3-last-flushed-beg)
+        (oe face-extra--pass3-last-flushed-end))
+    (if (and ob oe (<= b oe) (>= e ob))
+        (setq face-extra--pass3-last-flushed-beg (min b ob)
+              face-extra--pass3-last-flushed-end (max e oe))
+      (setq face-extra--pass3-last-flushed-beg b
+            face-extra--pass3-last-flushed-end e))))
+
 (defun face-extra--pass3-flush-callback (buf)
   "Idle timer callback: run the deferred pass-3 flush for BUF.
 Reads the pending region from buffer-local `face-extra--pass3-flush-beg'
@@ -1306,8 +1333,7 @@ dispatch keeps the buffer correctly stamped until focus returns."
             (face-extra--dispatch-pass3 b e)
             ;; Record the flushed region so `face-extra--window-scroll'
             ;; can suppress re-scheduling for the same on-screen region.
-            (setq face-extra--pass3-last-flushed-beg b
-                  face-extra--pass3-last-flushed-end e)))))))
+            (face-extra--record-flushed b e)))))))
 
 (defun face-extra--window-selected (frame)
   "Reschedule any pending pass-3 flush when a buffer gains focus.
@@ -1535,43 +1561,37 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
                this-command (current-idle-time) force-full
                beg end (point)))
     (when (and (null (current-idle-time))
-               (face-extra--typing-command-p this-command))
-      ;; Schedule flush for idle.  Start from point's visual line rather
-      ;; than the paragraph start: overflow cascades only propagate forward,
-      ;; so lines before point are unaffected and the content-hash check in
-      ;; text-align--apply skips them cheaply.  paragraph-bounds refinement
-      ;; (structural-boundary clipping) happens in the flush callback at
-      ;; idle.  The scheduler takes (min existing new-beg) so rapid edits at
-      ;; different positions always cover the union of all dirty regions.
-      (face-extra--schedule-pass3-flush
-       (current-buffer)
-       (let ((vb (face-extra--ctx-edit-beg)))
-         (if (and vb (>= vb beg) (<= vb end))
-             vb
-           beg))
-       end)
+               (face-extra--current-typing-command-p))
+      ;; The edited line within this chunk, from the line context (not
+      ;; `(point)': a jit-lock function runs with point at the chunk start,
+      ;; so a point test passes for every chunk jit-lock offers, including
+      ;; the ones AHEAD of the edit that `jit-lock-context-fontify' marks
+      ;; unfontified; ARCHITECTURE.org §2.5a, step 7).  nil: the edit is not
+      ;; in this chunk.
+      (let ((pt (face-extra--typing-edit-pos beg end)))
+      ;; Schedule the idle flush for the edit's own paragraph only (the
+      ;; callback expands this position to paragraph bounds).  Overflow
+      ;; cascades only propagate forward within the paragraph.  A chunk that
+      ;; does not hold the edit is not scheduled: its lines keep their
+      ;; stamps, and text that first becomes visible is covered by
+      ;; `face-extra--window-scroll'.
+      (when pt
+        (face-extra--schedule-pass3-flush
+         (current-buffer) pt (min (point-max) (1+ pt))))
       ;; Narrow beg/end to point's visual line, unless force-full is set.
       (if force-full
           nil  ; skip narrowing — let expand-to-lines cover the full line
       ;; Normal narrowing path: reduce to point's visual line.
       ;;
       ;; New ordering:
-      ;;   1. Point outside chunk → skip (no vertical-motion).
+      ;;   1. Edit outside chunk → skip (no vertical-motion).
       ;;   2. Paragraph-final logical line (end-of-line + char-after, cheap)
       ;;      → skip (no vertical-motion).
       ;;   3. Non-final line → narrow with vertical-motion 0 + 1.
       ;;   4. Visual-final wrap of non-final logical line → skip.
-      ;; jit-lock does (goto-char start) before calling registered functions,
-      ;; so (point) = beg (paragraph start), not the user's cursor.  Use the
-      ;; line context filled by `face-extra--pre-command' (not the live
-      ;; visual-line cache, which a deletion drops) to find the actual
-      ;; visual line the user is editing.
-      (let ((pt (or (let ((vb (face-extra--ctx-edit-beg)))
-                      (and vb (>= vb beg) (< vb end) vb))
-                    (point))))
         (cond
-         ;; Point outside the jit-lock chunk: skip entirely.
-         ((not (and (>= pt beg) (< pt end)))
+         ;; Edit outside the jit-lock chunk: skip entirely.
+         ((null pt)
           (setq beg end))
          ;; Non-final line: narrow to point's visual line.
          (t
@@ -1796,6 +1816,25 @@ while a typing command is running; callers gate on
 `face-extra--typing-command-p'."
   (and face-extra--line-ctx
        (face-extra-line-start-beg face-extra--line-ctx)))
+
+(defun face-extra--typing-edit-pos (beg end)
+  "Return a position on the edited line within chunk [BEG, END), or nil.
+For the typing debounce of passes 1-3.  `(point)' cannot say where the user
+is: a jit-lock function runs with point at the chunk start (measured), so
+a test against it is true for every chunk jit-lock offers, including the
+ones AHEAD of the edit that `jit-lock-context-fontify' unfontifies
+\(ARCHITECTURE.org §2.5a, step 7).  The edited line comes from the line
+context filled by `face-extra--pre-command': the pre-edit visual line
+\[`start-beg', `next-beg').  Returns its first position inside the chunk,
+or nil if that line does not overlap it.  Without a context (no pass-3
+property is registered, so the pre-command hook is not installed) falls
+back to point, if inside the chunk."
+  (let* ((ctx face-extra--line-ctx)
+         (sb   (and ctx (face-extra-line-start-beg ctx)))
+         (nb   (and ctx (face-extra-line-next-beg ctx))))
+    (if (and sb nb)
+        (and (< sb end) (> nb beg) (max sb beg))
+      (and (>= (point) beg) (< (point) end) (point)))))
 
 (defvar-local face-extra--post-change-pending nil
   "Non-nil between a typing command's pre-command and post-command phases.

@@ -126,6 +126,41 @@ This work is superseded and significantly expanded by the package refactor plan.
   Justify must clear old interword-space stamps before re-measuring (stale
   stamps inflate `string-pixel-width`).
 
+- **Smarter handling of multi-character deletes, inserts and changes
+  (TODO, requested; not designed):** today only single-character
+  self-insert and single-character delete commands get the incremental
+  path (line context, wrap prediction, ring-walk, kept visual-line cache).
+  Every other change is treated as unpredictable and falls back to
+  "drop the caches and regenerate".  *Read* in the code, not measured:
+  - `face-extra--vline-after-char-change` drops the visual-line cache with
+    reason `after-change-multi` for any change that is not a single-char
+    insertion (yank, undo, evil replace/change, completion, `kill-word`,
+    `kill-line`, region delete, query-replace, ...), and for any deletion
+    not judged boundary-safe by the pre-change phase;
+  - the pass-3 handlers (`text-align--pre-change`/`--post-change`) only run
+    for `face-extra--insert-commands` and the delete command lists; other
+    commands reach pass 3 only through jit-lock, which walks the whole
+    paragraph (clear every line's stamps, restamp; per-line content hashes
+    spare only the measurement);
+  - `face-extra--invalidate-cache` (char-width cache, ring, line hashes)
+    is the blunt tool used for font/scale changes.
+  Goal: for a change `[beg, end)` replacing `len` characters, work out from
+  the cached per-line data (`natural`, `avail`, `next-word`, widths in the
+  char-width cache) which visual lines can actually change, so that
+  (a) only those lines are re-measured and restamped, (b) the visual-line
+  cache is kept or repaired for the lines before and after the change
+  instead of dropped, and (c) caches keyed by character/face survive (they
+  are still valid; only line-level data is stale).  Likely shape: treat the
+  change as a sequence of per-line edits, using the widths of the removed
+  and inserted text (cache hits, `string-pixel-width` for misses) to
+  predict the wrap events (`overflow`/`underflow`/`backflow`) that the
+  single-character path already predicts, and reflow only from the first
+  line whose boundary can move.  Start with the common cases: deleting a
+  word/region within one visual line, and pasting a short single-line
+  string.  A simple logging mode belongs with this item: for each edit
+  currently treated as unpredictable (deletes included) it should say which
+  rule rejected the incremental path, so the cases worth handling can be
+  chosen from real use.
 - **Document portability / style snapshots:** For a genuine WP workflow,
   a document should be viewable identically by another user who does not
   have the same `org-sty-alist` configuration.  A function to export or
@@ -640,7 +675,20 @@ typing command and not by an idle timer; the dispatcher's typing narrowing
 (`this-command`) therefore did not apply and the whole paragraph was
 walked, its stamps cleared and put back unchanged each time.  *Not
 established*: which caller runs it (a `jit-lock-context`/stealth timer is the
-candidate; reading only).  Fix direction: find the caller; a line whose
+candidate; reading only).  *Inferred cause and change (step 6, not yet
+checked live)*: redisplay between a command and the next key runs with
+`this-command` nil and Emacs not idle, so both debounce gates missed it;
+they now use `face-extra--current-typing-command-p` (`this-command`, else
+`last-command`).  *Measured live (step 6)*: the whole-paragraph
+`cmd=nil idle=nil` walks are gone.  *Step 7 (not yet checked live)*: the
+"edit is in this chunk" test used `(point)`, which is the chunk start
+inside jit-lock, so it was true for every chunk `jit-lock-context-fontify`
+(which unfontifies from the edit to the end of the buffer) offered ahead of
+the edit; both gates now use `face-extra--typing-edit-pos` (line context),
+only the edited paragraph is scheduled for the idle flush, and
+`face-extra--record-flushed` merges only overlapping flush regions so the
+scroll event after a small flush does not schedule a whole-window flush.
+Original fix direction: a line whose
 hash hits and whose stamps are intact needs neither the clear nor the
 restamp.  Same family as the entry above and the "pass-3 runs on lines of
 OTHER paragraphs during typing" observation (one trace line shows

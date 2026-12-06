@@ -1265,5 +1265,75 @@ PROVIDERS is a list of (NAME . FN), FN as for `:reserve'.  One pixel per
 ;;; Run
 ;;; -----------------------------------------------------------------------
 
+;;; Typing gate between commands (step 6)
+
+(ert-deftest fe-gate/running-typing-command ()
+  (let ((this-command 'self-insert-command) (last-command 'next-line))
+    (should (face-extra--current-typing-command-p))))
+
+(ert-deftest fe-gate/running-other-command-ignores-last-typing ()
+  ;; A command that is running decides, whatever came before it.
+  (let ((this-command 'next-line) (last-command 'self-insert-command))
+    (should-not (face-extra--current-typing-command-p))))
+
+(ert-deftest fe-gate/between-commands-uses-last-command ()
+  ;; Redisplay after a keystroke: this-command is nil, last-command is the
+  ;; keystroke that just finished.
+  (let ((this-command nil) (last-command 'self-insert-command))
+    (should (face-extra--current-typing-command-p)))
+  (let ((this-command nil) (last-command 'next-line))
+    (should-not (face-extra--current-typing-command-p)))
+  (let ((this-command nil) (last-command nil))
+    (should-not (face-extra--current-typing-command-p))))
+
+;;; Typing gate only for the edited chunk (step 7)
+
+(defmacro fe-gate--with-ctx (sb nb &rest body)
+  "Run BODY in a temp buffer whose line context is [SB, NB)."
+  (declare (indent 2))
+  `(with-temp-buffer
+     (insert (make-string 200 ?x))
+     (goto-char 1)                      ; jit-lock runs with point at chunk start
+     (setq face-extra--line-ctx (face-extra--make-line))
+     (setf (face-extra-line-start-beg face-extra--line-ctx) ,sb
+           (face-extra-line-next-beg face-extra--line-ctx) ,nb)
+     ,@body))
+
+(ert-deftest fe-gate/edit-pos-in-chunk ()
+  (fe-gate--with-ctx 100 150
+    (should (= 100 (face-extra--typing-edit-pos 50 120)))
+    (should (= 110 (face-extra--typing-edit-pos 110 200)))))
+
+(ert-deftest fe-gate/edit-pos-chunk-ahead-of-edit-is-nil ()
+  ;; point is 1 = the chunk start; a point test would say "in chunk".
+  (fe-gate--with-ctx 100 150
+    (should-not (face-extra--typing-edit-pos 150 200))
+    (should-not (face-extra--typing-edit-pos 1 100))))
+
+(ert-deftest fe-gate/edit-pos-without-context-uses-point ()
+  (with-temp-buffer
+    (insert (make-string 200 ?x))
+    (setq face-extra--line-ctx nil)
+    (goto-char 120)
+    (should (= 120 (face-extra--typing-edit-pos 100 150)))
+    (should-not (face-extra--typing-edit-pos 150 200))))
+
+(ert-deftest fe-gate/record-flushed-merges-overlap-replaces-disjoint ()
+  (with-temp-buffer
+    (setq face-extra--pass3-last-flushed-beg 100
+          face-extra--pass3-last-flushed-end 500)
+    ;; Inside: keeps the larger region.
+    (face-extra--record-flushed 200 300)
+    (should (equal '(100 . 500) (cons face-extra--pass3-last-flushed-beg
+                                      face-extra--pass3-last-flushed-end)))
+    ;; Touching: merged.
+    (face-extra--record-flushed 500 600)
+    (should (equal '(100 . 600) (cons face-extra--pass3-last-flushed-beg
+                                      face-extra--pass3-last-flushed-end)))
+    ;; Disjoint: replaced, the gap is not claimed.
+    (face-extra--record-flushed 900 1000)
+    (should (equal '(900 . 1000) (cons face-extra--pass3-last-flushed-beg
+                                       face-extra--pass3-last-flushed-end)))))
+
 (provide 'test-face-extra)
 ;;; test-face-extra.el ends here

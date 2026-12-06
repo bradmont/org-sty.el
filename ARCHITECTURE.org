@@ -1081,6 +1081,95 @@ overflow on a final line does not clear the next line.  Live (user): with
 per-keystroke =jd reflow=; typing past the line end still wraps and
 justifies the line above.
 
+*** Step 6 specifics — the typing gate between commands
+
+*Observed* (live trace, 5cd3ebf's predecessor): during rapid typing at the
+end of a paragraph, seven consecutive keystrokes each produced a pass-3
+walk of the whole paragraph [para-start, para-end) with =cmd=nil idle=nil=,
+every line =hash=HIT= (cleared and restamped identically), and no reflow.
+*Inferred* (the pattern, plus my recollection of the command loop; not
+instrumented): jit-lock fontification driven by the redisplay that follows a
+command and precedes the next key runs with =this-command= nil, and Emacs is
+not yet idle.  Both debounce gates in =face-extra.el= (passes 1–2 in
+=face-extra--dispatch=, pass 3 in =face-extra--dispatch-pass3=) read
+=this-command= only, so such a run is not seen as typing: no narrowing to
+point's line, no skip of paragraph-final lines, full-chunk work.
+
+*Design.*  One function, =face-extra--current-typing-command=, returns
+=this-command=, or =last-command= when =this-command= is nil, i.e. "the
+command the user just finished" -- which is what the following redisplay
+belongs to.  The two gates use it; nothing else changes (the context,
+=face-extra--pre-command= and the post-change handlers keep reading
+=this-command=, they run inside the command).  =last-command= after a
+typing command is that command, so the redisplay is debounced exactly as a
+run inside the command would be; the idle flush (=face-extra--pass3-flush-delay=)
+still covers the whole region afterwards.
+*Risk.*  A non-typing redisplay between a typing command and the next
+command (a timer that is not idle) is treated as typing and narrowed; its
+region is added to the pending flush, so it is deferred, not lost.
+*Check (live).*  The same trace: =pre-clear ... cmd=nil idle=nil= entries
+with the whole paragraph should be gone while typing; a flush with =idle=t=
+after a pause remains.
+
+*** Step 7 specifics — typing must not process the chunks ahead
+
+*Mechanism (read from Emacs's =jit-lock.el=, not measured).*
+=jit-lock-context-fontify= is an idle timer (=jit-lock-context-time=,
+0.5 s).  It removes the =fontified= property from everything between the
+last edit and the END OF THE BUFFER.  Redisplay then refontifies that text
+chunk by chunk (=jit-lock-chunk-size= 1500) from the first unfontified
+position, and runs every jit-lock function, ours included, on each chunk --
+whether or not the user is still typing.  So after editing paragraph A, the
+paragraphs below it are fontified and offered to passes 1–3 one chunk at a
+time, with nothing edited in them.
+
+*What went wrong with it (traces).*
+- Pass 3 during typing narrows to "point's line", but =(point)= inside a
+  jit-lock function is the chunk start, not the cursor (the trace shows the
+  narrowed line starting exactly at the chunk start, 20554).  The test
+  "is the edit in this chunk" was therefore always true, and one line of
+  every chunk ahead was walked in the typing command (=cmd=org-self-insert-
+  command=).
+- Each such call also scheduled the idle flush over the merged chunk
+  region, and the flush callback expands that to paragraph bounds, so the
+  flush walked A, B and everything fontified in between (regions of 3000
+  to 4600 characters in the traces), every line a =hash=HIT= restamp.
+- After each flush the callback REPLACED =face-extra--pass3-last-flushed-*=
+  with that region, so the next =window-scroll-functions= call (fired by
+  the stamping's own line-height changes) found the window "not covered"
+  and scheduled a flush of the whole window: another burst of HIT restamps
+  with the user doing nothing.
+
+*Design.*
+1. =face-extra--typing-edit-pos (beg end)=: the position of the edit line
+   within chunk [BEG, END), from the line context filled by
+   =face-extra--pre-command= (pre-edit visual line [beg, next-beg)); nil if
+   that line does not overlap the chunk.  With no context (no pass-3
+   property registered, so no pre-command hook) it falls back to
+   =(point)=, as before.
+2. Pass 3, typing branch: the narrowing and the flush scheduling use that
+   position.  A chunk that does not contain the edit line is skipped AND
+   NOT scheduled; the edit's own line schedules a flush of the edit line
+   only (the callback expands it to the edit's paragraph).  The pending
+   region merged from =face-extra--dispatch= is not used for scheduling
+   while typing.
+3. Passes 1–2, typing narrowing: same helper in place of =(point)=.
+4. Flush callback: =last-flushed-*= is merged with the new region only when
+   they overlap or touch, else replaced.  (Plain min/max would claim the gap
+   between two disjoint flushes as covered.)
+*What is deliberately not changed.*  Non-typing runs (scroll, idle,
+=font-lock-ensure=, first display) still merge the pending region and walk
+everything.  Text that first becomes visible while typing is covered by
+=face-extra--window-scroll=.  A forced full walk (the reflow) still merges
+pending; that is left for a later step.
+*Not claimed.*  This does not by itself explain the lost spacing on the
+paragraph after the edit (passes 1–2 skip it either way; what removed its
+=line-prefix=, =wrap-prefix= and sentinel is still unknown).  It removes
+the pass-3 and flush work on that paragraph; check the spacing after.
+*Check (live).*  The same trace: no =pre-clear= on lines of other
+paragraphs with =cmd=org-self-insert-command=; the idle flush covers the
+edited paragraph only; no whole-window flush after it.
+
 *** Implementation order
 
 1. Two-marker cache, after-change coherence, =face-extra-vline-invalidate=,
