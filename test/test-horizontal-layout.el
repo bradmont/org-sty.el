@@ -533,5 +533,165 @@ KINDS the line kinds asked of `face-extra-line-reserve'."
     (should (equal '(space :align-to (233) :height 30) (nth 0 r)))
     (should (equal '(continuation) (nth 3 r)))))
 
+;;; -----------------------------------------------------------------------
+;;; Natural width for paragraph-final lines (step 5)
+;;; -----------------------------------------------------------------------
+
+(defmacro hl-test--final-env (measured reserve &rest body)
+  "Run BODY with a stubbed window: MEASURED px lines, RESERVE (LEFT . RIGHT)."
+  (declare (indent 2))
+  `(cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'fake-win))
+             ((symbol-function 'window-body-width) (lambda (&rest _) 800))
+             ((symbol-function 'window-text-pixel-size)
+              (lambda (&rest _) (list ,measured 20)))
+             ((symbol-function 'face-extra-line-reserve)
+              (lambda (&rest _) ,reserve)))
+     ,@body))
+
+(ert-deftest hl/final-natural/stores-text-only-width-and-hash ()
+  (with-temp-buffer
+    (insert "aa bb cc\n")
+    (hl-test--final-env 300 '(36 . 0)
+      (text-align--store-final-natural 1 10))
+    (should (= 264 (get-text-property 1 text-align--line-natural-prop)))
+    (should (floatp (get-text-property 1 text-align--line-natural-prop)))
+    (should (get-text-property 1 text-align--line-hash-prop))
+    (should-not (get-text-property 1 text-align--line-justified-prop))))
+
+(ert-deftest hl/final-natural/measures-without-the-newline ()
+  (with-temp-buffer
+    (insert "aa bb cc\n")
+    (let ((range nil))
+      (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'w))
+                ((symbol-function 'window-body-width) (lambda (&rest _) 800))
+                ((symbol-function 'window-text-pixel-size)
+                 (lambda (_w from to &rest _) (setq range (cons from to))
+                   (list 100 20)))
+                ((symbol-function 'face-extra-line-reserve)
+                 (lambda (&rest _) '(0 . 0))))
+        (text-align--store-final-natural 1 10))
+      (should (equal '(1 . 9) range)))))
+
+(ert-deftest hl/final-natural/hash-hit-does-not-measure ()
+  (with-temp-buffer
+    (insert "aa bb cc\n")
+    (hl-test--final-env 300 '(0 . 0)
+      (text-align--store-final-natural 1 10))
+    (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'w))
+              ((symbol-function 'window-body-width) (lambda (&rest _) 800))
+              ((symbol-function 'window-text-pixel-size)
+               (lambda (&rest _) (error "must not measure"))))
+      (text-align--store-final-natural 1 10))
+    (should (= 300 (get-text-property 1 text-align--line-natural-prop)))))
+
+(ert-deftest hl/final-natural/changed-text-is-measured-again ()
+  (with-temp-buffer
+    (insert "aa bb cc\n")
+    (hl-test--final-env 300 '(0 . 0)
+      (text-align--store-final-natural 1 10))
+    (goto-char 9)
+    (insert "d")
+    (hl-test--final-env 310 '(0 . 0)
+      (text-align--store-final-natural 1 11))
+    (should (= 310 (get-text-property 1 text-align--line-natural-prop)))))
+
+(ert-deftest hl/final-natural/removes-what-a-wrapped-line-left-behind ()
+  (with-temp-buffer
+    (insert "aa bb cc\n")
+    (put-text-property 1 2 text-align--line-length-prop 8)
+    (put-text-property 1 2 text-align--line-justified-prop t)
+    (put-text-property 1 2 text-align--line-next-word-prop 40.0)
+    (put-text-property 1 2 text-align--line-natural-prop 700.0)
+    (hl-test--final-env 300 '(0 . 0)
+      (text-align--store-final-natural 1 10))
+    (should-not (get-text-property 1 text-align--line-length-prop))
+    (should-not (get-text-property 1 text-align--line-justified-prop))
+    (should-not (get-text-property 1 text-align--line-next-word-prop))
+    (should (= 300 (get-text-property 1 text-align--line-natural-prop)))))
+
+(ert-deftest hl/final-natural/empty-line-stores-nothing ()
+  (with-temp-buffer
+    (insert "\n")
+    (hl-test--final-env 0 '(0 . 0)
+      (text-align--store-final-natural 1 2))
+    (should-not (get-text-property 1 text-align--line-natural-prop))))
+
+(ert-deftest hl/final-natural/apply-stores-for-final-lines-and-does-not-stamp ()
+  (with-temp-buffer
+    (insert "aa bb cc\n")
+    (let ((stamped nil))
+      (hl-test--final-env 300 '(0 . 0)
+        (cl-letf (((symbol-function 'text-align--stamp)
+                   (lambda (&rest _) (setq stamped t))))
+          (text-align--apply '((1 10 justify)))))
+      (should-not stamped)
+      (should (= 300 (get-text-property 1 text-align--line-natural-prop))))))
+
+;; `text-align--pre-change' on a final line.
+
+(defun hl-test--pre-change (final natural &optional justified wrap)
+  "Run the insert `:pre-change' handler on a line; return (ACTION CLEARED).
+FINAL, NATURAL as in the context; JUSTIFIED puts the sentinel on the line;
+WRAP is the predicted wrap event."
+  (with-temp-buffer
+    (insert "aa bb cc dd\nee ff\n")
+    (when justified
+      (put-text-property 1 2 text-align--line-justified-prop t))
+    (let ((ctx (face-extra--make-line))
+          (cleared nil)
+          (this-command 'self-insert-command))
+      (setf (face-extra-line-beg ctx) 1
+            (face-extra-line-next-beg ctx) 13
+            (face-extra-line-final-p ctx) final
+            (face-extra-line-natural ctx) natural
+            (face-extra-line-avail ctx) 800)
+      (setq text-align--pending-action nil
+            text-align--space-ring nil
+            text-align--ring-lbeg nil)
+      (cl-letf (((symbol-function 'text-align--justify-clear)
+                 (lambda (&rest a) (push a cleared))))
+        (text-align--pre-change ctx wrap))
+      (prog1 (list text-align--pending-action cleared)
+        (setq text-align--pending-action nil)))))
+
+(ert-deftest hl/final-natural/pre-change-final-with-data-takes-no-action ()
+  (should (equal '(nil nil) (hl-test--pre-change t 300.0))))
+
+(ert-deftest hl/final-natural/pre-change-final-without-data-reflows-no-clear ()
+  ;; The next line belongs to the next paragraph: never cleared.
+  (should (equal '(reflow nil) (hl-test--pre-change t nil))))
+
+(ert-deftest hl/final-natural/pre-change-final-with-sentinel-reflows ()
+  (should (equal '(reflow nil) (hl-test--pre-change t 300.0 t))))
+
+(ert-deftest hl/final-natural/pre-change-final-overflow-reflows-no-clear ()
+  (should (equal '(reflow nil) (hl-test--pre-change t 790.0 nil 'overflow))))
+
+(ert-deftest hl/final-natural/pre-change-wrapped-line-unchanged ()
+  ;; A non-final line without data still clears the next line and reflows;
+  ;; with data it still reflows (no warm ring).
+  (let ((r (hl-test--pre-change nil nil)))
+    (should (eq 'reflow (car r)))
+    (should (= 1 (length (cadr r)))))
+  (should (equal '(reflow nil) (hl-test--pre-change nil 300.0))))
+
+(ert-deftest hl/final-natural/pre-change-wrapped-overflow-still-clears ()
+  (let ((r (hl-test--pre-change nil 790.0 nil 'overflow)))
+    (should (eq 'reflow (car r)))
+    (should (= 1 (length (cadr r))))))
+
+(ert-deftest hl/justify-clear/keeps-previous-slack-at-beg ()
+  ;; The slack at BEG describes the line before the range; a copy inside
+  ;; the range describes a cleared line.
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff gg hh\n")
+    (put-text-property 7 8 text-align--line-prev-slack-prop 39)
+    (put-text-property 13 14 text-align--line-prev-slack-prop 12)
+    (put-text-property 7 8 text-align--line-natural-prop 700.0)
+    (text-align--justify-clear 7 20)
+    (should (= 39 (get-text-property 7 text-align--line-prev-slack-prop)))
+    (should-not (get-text-property 13 text-align--line-prev-slack-prop))
+    (should-not (get-text-property 7 text-align--line-natural-prop))))
+
 (provide 'test-horizontal-layout)
 ;;; test-horizontal-layout.el ends here

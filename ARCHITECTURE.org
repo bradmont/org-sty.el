@@ -998,6 +998,89 @@ promised.
 Not in step 4: typing-time wrap events for centre/right, paragraph-final
 natural width (step 5), the first-word / hyphen rule.
 
+*** Step 5 specifics — natural width for paragraph-final lines
+
+*What happens today (read from the code, not measured).*  Justify never
+stamps a paragraph-final line, so nothing is stored for it and the context's
+=natural= is nil.  =text-align--pre-change= (insert) then takes its "stale
+ring or no data" clause on EVERY keystroke at the end of a paragraph:
+- one =vertical-motion 1= and a clear of the "next line" -- for a final
+  line that is the first line of the NEXT paragraph (or the blank line), so
+  the clear is wasted and, if a paragraph follows directly, wrong: nothing
+  restamps it;
+- a pending =reflow=: =text-align--post-command-reflow= runs a pass-3 walk
+  with =face-extra--pass3-force-full= and a =vertical-motion= per line, plus
+  =face-extra-vline-refresh=.
+All of it to learn that nothing changes, because the commonest keystroke
+(typing at the end of the text) wraps nothing.
+
+*Design.*
+- A final line stores the same BOL properties a wrapped line stores, as far
+  as they mean something: =natural= (a float, pixels) and the content hash.
+  Not =next-word= (there is no next line in the paragraph), not =length=,
+  not the justified sentinel (the line carries no justify stamps).
+- Units: the same as every =natural=, text only.  A final line has no break
+  space, so nothing trailing is included.  The measurement is
+  =window-text-pixel-size= over =[lbeg, lend - 1)= (the newline excluded)
+  minus the left reservation from =face-extra-line-reserve= (the margin
+  prefix is part of the measurement).  No right reservation is subtracted:
+  the right-margin after-string is a justify-only stamp, so a final line
+  does not carry it.  With the right margin off (the current config) the
+  question does not arise; with it on, =avail= is narrowed by =right= and
+  the stored width is not, so an overflow prediction can only come early,
+  never late.
+- Written by =text-align--apply= (the only place that sees every final line:
+  reflow, idle flush, scroll, initial fontify), through a small function
+  =text-align--store-final-natural=.  It removes the stale per-line
+  properties over the line first (a line that was wrapped before and became
+  final by deletion still carries =length=, =justified= and =next-word=),
+  and skips the measurement on a hash hit when a natural is stored.
+- Kept current by the existing =face-extra--update-natural= (post-command),
+  which already adds or subtracts the edited key's width on whatever is
+  stored; nothing to change there.  The wrap prediction
+  =face-extra--predict-wrap= needs no change either: =overflow= is
+  =natural + px > avail=; =underflow= cannot be predicted (no =next-word=);
+  =backflow= does not use =natural=.
+- Used by =text-align--pre-change=, insert branch, in two places:
+  1. A new clause, after the warm-ring clause and before the "no data"
+     clause: when the line is final, =natural= is stored and the line has no
+     justified sentinel, choose NO action.  Nothing in the line needs
+     restamping; =face-extra--update-natural= runs in post-command and, if
+     the new width exceeds =avail=, reports =overflow=, which
+     =text-align--post-change= turns into a reflow whatever the action
+     (the same override that already catches a wrap found after the edit).
+     The sentinel guard is for a line that was wrapped and still has its
+     stamps: it takes the old path, and the reflow's pre-clear removes them
+     and the walk stores the final natural.
+  2. The predicted-overflow clause no longer clears the "next line" when the
+     line is final: that line is the next paragraph's, and a final line
+     overflowing creates a new final line, not a cascade.
+- Unchanged: deletion on a final line (case 3 fallback, restamp); centre and
+  right (they store no natural, so they still take the reflow path; their
+  lines are mostly single-line headings); a last line at the end of the
+  buffer with no newline (not =final-p=: handled as before).
+- Failure modes, so the live check knows what to look for:
+  - a stale natural that is too small: overflow found one keystroke late.
+    Not unsafe: the post-command override still reflows before redisplay,
+    it just has not been predicted.  Self-corrects at the next hash miss.
+  - a stale natural that is too large: a spurious reflow, as today.
+  - a final line whose stamps were not cleared: guarded by the sentinel.
+
+*Status:* IMPLEMENTED (uncommitted): =text-align--store-final-natural=,
+its call in =text-align--apply=, the new clause and the two "do not clear
+the next line on a final line" changes in =text-align--pre-change=.  Batch:
+13 =hl/final-natural/*= tests, the earlier =hl= tests of this series
+unchanged, =face-extra= suite unchanged, clean compile.  NOT looked at live.
+
+*Verification.*  Batch: store on a final line (natural, hash, no justified
+sentinel; none on a wrapped line); stale properties removed when a line
+becomes final; hash hit skips the measurement; pre-change picks no action
+for a final line with data, reflow without, reflow with the sentinel;
+overflow on a final line does not clear the next line.  Live (user): with
+=M-x face-extra-debug-setup=, typing at the end of a paragraph shows no
+per-keystroke =jd reflow=; typing past the line end still wraps and
+justifies the line above.
+
 *** Implementation order
 
 1. Two-marker cache, after-change coherence, =face-extra-vline-invalidate=,
@@ -1056,7 +1139,7 @@ natural width (step 5), the first-word / hyphen rule.
    trailing break space (see 3d); check whether centre/right then look
    visibly off by a space before adding any correction.  Design and chunks
    4a–4d: see "Step 4 specifics" (design only, nothing implemented).
-5. Natural width for final lines.
+5. Natural width for final lines.  Design: "Step 5 specifics".
 
 *** Ideas to investigate later (not planned work)
 

@@ -1010,8 +1010,16 @@ natural-space-px and is stable across keystrokes.  It is cleared by
                                           text-align--line-natural-prop    nil
                                           text-align--line-length-prop     nil
                                           text-align--line-justified-prop  nil
-                                          text-align--line-next-word-prop  nil
-                                          text-align--line-prev-slack-prop nil))
+                                          text-align--line-next-word-prop  nil))
+    ;; The previous-slack property at BEG belongs to the line BEFORE the
+    ;; range (its stamp writes it at the next line's BOL, see
+    ;; `text-align--stamp'), which this clear does not touch: keep it.
+    ;; Clearing it made backflow unpredictable after the first deletion
+    ;; that took the fallback path on a continuation line.  Copies strictly
+    ;; inside the range describe lines being cleared.
+    (when (< (1+ beg) end)
+      (remove-text-properties (1+ beg) end
+                              (list text-align--line-prev-slack-prop nil)))
     ;; Also clear debug lend markers.
     (let ((pos beg))
       (while (< pos end)
@@ -1622,6 +1630,48 @@ When active:
     ;; Clear any lingering lend markers.
     (text-align--justify-clear (point-min) (point-max))))
 
+(defun text-align--store-final-natural (lbeg lend)
+  "Store the natural width of the paragraph-final line [LBEG, LEND).
+A final line is never stamped for justify, but its width lets
+`face-extra' predict overflow while the user types at the end of the
+paragraph, so a keystroke there needs no reflow (ARCHITECTURE.org §2.5a,
+step 5).  Stores the text-only width (the newline excluded, the left
+reservation subtracted) as `text-align--line-natural-prop' at LBEG,
+with the content hash.  Removes the per-line properties a wrapped line
+leaves behind first (length, justified sentinel, next word), so a line that
+became final does not look stamped.  A hash hit with a stored width does
+nothing.  Needs a live window; without one, or for an empty line, does
+nothing.  Must run inside `with-silent-modifications'."
+  (let ((win (get-buffer-window (current-buffer)))
+        (tend (1- lend)))
+    (when (and win (> tend lbeg))
+      (let ((hash (sxhash-equal (buffer-substring-no-properties lbeg lend))))
+        (unless (and (eq hash (get-text-property lbeg text-align--line-hash-prop))
+                     (get-text-property lbeg text-align--line-natural-prop)
+                     (not (get-text-property lbeg
+                                             text-align--line-justified-prop)))
+          (let* ((left (or (car (face-extra-line-reserve
+                                 lbeg
+                                 (if (= lbeg (save-excursion
+                                               (goto-char lbeg)
+                                               (line-beginning-position)))
+                                     'first
+                                   'continuation)))
+                           0))
+                 (px   (- (car (window-text-pixel-size
+                                win lbeg tend (* 2 (window-body-width win t))))
+                          left)))
+            (remove-text-properties lbeg lend
+                                    (list text-align--line-hash-prop      nil
+                                          text-align--line-natural-prop   nil
+                                          text-align--line-length-prop    nil
+                                          text-align--line-justified-prop nil
+                                          text-align--line-next-word-prop nil))
+            (put-text-property lbeg (1+ lbeg)
+                               text-align--line-natural-prop (float px))
+            (put-text-property lbeg (1+ lbeg)
+                               text-align--line-hash-prop hash)))))))
+
 (defun text-align--apply (spans)
   "Apply text alignment for SPANS from `face-extra--dispatch-pass3'.
 
@@ -1649,7 +1699,10 @@ Mode guard enforced by dispatcher via :mode \\='text-align-mode."
              ;; Paragraph-final guard: last line of paragraph is left-aligned.
              ;; text-align--stamp has the same guard internally, but checking
              ;; here avoids the function call overhead on every final line.
-             (unless (eq (char-after (1- lend)) ?\n)
+             ;; A final line is not stamped, but its natural width is stored
+             ;; so typing at the end of a paragraph needs no reflow.
+             (if (eq (char-after (1- lend)) ?\n)
+                 (text-align--store-final-natural lbeg lend)
                ;; Ring-live skip: when post-command-ring-walk owns point's line
                ;; (ring-lbeg = vline-beg), leave those stamps untouched.
                ;; pre-clear-stamps also skipped this line, so its justified
@@ -2018,12 +2071,16 @@ For self-inserting commands:
         (when text-align--debug
           (message "jd pre: OVERFLOW predicted natural=%s avail=%s"
                    (face-extra-line-natural ctx) (face-extra-line-avail ctx)))
-        (let ((next-end (save-excursion
-                          (goto-char vend)
-                          (let ((fontification-functions nil))
-                            (vertical-motion 1))
-                          (point))))
-          (text-align--justify-clear vend next-end))
+        ;; A final line's next line belongs to the next paragraph, and an
+        ;; overflow there makes a new final line, not a cascade: nothing
+        ;; to clear.
+        (unless (face-extra-line-final-p ctx)
+          (let ((next-end (save-excursion
+                            (goto-char vend)
+                            (let ((fontification-functions nil))
+                              (vertical-motion 1))
+                            (point))))
+            (text-align--justify-clear vend next-end)))
         (setq text-align--pending-action 'reflow))
        (ring-warm
         (if (eq last-command-event ?\s)
@@ -2036,6 +2093,16 @@ For self-inserting commands:
           (when text-align--debug
             (message "jd pre: ring-walk scheduled (warm)"))
           (setq text-align--pending-action 'ring-walk)))
+       ;; Paragraph-final line with a stored width and no justify stamps
+       ;; (step 5): nothing to restamp.  No action; if the key makes the line
+       ;; too wide, `face-extra--update-natural' reports `overflow' after
+       ;; the edit and `text-align--post-change' reflows.
+       ((and (face-extra-line-final-p ctx)
+             (face-extra-line-natural ctx)
+             (not (get-text-property vbeg text-align--line-justified-prop)))
+        (when text-align--debug
+          (message "jd pre: FINAL line natural=%s avail=%s — no action"
+                   (face-extra-line-natural ctx) (face-extra-line-avail ctx))))
        ;; Stale ring or no ring.
        (t
         (when text-align--debug
@@ -2045,7 +2112,8 @@ For self-inserting commands:
         ;; this line will wrap onto the next, so clear the next line's
         ;; stamps before the insertion.
         (progn
-          (unless (face-extra-line-natural ctx)
+          (unless (or (face-extra-line-natural ctx)
+                      (face-extra-line-final-p ctx))
             (let ((next-end (save-excursion
                               (goto-char vend)
                               (let ((fontification-functions nil))

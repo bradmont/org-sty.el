@@ -629,6 +629,52 @@ next line's first word flows up, and look for repeated
 observation that pass-3 `pre-clear`/`apply` also runs on lines of OTHER
 paragraphs during typing.
 
+**Whole-paragraph pass-3 walk after every keystroke at the end of a paragraph** (OBSERVED, UNFIXED, ⚑ IMPORTANT — part of the "wasted pass-3 work"):
+*Measured* (live trace, step 5 build, typing " here?" at the end of a
+four-line paragraph): seven consecutive keystrokes each produced
+`jd pre-clear: [19657,N) ring-live=nil idle=nil cmd=nil` with N growing by
+the typed characters, then four `apply`/`stamp` pairs, every one
+`hash=HIT` with identical numbers, and no `jd reflow:` line (so it is not
+the reflow path).  `cmd=nil` and `idle=nil` mean the walk is not run by the
+typing command and not by an idle timer; the dispatcher's typing narrowing
+(`this-command`) therefore did not apply and the whole paragraph was
+walked, its stamps cleared and put back unchanged each time.  *Not
+established*: which caller runs it (a `jit-lock-context`/stealth timer is the
+candidate; reading only).  Fix direction: find the caller; a line whose
+hash hits and whose stamps are intact needs neither the clear nor the
+restamp.  Same family as the entry above and the "pass-3 runs on lines of
+OTHER paragraphs during typing" observation (one trace line shows
+`pre-clear [20578,20677)` with `cmd=org-self-insert-command` while point was
+in the paragraph before: the jit-lock chunk did not contain point, so the
+narrowing took the chunk's own first line).
+
+**Next paragraph loses its variable-spacing while typing in the previous one** (OBSERVED once, UNDIAGNOSED):
+User report with a trace: typing at the end of paragraph A, the paragraph B
+that follows lost its line spacing on one of the last two keystrokes, and it
+came back on the first keystroke inside B.  *Measured*: the keystroke just
+before shows pass 3 running on a line of B (see above).  *Reading only*:
+passes 1–2 skip a chunk that does not contain point (`face-extra--dispatch`),
+which is the only way spacing is restored on a refontified chunk, and
+coming back on the first keystroke inside B matches passes 1–2 then covering
+B's whole logical line.  Not established: what removed or failed to restamp
+B's `line-prefix`.  The check that would settle it, when it happens again:
+`(get-text-property B-bol 'line-prefix)` and `'face` at B's first
+character (absent vs present-with-height-0 vs present-and-correct).
+Likely the same bug as "Occasional paragraph spacing not applied during
+editing".
+
+**Backflow not predicted after a fallback deletion** (FIXED, step 5 follow-up):
+`text-align--justify-clear` removed the previous-slack property at the
+cleared range's first position, which belongs to the line BEFORE the range
+(`text-align--stamp` writes it at the next line's BOL).  The first deletion
+on a continuation line that took the fallback path (a space, or no warm
+ring) therefore erased the slack backflow needs, and later deletions in the
+first word of that line were not predicted to flow back up.  Seen live: a
+35 px word on a final line with 39 px of slack on the line above did not
+move up as characters were deleted.  Now kept at the range start; copies
+inside the range are still cleared.  Batch-tested
+(`hl/justify-clear/keeps-previous-slack-at-beg`); not yet re-checked live.
+
 **Right-aligned wrapped lines end one space short of the edge** (KNOWN, minor, deferred cleanup):
 With `text-align right`, the break space that ends a wrapped line hangs
 inside the zone, so the visible text ends about one space (5 px at body
