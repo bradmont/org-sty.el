@@ -239,6 +239,14 @@ Optional:
               either may be nil.  Valid for any pass; give it to ONE
               registration per property (the values of all registrations
               are summed).  See `face-extra-line-reserve'.
+  :intact-end  Pass 3 only.  Function called with (LBEG), where LBEG is a
+              known visual line start.  Return the end of that line if the
+              property's stored record for it is still valid (the line
+              would wrap at the same place), else nil.  The pass-3 walk
+              then skips the `vertical-motion' for that line; see
+              `face-extra--line-end-from' and ARCHITECTURE.org §2.5a,
+              step 8.  A property without it does not stop the walk from
+              hopping, provided some other property supplies the record.
 
 Properties are registered at load time, once globally, and remain in
 the registry permanently.  Buffer-local lifecycle is managed via
@@ -251,7 +259,8 @@ the registry permanently.  Buffer-local lifecycle is managed via
         (before-pass3-walk (plist-get plist :before-pass3-walk))
         (pre-change        (plist-get plist :pre-change))
         (post-change       (plist-get plist :post-change))
-        (reserve           (plist-get plist :reserve)))
+        (reserve           (plist-get plist :reserve))
+        (intact-end        (plist-get plist :intact-end)))
     (unless (memql pass '(0 1 2 3))
       (error "face-extra-define-property: :pass must be 0, 1, 2, or 3 (got %S)" pass))
     (when (plist-member plist :before-keystroke)
@@ -266,6 +275,10 @@ the registry permanently.  Buffer-local lifecycle is managed via
       (error "face-extra-define-property: :apply must be a function"))
     (when (and reserve (not (functionp reserve)))
       (error "face-extra-define-property: :reserve must be a function"))
+    (when (and intact-end (not (eql pass 3)))
+      (error "face-extra-define-property: :intact-end is valid for pass 3 only"))
+    (when (and intact-end (not (functionp intact-end)))
+      (error "face-extra-define-property: :intact-end must be a function"))
     (when (and after (= pass 0))
       (error "face-extra-define-property: :after is not valid for pass 0"))
     (let ((ref-key (cons property pass)))
@@ -275,7 +288,7 @@ the registry permanently.  Buffer-local lifecycle is managed via
                (list :pass pass :mode mode :after after :apply apply-fn
                      :clear clear-fn :before-pass3-walk before-pass3-walk
                      :pre-change pre-change :post-change post-change
-                     :reserve reserve)
+                     :reserve reserve :intact-end intact-end)
                face-extra--registry)
       (when (> pass 0)
         (face-extra--sort-pass pass))
@@ -634,12 +647,28 @@ metrics, so it is cleared by `face-extra--invalidate-cache'.  FACE is the
 `font-lock-face' or `face' property at the character, DISPLAY its
 `display' property (nil for ordinary text).")
 
+(defvar-local face-extra--layout-gen 0
+  "Integer that changes whenever line breaks can move without a text change.
+Stored line records (see `:intact-end' in `face-extra-define-property')
+include it in their content hash, so a record written at an older
+generation never counts as intact.  Bumped by `face-extra-bump-layout-gen':
+font and scale changes (`face-extra--invalidate-cache') and window width
+changes.  ARCHITECTURE.org §2.5a, step 8.")
+
+(defun face-extra-bump-layout-gen ()
+  "Invalidate every stored line record in the current buffer.
+Call when something other than the text changes where lines wrap: the
+window width, the font, the scale, a face's size."
+  (setq face-extra--layout-gen (1+ face-extra--layout-gen)))
+
 (defun face-extra--invalidate-cache ()
   "Clear the per-face cache for the current buffer.
 Also runs `face-extra-invalidate-cache-functions' so secondary caches
 that depend on font metrics (e.g. space-width tables) are cleared too.
 Also drops the visual-line cache and the character-width cache: font and
-scale changes alter wrapping and glyph widths."
+scale changes alter wrapping and glyph widths, and the stored line records
+\(`face-extra-bump-layout-gen')."
+  (face-extra-bump-layout-gen)
   (setq face-extra--face-cache nil
         face-extra--char-width-cache nil)
   (face-extra-vline-invalidate 'invalidate-cache)
@@ -1273,6 +1302,128 @@ Returns a (BEG . END) cons, or nil if the region is empty after clipping."
     (when (< beg end)
       (cons beg end))))
 
+;;;; ------ Line records: hop instead of lay out (step 8) ------
+;;
+;; `vertical-motion' from a visual line start lays out the logical line
+;; from its beginning (measured: a 17-line paragraph walks in ~120 ms in the
+;; thesis buffer, one layout of a line costing ~0.75 ms), so a walk costs
+;; about N^2/2 layouts.  A line whose stored record is intact needs none:
+;; for a line that begins at a known position its end follows from its text,
+;; the width and the faces.  ARCHITECTURE.org §2.5a, "Step 8 specifics".
+
+(defcustom face-extra-chain-enabled t
+  "When non-nil, the pass-3 walk may hop over intact stored line records.
+Nil makes every line cost one `vertical-motion', as before step 8: use it
+to compare performance, or if a hop is suspected of leaving a stale line."
+  :type 'boolean
+  :group 'face-extra)
+(make-variable-buffer-local 'face-extra-chain-enabled)
+
+(defvar-local face-extra-chain-debug nil
+  "When non-nil, check every hop over a stored line record.
+`face-extra--line-end-from' then also lays the line out with
+`vertical-motion', compares, counts the check in `face-extra--chain-checks',
+logs a \"face-extra chain MISMATCH\" message and counts
+`face-extra--chain-mismatches' on disagreement, and uses the true end.
+Costs the layout the hop saves; for diagnosis only.")
+
+(defvar-local face-extra--chain-hops 0
+  "Number of lines whose end came from a stored record (no layout).
+Counted in debug mode too, where each is also a check.")
+
+(defvar-local face-extra--chain-layouts 0
+  "Number of lines whose end came from `vertical-motion' in a pass-3 walk.")
+
+(defvar-local face-extra--chain-checks 0
+  "Hops validated against `vertical-motion' while `face-extra-chain-debug'.")
+
+(defvar-local face-extra--chain-mismatches 0
+  "Hops that disagreed with `vertical-motion' while `face-extra-chain-debug'.")
+
+(defun face-extra-chain-stats-reset ()
+  "Zero the line-record counters in the current buffer."
+  (interactive)
+  (setq face-extra--chain-hops 0
+        face-extra--chain-layouts 0
+        face-extra--chain-checks 0
+        face-extra--chain-mismatches 0))
+
+(defun face-extra--intact-line-end (lbeg)
+  "Return the end of the visual line at LBEG from stored records, or nil.
+Asks every enabled pass-3 property that registered `:intact-end'.  All of
+them must return an end, and the same one; if none registered, return nil.
+LBEG must be a known visual line start, or the answer means nothing."
+  (let ((end nil) (any nil) (ok t))
+    (dolist (prop (gethash 3 face-extra--pass-order))
+      (when ok
+        (let* ((entry (gethash (cons prop 3) face-extra--registry))
+               (fn    (plist-get entry :intact-end))
+               (mode  (plist-get entry :mode)))
+          (when (and fn mode (symbol-value mode))
+            (let ((e (funcall fn lbeg)))
+              (cond ((null e)                  (setq ok nil))
+                    ((and any (not (= e end))) (setq ok nil))
+                    (t                         (setq any t end e))))))))
+    (and ok any end)))
+
+(defun face-extra--chain-describe (lbeg hop true rend)
+  "Return a string describing a hop that disagreed with the layout.
+LBEG is the line start, HOP the end from the record, TRUE the end from
+`vertical-motion', REND the end of the range being walked (or nil).  Says
+where the line stands relative to REND (a line that crosses it is laid out
+with part of its text outside the range the walk cleared), whether it is
+fully fontified, how many `display' runs it has, and the command, so the
+cause can be read off the message."
+  (let* ((far (max hop true))
+         (runs 0) (pos lbeg))
+    (while (< pos far)
+      (when (get-text-property pos 'display) (setq runs (1+ runs)))
+      (setq pos (next-single-property-change pos 'display nil far)))
+    (format (concat "lbeg=%d record-end=%d true-end=%d rend=%s crosses-rend=%s "
+                    "unfontified=%s display-runs=%d logical-bol=%s "
+                    "gen=%d idle=%s cmd=%s")
+            lbeg hop true rend
+            (and rend (< lbeg rend) (> far rend))
+            (and (text-property-any lbeg far 'fontified nil) t)
+            runs
+            (= lbeg (save-excursion (goto-char lbeg) (line-beginning-position)))
+            face-extra--layout-gen
+            (and (current-idle-time) t) this-command)))
+
+(defun face-extra--line-end-from (lbeg chain-p &optional rend)
+  "Move point to the end of the visual line starting at LBEG; return a count.
+CHAIN-P non-nil means LBEG is a known visual line start (a logical line
+start, or the end of the line before): a stored record may then supply the
+end without laying the line out, and the return value is 1.  Otherwise, or
+when no record is intact, one `vertical-motion' finds it and its value is
+returned (0 at the end of the buffer).  Point is left at the end either
+way.  REND, the end of the range being walked, is used only to describe a
+mismatch.  `face-extra-chain-enabled' nil disables hopping; see also
+`face-extra-chain-debug'."
+  (let ((hop (and chain-p face-extra-chain-enabled
+                  (face-extra--intact-line-end lbeg))))
+    (cond
+     ((and hop face-extra-chain-debug)
+      (goto-char lbeg)
+      (let ((moved (let ((fontification-functions nil)) (vertical-motion 1)))
+            (true  (point)))
+        (setq face-extra--chain-hops   (1+ face-extra--chain-hops)
+              face-extra--chain-checks (1+ face-extra--chain-checks))
+        (unless (= true hop)
+          (setq face-extra--chain-mismatches (1+ face-extra--chain-mismatches))
+          (message "face-extra chain MISMATCH %s"
+                   (face-extra--chain-describe lbeg hop true rend)))
+        moved))
+     (hop
+      (setq face-extra--chain-hops (1+ face-extra--chain-hops))
+      (goto-char hop)
+      1)
+     (t
+      (setq face-extra--chain-layouts (1+ face-extra--chain-layouts))
+      (goto-char lbeg)
+      (let ((fontification-functions nil))
+        (vertical-motion 1))))))
+
 (defun face-extra--record-flushed (b e)
   "Record that [B, E) was flushed, for `face-extra--window-scroll'.
 Merge with the previously recorded region when the two overlap or touch;
@@ -1629,6 +1780,9 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
               ;; line-spans: property → list of (lbeg lend value) triples,
               ;; one per visual line.  Reuse a buffer-local table (cleared
               ;; below) to avoid per-walk allocation that drives GC.
+              ;; Non-nil once the walk stands on a known visual line start,
+              ;; which is what lets a stored record supply a line's end.
+              (chain nil)
               (line-spans (or face-extra--line-spans-table
                               (setq face-extra--line-spans-table
                                     (make-hash-table :test #'eq)))))
@@ -1645,10 +1799,16 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
                 (funcall pre-fn rbeg rend))))
           (save-excursion
             (goto-char rbeg)
+            ;; The first line is a known start only if RBEG is a logical
+            ;; line start or the narrowing found it with `vertical-motion'.
+            (setq chain (or pass3-narrowed
+                            (= rbeg (line-beginning-position))))
             (while (< (point) rend)
               (let* ((lbeg  (point))
-                     (moved (let ((fontification-functions nil))
-                              (vertical-motion 1)))
+                     ;; One `vertical-motion', or a hop over an intact
+                     ;; line record (step 8); leaves point at the line end.
+                     (moved (prog1 (face-extra--line-end-from lbeg chain rend)
+                              (setq chain t)))
                      ;; Do NOT clip lend by rend.  The paragraph-final guard
                      ;; in text-align--apply checks (char-after (1- lend));
                      ;; for the last line of a paragraph lend must land past

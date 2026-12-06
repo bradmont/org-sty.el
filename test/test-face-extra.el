@@ -1335,5 +1335,152 @@ PROVIDERS is a list of (NAME . FN), FN as for `:reserve'.  One pixel per
     (should (equal '(900 . 1000) (cons face-extra--pass3-last-flushed-beg
                                        face-extra--pass3-last-flushed-end)))))
 
+;;; Hopping over stored line records (step 8)
+
+(defvar fe-chain-mode-a t "Mode guarding the first test record provider.")
+(defvar fe-chain-mode-b t "Mode guarding the second test record provider.")
+
+(defmacro fe-chain--with-providers (providers &rest body)
+  "Run BODY in a temp buffer with PROVIDERS registered for pass 3.
+PROVIDERS is a list of (NAME MODE-VAR FN); FN is the `:intact-end'
+callback.  Tables are copies, so the global registry is untouched."
+  (declare (indent 1))
+  `(with-temp-buffer
+     (insert (make-string 100 ?x))
+     (let ((face-extra--registry   (copy-hash-table face-extra--registry))
+           (face-extra--pass-order (copy-hash-table face-extra--pass-order))
+           (fe-chain-mode-a t) (fe-chain-mode-b t))
+       (cl-letf (((symbol-function 'face-extra--sort-pass) #'ignore)
+                 ((symbol-function 'face-extra--invalidate-all-caches) #'ignore))
+         (puthash 3 nil face-extra--pass-order)
+         (dolist (p ,providers)
+           (puthash (cons (nth 0 p) 3)
+                    (list :pass 3 :mode (nth 1 p) :apply #'ignore
+                          :intact-end (nth 2 p))
+                    face-extra--registry)
+           (puthash 3 (append (gethash 3 face-extra--pass-order)
+                              (list (nth 0 p)))
+                    face-extra--pass-order))
+         ,@body))))
+
+(ert-deftest fe-chain/define-property-validates-intact-end ()
+  (let ((face-extra--registry   (copy-hash-table face-extra--registry))
+        (face-extra--pass-order (copy-hash-table face-extra--pass-order)))
+    (should-error (face-extra-define-property 'fe-chain-x
+                    :pass 3 :mode 'fe-chain-mode-a :apply #'ignore
+                    :intact-end 'no-such-function-anywhere-1))
+    (should-error (face-extra-define-property 'fe-chain-x
+                    :pass 2 :mode 'fe-chain-mode-a :apply #'ignore
+                    :intact-end #'ignore))))
+
+(ert-deftest fe-chain/intact-end-needs-every-provider-to-agree ()
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (_) 11))
+                              (b fe-chain-mode-b (lambda (_) 11)))
+    (should (= 11 (face-extra--intact-line-end 1))))
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (_) 11))
+                              (b fe-chain-mode-b (lambda (_) 12)))
+    (should-not (face-extra--intact-line-end 1)))
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (_) 11))
+                              (b fe-chain-mode-b (lambda (_) nil)))
+    (should-not (face-extra--intact-line-end 1))))
+
+(ert-deftest fe-chain/intact-end-ignores-disabled-and-absent-providers ()
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (_) 11))
+                              (b fe-chain-mode-b (lambda (_) 99)))
+    (setq fe-chain-mode-b nil)
+    (should (= 11 (face-extra--intact-line-end 1))))
+  ;; A pass-3 property without records neither helps nor blocks.
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (_) 11))
+                              (b fe-chain-mode-b nil))
+    (should (= 11 (face-extra--intact-line-end 1))))
+  ;; No provider at all: no answer.
+  (fe-chain--with-providers '((b fe-chain-mode-b nil))
+    (should-not (face-extra--intact-line-end 1))))
+
+(defmacro fe-chain--with-layout-counter (var &rest body)
+  "Run BODY with `vertical-motion' stubbed to move 10 chars, counting in VAR."
+  (declare (indent 1))
+  `(let ((,var 0))
+     (cl-letf (((symbol-function 'vertical-motion)
+                (lambda (&rest _)
+                  (setq ,var (1+ ,var))
+                  (goto-char (min (point-max) (+ (point) 10)))
+                  1)))
+       ,@body)))
+
+(ert-deftest fe-chain/hop-skips-the-layout ()
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (p) (+ p 7))))
+    (fe-chain--with-layout-counter n
+      (face-extra-chain-stats-reset)
+      (should (= 1 (face-extra--line-end-from 5 t)))
+      (should (= 12 (point)))
+      (should (= 0 n))
+      (should (= 1 face-extra--chain-hops))
+      (should (= 0 face-extra--chain-layouts)))))
+
+(ert-deftest fe-chain/no-chain-or-no-record-lays-out ()
+  ;; Not a known line start: the record is not trusted.
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (p) (+ p 7))))
+    (fe-chain--with-layout-counter n
+      (face-extra-chain-stats-reset)
+      (face-extra--line-end-from 5 nil)
+      (should (= 15 (point)))
+      (should (= 1 n))
+      (should (= 1 face-extra--chain-layouts))))
+  ;; A known start without a record.
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (_) nil)))
+    (fe-chain--with-layout-counter n
+      (face-extra-chain-stats-reset)
+      (face-extra--line-end-from 5 t)
+      (should (= 15 (point)))
+      (should (= 1 n)))))
+
+(ert-deftest fe-chain/switch-off-always-lays-out ()
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (p) (+ p 7))))
+    (fe-chain--with-layout-counter n
+      (face-extra-chain-stats-reset)
+      (setq face-extra-chain-enabled nil)
+      (face-extra--line-end-from 5 t)
+      (should (= 15 (point)))
+      (should (= 1 n))
+      (should (= 0 face-extra--chain-hops)))))
+
+(ert-deftest fe-chain/mismatch-message-says-where-the-line-stands ()
+  (fe-chain--with-providers '()
+    (let ((s (face-extra--chain-describe 5 30 20 25)))
+      (should (string-match-p "lbeg=5 record-end=30 true-end=20 rend=25" s))
+      (should (string-match-p "crosses-rend=t" s)))
+    (let ((s (face-extra--chain-describe 5 30 20 100)))
+      (should (string-match-p "crosses-rend=nil" s)))))
+
+(ert-deftest fe-chain/debug-counts-and-uses-the-true-end ()
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (p) (+ p 10))))
+    (fe-chain--with-layout-counter n
+      (face-extra-chain-stats-reset)
+      (setq face-extra-chain-debug t)
+      ;; Record and layout agree.
+      (face-extra--line-end-from 5 t)
+      (should (= 15 (point)))
+      (should (= 1 face-extra--chain-checks))
+      (should (= 0 face-extra--chain-mismatches))))
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (p) (+ p 4))))
+    (fe-chain--with-layout-counter n
+      (face-extra-chain-stats-reset)
+      (setq face-extra-chain-debug t)
+      ;; Record disagrees: the layout wins and the mismatch is counted.
+      (cl-letf (((symbol-function 'message) #'ignore))
+        (face-extra--line-end-from 5 t))
+      (should (= 15 (point)))
+      (should (= 1 face-extra--chain-mismatches)))))
+
+(ert-deftest fe-chain/invalidate-cache-bumps-the-layout-generation ()
+  (with-temp-buffer
+    (let ((g face-extra--layout-gen))
+      (face-extra--invalidate-cache)
+      (should (/= g face-extra--layout-gen))
+      (setq g face-extra--layout-gen)
+      (face-extra-bump-layout-gen)
+      (should (/= g face-extra--layout-gen)))))
+
 (provide 'test-face-extra)
 ;;; test-face-extra.el ends here

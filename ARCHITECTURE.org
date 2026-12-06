@@ -1170,6 +1170,188 @@ the pass-3 and flush work on that paragraph; check the spacing after.
 paragraphs with =cmd=org-self-insert-command=; the idle flush covers the
 edited paragraph only; no whole-window flush after it.
 
+*** Step 8 specifics — reflow cost proportional to the cascade (8a/8b built; 8c not started)
+
+*Goal.*  Re-lay-out only the visual lines whose content or boundaries
+change.  A reflow starts no earlier than line N-1 (the backflow case) and
+no later than N; an overflow or underflow cascades to the one line next to
+it, that line decides whether it cascades in turn, and the reflow stops at
+the first line whose start already coincides with an intact record.  The
+wrap predictions of steps 2–5 (overflow, underflow, backflow) already say
+WHETHER lines will move; this step makes the walk follow that.
+
+*Measured motivation (thesis buffer, compiled code, profiler).*  About 49%
+of all samples were =vertical-motion= inside pass-3 walks: 40% in walks run
+by redisplay's own jit-lock on chunks that were merely refontified, the
+rest in =window-end= / reflow walks.  Walking one paragraph with
+=vertical-motion 1= took 75 ms (13 visual lines), 118 ms (17), 151 ms (19),
+159 ms (21).  Dividing ms-per-line by half the line count gives a steady
+0.7–0.8 ms, i.e. one layout of a ~95-character line with ~12 =display=
+runs is about 0.75 ms and a walk costs about N²/2 of them (inferred from
+four points).  Switching off bidi reordering or auto-composition in a
+=let= each saved a quarter to two-fifths; line numbers, overlays and face
+remaps were not the cause.
+
+*Why a walk is quadratic (read from memory of =xdisp.c=; confirmed
+empirically only for the shape, in batch: per-call time doubles when the
+logical line doubles).*  Emacs stores no visual line starts.  Where a line
+wraps depends on everything before it in the logical line (widths,
+=display= and =invisible= properties, the line prefix, the window width),
+so it is computed by the display iterator and kept only in the window's
+glyph matrix for the rows currently displayed.  =vertical-motion= does not
+consult that matrix.  It starts a fresh iterator at the beginning of the
+logical line containing point and runs it forward to point to learn the
+state, then moves.  A call from visual line k therefore lays out about k
+lines, and a walk that calls it once per line lays out about N²/2.  A
+paragraph is a single logical line when soft-wrapped, so the effect applies
+to every paragraph.
+
+*Current behaviour (read, and the traces).*
+- =face-extra--dispatch-pass3= calls =vertical-motion 1= for every line of
+  its range and collects the spans; =face-extra--run-pass3= then applies
+  them.  The content-hash check is in the apply step, so a HIT line skips
+  the measurement but not the layout.
+- =:before-pass3-walk= pre-clears the whole range first.
+- =text-align--post-command-reflow= starts at the context's =start-beg=
+  (N or N-1: correct) and ends at =min(window-end, paragraph end)=.  Its
+  docstring claims the cost is proportional to the cascade; that holds for
+  measurements only.
+
+*Records already stored at each visual line start* (written by
+=text-align--stamp=): the line length (=text-align--line-length-prop=), the
+content hash (=text-align--line-hash-prop=), the natural width, the next
+line's first-word width, the previous line's slack.  A line is *intact* at
+BOL when its length is stored, the text in [BOL, BOL+length) hashes to the
+stored hash, and the layout generation matches (below).  For a line that
+begins at a given position, the end follows from its start, its content and
+the width, so an intact line needs no layout to find its end.
+
+*Design.*
+1. *One line at a time.*  =face-extra--reflow-lines (start)=: for each
+   line from START, find its end with one =vertical-motion 1=
+   (=fontification-functions= nil), clear its stamps, stamp it, and
+   compare.  Pass 3 proper gets this as an entry point separate from the
+   jit-lock policy (the "dispatcher-owned cascade reflow" idea above).
+2. *Stop rule.*  After stamping line k, stop when its end is the buffer end,
+   or when the line starting there is intact.  An overflow moves a word
+   down, so the next line starts earlier than before and has no record
+   there: continue.  Underflow and backflow stop by the same rule.  The edit
+   line is always processed, whatever its hash.  The reflow range is never
+   capped by the window end (the cost no longer grows with the range).
+3. *Why the stop rule is sound, and where it is not.*  A start position with
+   an intact record means the line from there is unchanged: same start, same
+   text, same width, so same end.  Stale records are the risk that sank the
+   =face-extra-vline-end= prototype.  Clearing a line's stamps removes every
+   record strictly inside it (=text-align--justify-clear= clears the line
+   properties over [beg, end)), so a record can survive only at a position
+   that was a line start and still is.  Known hole, shared with today's hash
+   skip: the hash covers text only, so a face change that widens a line
+   without changing its text (a =*bold*= opened on the previous line) is not
+   seen.  The debug validator below is the check.
+4. *Layout generation.*  A buffer-local integer folded into the stored hash,
+   bumped by =face-extra--invalidate-cache= (font, scale) and by the window
+   width change (=horizontal-layout--window-size-change=).  Today the hash
+   is stripped on font change but not on width change, which is safe only
+   because every walk recomputes line ends; the intact-line test needs the
+   width.  The multi-window and geometry-unsettled guards are unchanged:
+   records are in the buffer, so windows of different widths still share
+   them.
+5. *Redisplay-driven walks (8b).*  For a chunk refontified without a text
+   change, walk by records: at a line start with an intact record hop to
+   BOL+length with no layout and no restamp; fall back to one
+   =vertical-motion 1= and a restamp where there is no record or the hash
+   differs.  This is hashing and skipping per VISUAL line.  The pre-clear
+   moves from the whole range to the lines actually restamped.
+6. *Debug validator.*  =face-extra-chain-debug= (off by default): at every
+   hop and every stop, compute the end with =vertical-motion= as well,
+   compare, count hits and mismatches in a stats table, and message each
+   mismatch with the positions.  Part of 8a, not a later addition.
+7. *Later (8c).*  Compute a line's end from cached widths with the same
+   arithmetic as =face-extra--predict-wrap= and verify with one
+   =vertical-motion= at the stop line, so a cascade step costs no layout.
+   Not before 8a and 8b are measured.
+
+*As built (8a and 8b merged).*  Points 1, 2 and 5 above turned out to be one
+mechanism, and a simpler one: the walk keeps its structure (pre-clear the
+range, walk collecting lines, then apply), and the walk's per-line step asks
+the stored records for the line's end before it lays the line out.
+- =face-extra--line-end-from (lbeg chain-p)= replaces the bare
+  =vertical-motion 1= in =face-extra--dispatch-pass3=.  With a known line
+  start (a logical line start, a narrowed start, or the end of the line
+  before) it asks =face-extra--intact-line-end=, which asks every enabled
+  pass-3 property that registered the new =:intact-end= callback (all must
+  agree), and hops; otherwise one =vertical-motion=.  The cascade is
+  therefore the run of lines without an intact record: the edit line and
+  the lines whose boundaries moved.  The first intact line stops the
+  laying out, and the lines after it are hopped, not re-laid-out; they are
+  still restamped, because the pre-clear removed their stamps, but the
+  restamp is a hash hit with no measurement.  The pre-clear stays
+  whole-range: it is cheap (no layout) and it keeps the geometry the walk
+  sees natural.  The reflow therefore starts wherever the walk range starts
+  (the paragraph start) and hops to the edit line; no N-1 rule is needed.
+- Record, in =text-align=: =text-align--intact-end= (length at BOL and the
+  hash, as written by =text-align--stamp= and =text-align--apply=);
+  =text-align--line-hash= is the hash, now over: the line text plus the
+  first word after a wrapped line, the face at BOL, the =invisible= and
+  =display= runs (justify stamps excluded) and =face-extra--layout-gen=.
+  The same function backs the old hash-hit shortcut and
+  =text-align--store-final-natural=.
+- =face-extra--layout-gen= is bumped by =face-extra-bump-layout-gen=, which
+  =face-extra--invalidate-cache= (font, scale, and now a change of the
+  =body= face through =variable-spacing--body-face-refresh=) and
+  =horizontal-layout--window-size-change= call.
+- Validator and counters: =face-extra-chain-debug= (checks every hop with
+  =vertical-motion=), =face-extra--chain-hops=, =-layouts=, =-checks=,
+  =-mismatches=; reset with =face-extra-chain-stats-reset=.  Evaluate
+  =(list face-extra--chain-hops face-extra--chain-layouts)= to see how many
+  lines were hopped.
+- Known gaps, to be found with the validator: a display overlay that
+  changes wrapping without a buffer change (=org-cite-appear=,
+  =org-appear=) is seen only through =display=/=invisible= char-properties
+  at the time of the walk; a face change inside a line that alters widths
+  without altering text.
+*Chunks (revised).*
+- 8a+8b: as built above.  Batch tests: =fe-chain/*=, =hl/chain/*=.  Live:
+  =face-extra-chain-debug= on for a session, mismatches stay at zero; the
+  profile's =vertical-motion= under pass 3 drops, hops outnumber layouts
+  after the first display.
+- 8c: not started.  Measured state after 8a+8b (compiled profile, thesis
+  buffer, about 27,700 samples; layout was about 49% before): layout about
+  10% (=vertical-motion= folded into =face-extra--line-end-from= self time:
+  857 redisplay walk, 1497 reflow walk, 316 under reflow's =window-end=);
+  hash and hop tests about 0.4%; =face-extra--post-command= 38%, all of it
+  =text-align--post-command-reflow= (19% =jit-lock-function= forced by its
+  =(window-end win t)=, 15% the pass-3 walk, of which =text-align--stamp=
+  9%, mostly =window-text-pixel-size= on changed lines).  Candidates, in
+  order, each measured before the next:
+  1. *Predicted ends.*  A word-wrap ripple near the top of a paragraph
+     changes every line below it, so no record is intact and the stop rule
+     cannot stop early; only predicting each line's end from cached widths
+     (the arithmetic of =face-extra--predict-wrap=, verified by one
+     =vertical-motion= at the stop line) removes that layout cost.
+  2. *Unfontified measurement.*  =face-extra-char-pixel-width= should return
+     nil when the =fontified= property is nil: its cache key
+     =((face . char) . display)= is read before =window-text-pixel-size=
+     triggers fontification (so the key is wrong for unfontified text), and
+     the measurement itself triggers jit-lock and so pass-3 walks.
+  3. *=(window-end win t)=.*  It is used in the reflow's range cap,
+     =face-extra--window-scroll=, =face-extra--after-ensure= and
+     =horizontal-layout--window-size-change=.  Passing nil is NOT expected
+     to save the fontification: redisplay fontifies the same text moments
+     later (inferred, not measured), and nil can return a stale value.  The
+     possible gain is during fast typing, when redisplay is skipped while
+     input is pending but the forced layout still runs on every keystroke.
+     With hops the cap itself could go, but text past the window may be
+     unfontified, so that is a separate change.  A measurement, not a fix.
+  4. *Docstring.*  =text-align--post-command-reflow= claims cost
+     proportional to the cascade; correct it once 8c lands.
+  Passes 0-2 cost (about 18.8% of the same profile; they narrow to the
+  logical line on typing) is NOT part of 8c; it is recorded in AGENTS.md as
+  new work after this branch.
+
+*Not changed.*  Typing still never walks chunks ahead of the edit (step 7).
+Right-margin and justify-overflow bugs are separate.
+
 *** Implementation order
 
 1. Two-marker cache, after-change coherence, =face-extra-vline-invalidate=,
@@ -1229,6 +1411,13 @@ edited paragraph only; no whole-window flush after it.
    visibly off by a space before adding any correction.  Design and chunks
    4a–4d: see "Step 4 specifics" (design only, nothing implemented).
 5. Natural width for final lines.  Design: "Step 5 specifics".
+6. Typing gate between commands.  Design: "Step 6 specifics".  DONE.
+7. Typing must not process the chunks ahead.  Design: "Step 7 specifics".
+   DONE (committed =b2e87e9=).
+8. Reflow cost proportional to the cascade (8a/8b merged: the walk hops
+   over intact line records; 8c predicted line ends).  Design and what was
+   built: "Step 8 specifics".  8a/8b implemented, batch-tested, checked
+   live (layout share about 49% to about 10%); 8c not started.
 
 *** Ideas to investigate later (not planned work)
 

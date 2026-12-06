@@ -693,5 +693,92 @@ WRAP is the predicted wrap event."
     (should-not (get-text-property 13 text-align--line-prev-slack-prop))
     (should-not (get-text-property 7 text-align--line-natural-prop))))
 
+;;; Line records: hash and intact-end (step 8)
+
+(defun hl-test--chain-record (lbeg lend)
+  "Store a record for [LBEG, LEND) as `text-align--apply' and the stamp do."
+  (put-text-property lbeg (1+ lbeg) text-align--line-length-prop (- lend lbeg))
+  (put-text-property lbeg (1+ lbeg) text-align--line-hash-prop
+                     (text-align--line-hash lbeg lend)))
+
+(ert-deftest hl/chain/intact-record-gives-the-line-end ()
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff gg hh\n")
+    (hl-test--chain-record 1 10)
+    (should (= 10 (text-align--intact-end 1)))))
+
+(ert-deftest hl/chain/no-record-or-final-line-is-not-intact ()
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff gg hh\n")
+    (should-not (text-align--intact-end 1))
+    ;; A record that ends at a newline describes a final line: never trusted.
+    (hl-test--chain-record 1 25)
+    (should-not (text-align--intact-end 1))))
+
+(ert-deftest hl/chain/edit-in-the-line-breaks-the-record ()
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff gg hh\n")
+    (hl-test--chain-record 1 10)
+    (goto-char 4)
+    (insert "x")
+    (should-not (text-align--intact-end 1))))
+
+(ert-deftest hl/chain/edit-in-the-next-lines-first-word-breaks-it ()
+  ;; A shortened first word on the next line can flow up and move this
+  ;; line's end, so the hash covers it.
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff gg hh\n")
+    (hl-test--chain-record 1 10)
+    (goto-char 12)
+    (delete-char 1)
+    (should-not (text-align--intact-end 1)))
+  ;; Text after that word is not part of the record.
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff gg hh\n")
+    (hl-test--chain-record 1 10)
+    (goto-char 16)
+    (insert "zzz")
+    (should (= 10 (text-align--intact-end 1)))))
+
+(ert-deftest hl/chain/layout-generation-breaks-the-record ()
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff gg hh\n")
+    (hl-test--chain-record 1 10)
+    (face-extra-bump-layout-gen)
+    (should-not (text-align--intact-end 1))))
+
+(ert-deftest hl/chain/face-at-line-start-breaks-the-record ()
+  ;; A margin from a different face moves the wrap.
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff gg hh\n")
+    (put-text-property 1 2 'face 'body)
+    (hl-test--chain-record 1 10)
+    (put-text-property 1 2 'face 'org-quote)
+    (should-not (text-align--intact-end 1))))
+
+(ert-deftest hl/chain/invisible-and-display-runs-break-the-record ()
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff gg hh\n")
+    (hl-test--chain-record 1 10)
+    (put-text-property 4 6 'invisible t)
+    (should-not (text-align--intact-end 1))
+    (remove-text-properties 4 6 '(invisible nil))
+    (should (= 10 (text-align--intact-end 1)))
+    (put-text-property 4 6 'display "X")
+    (should-not (text-align--intact-end 1))))
+
+(ert-deftest hl/chain/our-own-justify-stamps-are-not-part-of-the-record ()
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff gg hh\n")
+    (hl-test--chain-record 1 10)
+    (put-text-property 3 4 'display '(space :width (7)))
+    (put-text-property 3 4 text-align--justify-prop t)
+    (should (= 10 (text-align--intact-end 1)))))
+
+(ert-deftest hl/chain/registered-for-pass-3 ()
+  (should (eq #'text-align--intact-end
+              (plist-get (gethash '(text-align . 3) face-extra--registry)
+                         :intact-end))))
+
 (provide 'test-horizontal-layout)
 ;;; test-horizontal-layout.el ends here

@@ -203,6 +203,9 @@ height leaves them stale unless we flush."
       (with-current-buffer buf
         (when (bound-and-true-p variable-spacing-mode)
           (variable-spacing-clear)
+          ;; A new `body' size moves line breaks: drop the stored line
+          ;; records and width caches, as for a scale change.
+          (face-extra--invalidate-cache)
           (font-lock-flush))))))
 
 ;;;; ----------------------------------------------------------------

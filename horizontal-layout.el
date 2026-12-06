@@ -1630,6 +1630,60 @@ When active:
     ;; Clear any lingering lend markers.
     (text-align--justify-clear (point-min) (point-max))))
 
+(defun text-align--line-hash (lbeg lend)
+  "Return the record hash of the visual line [LBEG, LEND).
+Stored at LBEG by `text-align--apply' and compared by `text-align--intact-end'
+and the hash-hit shortcut.  It covers what decides where the line wraps:
+the text of the line and, for a wrapped line, the first word after it (a
+shortened word there can flow up and move this line's end), the face at LBEG
+\(margins), the `invisible' and `display' runs in that range (our own
+justify stamps excluded: they are cleared before every walk and rewritten
+after it), and `face-extra--layout-gen' (font, scale, window width).  Known
+gap: a face change inside the line that alters widths without altering the
+text is not seen."
+  (let* ((hend (if (eq (char-after (1- lend)) ?\n)
+                   lend
+                 (save-excursion
+                   (goto-char lend)
+                   (skip-chars-forward "^ \t\n")
+                   (point))))
+         (sig nil)
+         (pos lbeg))
+    (while (< pos hend)
+      (when (invisible-p pos)
+        (push (cons 'i (- pos lbeg)) sig))
+      (setq pos (next-single-char-property-change pos 'invisible nil hend)))
+    (setq pos lbeg)
+    (while (< pos hend)
+      (let ((v (get-char-property pos 'display)))
+        (when (and v (not (get-text-property pos text-align--justify-prop)))
+          (push (cons 'd (cons (- pos lbeg) v)) sig)))
+      (setq pos (next-single-char-property-change pos 'display nil hend)))
+    (sxhash-equal
+     (list face-extra--layout-gen
+           (or (get-text-property lbeg 'font-lock-face)
+               (get-text-property lbeg 'face))
+           (buffer-substring-no-properties lbeg hend)
+           sig))))
+
+(defun text-align--intact-end (lbeg)
+  "Return the end of the visual line at LBEG if its stored record is intact.
+The `:intact-end' callback of `text-align'.  LBEG must be a known visual
+line start.  The record is the line length stored by `text-align--stamp'
+and the hash stored by `text-align--apply'; it is intact when the hash
+still matches (`text-align--line-hash'), i.e. nothing that decides where
+the line wraps has changed, so the line wraps where it did.  Returns nil
+for a line without a record (never stamped, a paragraph-final line, a
+record cleared by `text-align--justify-clear')."
+  (let ((len  (get-text-property lbeg text-align--line-length-prop))
+        (hash (get-text-property lbeg text-align--line-hash-prop)))
+    (when (and (integerp len) (> len 0) hash)
+      (let ((lend (+ lbeg len)))
+        (and (<= lend (point-max))
+             (not (eq (char-after (1- lend)) ?\n))
+             (eq hash (text-align--line-hash lbeg lend))
+             lend)))))
+
 (defun text-align--store-final-natural (lbeg lend)
   "Store the natural width of the paragraph-final line [LBEG, LEND).
 A final line is never stamped for justify, but its width lets
@@ -1645,7 +1699,7 @@ nothing.  Must run inside `with-silent-modifications'."
   (let ((win (get-buffer-window (current-buffer)))
         (tend (1- lend)))
     (when (and win (> tend lbeg))
-      (let ((hash (sxhash-equal (buffer-substring-no-properties lbeg lend))))
+      (let ((hash (text-align--line-hash lbeg lend)))
         (unless (and (eq hash (get-text-property lbeg text-align--line-hash-prop))
                      (get-text-property lbeg text-align--line-natural-prop)
                      (not (get-text-property lbeg
@@ -1724,8 +1778,7 @@ Mode guard enforced by dispatcher via :mode \\='text-align-mode."
                  ;;
                  ;; No short-circuit: every non-final line is always visited so
                  ;; re-stamps are applied even on lines below an overflow.
-                 (let* ((hash           (sxhash-equal
-                                         (buffer-substring-no-properties lbeg lend)))
+                 (let* ((hash           (text-align--line-hash lbeg lend))
                         (cached-hash    (get-text-property lbeg text-align--line-hash-prop))
                         (cached-natural (get-text-property lbeg text-align--line-natural-prop)))
                    (when text-align--debug-delete
@@ -2373,8 +2426,10 @@ handles stale stamp removal atomically before re-stamping."
               (let ((avail (window-body-width win t)))
                 (when (not (equal avail horizontal-layout--last-avail))
                   (setq horizontal-layout--last-avail avail)
-                  ;; New width → new wrapping; the cached line is stale.
+                  ;; New width → new wrapping; the cached line and every
+                  ;; stored line record are stale.
                   (face-extra-vline-invalidate 'resize)
+                  (face-extra-bump-layout-gen)
                   (face-extra--schedule-pass3-flush
                    buf
                    (window-start win)
@@ -2470,6 +2525,7 @@ two calls are redundant but cheap and make the intent explicit."
   :before-pass3-walk #'text-align--pre-clear-stamps
   :pre-change        #'text-align--pre-change
   :post-change       #'text-align--post-change
+  :intact-end        #'text-align--intact-end
   :apply             #'text-align--apply
   :clear             #'text-align--clear-marker)
 
