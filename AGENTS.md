@@ -580,6 +580,55 @@ Distinguish from the "initial open" bug below by checking whether the
 affected paragraph had stamps before the edit and lost them, vs never
 receiving stamps at all.  Needs reproduction steps before diagnosis.
 
+**Repeated pass-3 cycles on one line after an underflow; a stale natural width is stored** (OBSERVED, UNFIXED, ⚑ IMPORTANT — part of the "wasted pass-3 work"):
+Labels: *measured* = from a live trace; *inferred* = reasoning, not
+instrumented.
+
+*Measured* (live, commit `bf4581d`, an `org-quote` paragraph, evil
+backspace, `face-extra-debug-setup` on): the delete predicts
+`wrap=underflow` correctly (`natural=702 avail=728 nw=26 sp=5`,
+`char-px=7`; the line really did grow, `[15850,15944)` →
+`[15850,15947)`).  Then, between `jd del-pre: UNDERFLOW` and
+`jd reflow: start=...`, the SAME single line `[15850,15947)` goes through
+`pre-clear` → `apply` → `stamp` TEN times with identical numbers:
+- first: `hash=miss cached-natural=695.0`, stamp `text-px=728 zone=728
+  slack=0` (a freshly cleared line measures exactly the zone);
+- the other nine: `hash=HIT cached-natural=728.0 pre-nat=728.0`, no
+  measurement, same result;
+- the reflow walk then stamps it once more (HIT).
+Result: the line ends with a stored natural width of 728 (= zone), and
+every later HIT reuses it.  Ten apply cycles ran where one was needed.
+The `[9 times]` lines in the earlier restamp trace are the same shape.
+
+*Inferred, not confirmed*: a freshly cleared line cannot measure exactly
+the zone; the measurement saw justify stamps.  This is the same family as
+the bug fixed in `989add6` (`text-align--post-command-delete-restamp`):
+measuring an unfontified line inside `window-text-pixel-size` makes
+redisplay fontify it, which runs the pass-3 walk INSIDE the measurement;
+the inner walk stamps the line and the outer measurement reads the stamped
+width and stores it as natural.  Re-entry is also the leading candidate for
+the ten repeats (each fontification re-runs the walk over the edit line,
+which pre-clears and restamps again).  The true natural width is probably
+about 726 (702 − 7 for the deleted space + 26 for the word that flowed up
++ 5 for the space after it), i.e. the stored value is probably 2 px high.
+That estimate is arithmetic on the logged numbers, not a measurement.
+
+Not caused by step 4a–4b (the numbers are in net units there: 728 =
+764 − 36), and the 4a–4b trace is consistent; it is recorded here because
+the measurement-while-stamped pattern keeps coming back through new paths.
+
+Fix directions (not tried): (1) on the reflow path call
+`jit-lock-fontify-now` over the region before any measurement, as
+`989add6` does for the restamp path; (2) guard `text-align--stamp` against
+re-entry (a buffer-local flag so a nested walk skips lines being
+measured); (3) never store a natural width from a measurement taken while
+the line's `text-align--line-justified-prop` is present.  Reproduce: a
+justified paragraph, `face-extra-debug-setup`, backspace in a word so the
+next line's first word flows up, and look for repeated
+`pre-clear`/`apply`/`stamp` triples on one line.  Related: the earlier
+observation that pass-3 `pre-clear`/`apply` also runs on lines of OTHER
+paragraphs during typing.
+
 **Footnote definition gap collapses when org-cite-appear expands a citation** (UNFIXED):
 When `org-cite-appear-mode` is active and the cursor moves into a footnote
 definition that contains a citation, `org-cite-appear` re-renders the citation

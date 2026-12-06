@@ -228,6 +228,17 @@ Optional:
               NOT use `face-extra-vline-beg' or `face-extra-vline-next-beg'
               here to find the edited line: the cache is dropped on any
               deletion.
+  :reserve    Function called with (FACE KIND) for each face at a line's
+              first character; declares the horizontal space this property
+              reserves on that line.  KIND is `first' (the line starts a
+              logical line, `line-prefix' applies) or `continuation'
+              (`wrap-prefix' applies).  Return nil if FACE has no
+              reservation, else a cons (LEFT . RIGHT): the widths, in the
+              `:width' units the property stamps (a number is N in
+              `(space :width N)'), of the space before and after the text;
+              either may be nil.  Valid for any pass; give it to ONE
+              registration per property (the values of all registrations
+              are summed).  See `face-extra-line-reserve'.
 
 Properties are registered at load time, once globally, and remain in
 the registry permanently.  Buffer-local lifecycle is managed via
@@ -239,7 +250,8 @@ the registry permanently.  Buffer-local lifecycle is managed via
         (clear-fn     (plist-get plist :clear))
         (before-pass3-walk (plist-get plist :before-pass3-walk))
         (pre-change        (plist-get plist :pre-change))
-        (post-change       (plist-get plist :post-change)))
+        (post-change       (plist-get plist :post-change))
+        (reserve           (plist-get plist :reserve)))
     (unless (memql pass '(0 1 2 3))
       (error "face-extra-define-property: :pass must be 0, 1, 2, or 3 (got %S)" pass))
     (when (plist-member plist :before-keystroke)
@@ -252,6 +264,8 @@ the registry permanently.  Buffer-local lifecycle is managed via
       (error "face-extra-define-property: :mode is required"))
     (unless (functionp apply-fn)
       (error "face-extra-define-property: :apply must be a function"))
+    (when (and reserve (not (functionp reserve)))
+      (error "face-extra-define-property: :reserve must be a function"))
     (when (and after (= pass 0))
       (error "face-extra-define-property: :after is not valid for pass 0"))
     (let ((ref-key (cons property pass)))
@@ -260,7 +274,8 @@ the registry permanently.  Buffer-local lifecycle is managed via
       (puthash ref-key
                (list :pass pass :mode mode :after after :apply apply-fn
                      :clear clear-fn :before-pass3-walk before-pass3-walk
-                     :pre-change pre-change :post-change post-change)
+                     :pre-change pre-change :post-change post-change
+                     :reserve reserve)
                face-extra--registry)
       (when (> pass 0)
         (face-extra--sort-pass pass))
@@ -717,6 +732,50 @@ The range may start at a visual line start: the line prefix is not counted
               (setq ok nil))))
         (setq pos (1+ pos)))
       (and ok any sum))))
+
+;;;; Reservations (ARCHITECTURE.org §2.5a, step 4)
+
+(defun face-extra-space-unit-px (&optional frame)
+  "Return the pixel width of one `:width' unit of a `space' display spec.
+An integer N in `(space :width N)' (or in a `line-prefix' space) renders
+N times this value.  Measured (ARCHITECTURE.org, \"Step 4 specifics\"): it
+is the frame's column width, `frame-char-width' of FRAME (default: the
+selected frame), whatever the face at the position and the text scale.
+This is the single place to change if margins ever follow either."
+  (frame-char-width frame))
+
+(defun face-extra--face-symbols-at (pos)
+  "Return the face symbols at POS (`font-lock-face', else `face'), or nil."
+  (let ((f (or (get-text-property pos 'font-lock-face)
+               (get-text-property pos 'face))))
+    (cond ((null f) nil)
+          ((symbolp f) (list f))
+          ((listp f) (cl-remove-if-not #'symbolp f)))))
+
+(defun face-extra-line-reserve (pos kind)
+  "Return (LEFT-PX . RIGHT-PX): horizontal space reserved on a line at POS.
+POS is the line's first character and KIND is `first' or `continuation'.
+Sums, in pixels, the `:reserve' declarations of every registered property
+whose `:mode' is on in this buffer.  For each property the callback is
+tried on each face at POS in turn and the first non-nil answer counts, so
+a multi-face position such as (org-link-id org-quote) finds the value on
+the face that has one.  Both numbers are integers, 0 when nothing is
+reserved."
+  (let ((faces (face-extra--face-symbols-at pos))
+        (left 0) (right 0))
+    (when faces
+      (maphash
+       (lambda (_key entry)
+         (let ((fn   (plist-get entry :reserve))
+               (mode (plist-get entry :mode)))
+           (when (and fn mode (boundp mode) (symbol-value mode))
+             (let ((r (cl-some (lambda (fa) (funcall fn fa kind)) faces)))
+               (when r
+                 (setq left  (+ left  (or (car r) 0))
+                       right (+ right (or (cdr r) 0))))))))
+       face-extra--registry))
+    (let ((unit (face-extra-space-unit-px)))
+      (cons (round (* unit left)) (round (* unit right))))))
 
 (defun face-extra--invalidate-all-caches ()
   "Clear the per-face cache in every live buffer."
@@ -1653,10 +1712,12 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
 
 (defconst face-extra-line-natural-prop 'face-extra--line-natural
   "BOL text property: natural width in pixels of this visual line.
-Interim units (until `:reserve', step 3d): the width `window-text-pixel-size'
-reports for the line, including its prefix, any right-margin after-string
-and the trailing break space.  Kept current by `face-extra--post-command'
-after each single-character edit; rewritten by the stamp.")
+The text only, including the trailing break space: what
+`window-text-pixel-size' reports for the line minus the line's
+reservations (`face-extra-line-reserve': margin, hanging indent, right
+margin).  Compare it with the context's `avail', which is net of the same
+reservations.  Kept current by `face-extra--post-command' after each
+single-character edit; rewritten by the stamp.")
 
 (defconst face-extra-line-next-word-prop 'face-extra--line-next-word
   "BOL text property: pixel width of the first word of the NEXT visual line.
@@ -1685,8 +1746,12 @@ that fills them (ARCHITECTURE.org §2.5a)."
   (edit-px-bound nil)    ; conservative width for a typed key not yet cached
   (start-beg nil)   ; BOL where re-work must start; `beg', or `prev-beg' when
                     ; the edit position lies before `beg'
-  (avail nil)       ; capacity of the line in pixels (interim: window body)
-  (natural nil)     ; stored natural width of the line, nil if never stamped
+  (left nil)        ; pixels reserved before the text (margin, hanging indent)
+  (right nil)       ; pixels reserved after the text (right margin)
+  (avail nil)       ; capacity of the line in pixels: window body width
+                    ; minus `left' and `right'; nil if no window
+  (natural nil)     ; stored natural width of the line (text only, with its
+                    ; trailing break space), nil if never stamped
   (next-word nil)   ; stored width of the next line's first word, or nil
   (break-px nil)    ; width of the break space ending the line (deletion)
   (first-word nil)  ; width of this line's first word (characters only),
@@ -1757,6 +1822,8 @@ so non-typing commands cost the post hook one variable test.")
         (face-extra-line-edit-px ctx)   nil
         (face-extra-line-start-beg ctx) beg
         (face-extra-line-edit-px-bound ctx) nil
+        (face-extra-line-left ctx)      nil
+        (face-extra-line-right ctx)     nil
         (face-extra-line-avail ctx)     nil
         (face-extra-line-natural ctx)   nil
         (face-extra-line-next-word ctx) nil
@@ -1782,9 +1849,10 @@ so non-typing commands cost the post hook one variable test.")
 
 (defun face-extra--fill-line-metrics (ctx)
   "Fill CTX's width slots for the current command (pre-change phase).
-Sets `avail' (window body width in pixels; interim units, see
-`face-extra-line-natural-prop'), `natural' and `next-word' (the stored
-BOL properties), and for a single-character edit its pixel width:
+Sets `left' and `right' (the line's reservations, see
+`face-extra-line-reserve'), `avail' (window body width in pixels minus
+those), `natural' and `next-word' (the stored BOL properties), and for a
+single-character edit its pixel width:
 - deletion: `edit-px' is the width of the character about to go, measured
   without its line prefix if not cached, and `break-px' the width of the
   space that ends the line;
@@ -1794,9 +1862,15 @@ BOL properties), and for a single-character edit its pixel width:
   be measured."
   (let* ((win  (get-buffer-window (current-buffer)))
          (beg  (face-extra-line-beg ctx))
-         (next (face-extra-line-next-beg ctx)))
-    (setf (face-extra-line-avail ctx)
-          (and win (window-body-width win t))
+         (next (face-extra-line-next-beg ctx))
+         (res  (and win (face-extra-line-reserve
+                         beg (face-extra-line-kind ctx)))))
+    (setf (face-extra-line-left ctx)
+          (car res)
+          (face-extra-line-right ctx)
+          (cdr res)
+          (face-extra-line-avail ctx)
+          (and res (- (window-body-width win t) (car res) (cdr res)))
           (face-extra-line-natural ctx)
           (get-text-property beg face-extra-line-natural-prop)
           (face-extra-line-next-word ctx)
@@ -2347,6 +2421,70 @@ the one containing the preceding line.  Buffer-local."
 (advice-add 'font-lock-ensure :after #'face-extra--after-ensure)
 (add-hook 'window-scroll-functions #'face-extra--window-scroll)
 (add-hook 'window-selection-change-functions #'face-extra--window-selected)
+
+
+;;;; ================================================================
+;;;; TEMPORARY — live-test helpers (delete when the line-context work is done)
+;;;; ================================================================
+;;
+;; Interactive commands for the live test routine, so it does not depend on
+;; `M-:' history.  They change no behaviour unless run.  Remove this section
+;; once the debug traces (`text-align--debug-delete', the vline validator)
+;; are retired.
+
+(defun face-extra-debug-setup ()
+  "TEMPORARY: switch on the live-test debug traces in this buffer.
+Sets `face-extra-vline-debug' and `text-align--debug-delete', zeroes the
+visual-line counters, and echoes the resulting state.  Read the counters
+with (message \"%S\" face-extra--vline-stats)."
+  (interactive)
+  (setq face-extra-vline-debug t)
+  (when (boundp 'text-align--debug-delete)
+    (set 'text-align--debug-delete t))
+  (face-extra-vline-stats-reset)
+  (message "jd setup: vline-debug=%s debug-delete=%s text-align-mode=%s fboundp-warm=%s"
+           face-extra-vline-debug
+           (and (boundp 'text-align--debug-delete)
+                (symbol-value 'text-align--debug-delete))
+           (bound-and-true-p text-align-mode)
+           (fboundp 'text-align-debug-warm-paragraph)))
+
+(defun face-extra-debug-mark (label)
+  "TEMPORARY: put a \"=== LABEL (pt=N)\" separator line in *Messages*."
+  (interactive "sLabel: ")
+  (message "=== %s (pt=%d)" label (point)))
+
+(defun face-extra-debug-unit-check ()
+  "TEMPORARY: measure what `(space :width 4)' is worth for three faces.
+Displays a scratch buffer in the selected window with this buffer's
+`face-remapping-alist', compares `ab' with and without a `line-prefix' of
+`(space :width 4)' for `default', `body' and `org-quote', and echoes
+`unit-check2 fcw=... ((FACE :ab W :prefix-px PX) ...)'.  The window and
+buffer are restored.  Result so far: PX is 36 for all three faces at any
+text scale, i.e. one unit is `frame-char-width'."
+  (interactive)
+  (let* ((fra face-remapping-alist)
+         (win (selected-window))
+         (buf (get-buffer-create " *unit*"))
+         (res nil))
+    (save-window-excursion
+      (set-window-buffer win buf)
+      (with-current-buffer buf
+        (setq-local face-remapping-alist fra)
+        (dolist (face '(default body org-quote))
+          (erase-buffer)
+          (insert (propertize "ab" 'face face))
+          (let ((w0 (car (window-text-pixel-size win 1 3 2000))))
+            (erase-buffer)
+            (insert (propertize "ab" 'face face
+                                'line-prefix '(space :width 4)))
+            (push (list face :ab w0
+                        :prefix-px (- (car (window-text-pixel-size
+                                            win 1 3 2000))
+                                      w0))
+                  res)))))
+    (kill-buffer buf)
+    (message "unit-check2 fcw=%s %S" (frame-char-width) (nreverse res))))
 
 
 (provide 'face-extra)

@@ -1161,6 +1161,107 @@ and increments the symbol CALLS; a window is faked."
       (kill-buffer other))))
 
 ;;; -----------------------------------------------------------------------
+;;; Reservations (step 4a)
+;;; -----------------------------------------------------------------------
+
+(defvar fe-test-res-mode nil "Mode variable guarding the test reservations.")
+
+(defmacro fe-test--with-reserves (providers &rest body)
+  "Run BODY in a temp buffer with PROVIDERS registered as reservations.
+PROVIDERS is a list of (NAME . FN), FN as for `:reserve'.  One pixel per
+`:width' unit is 9, as measured live.  `fe-test-res-mode' is on."
+  (declare (indent 1))
+  `(with-temp-buffer
+     (let ((face-extra--registry (copy-hash-table face-extra--registry))
+           (fe-test-res-mode t))
+       (dolist (p ,providers)
+         (puthash (cons (car p) 2)
+                  (list :pass 2 :mode 'fe-test-res-mode :apply #'ignore
+                        :reserve (cdr p))
+                  face-extra--registry))
+       (cl-letf (((symbol-function 'face-extra-space-unit-px)
+                  (lambda (&rest _) 9)))
+         ,@body))))
+
+(defun fe-test--res-left (face _kind) (and (eq face 'fe-res-face) '(4)))
+(defun fe-test--res-right (face _kind) (and (eq face 'fe-res-face) '(nil . 2)))
+(defun fe-test--res-hang (face kind)
+  (and (eq face 'fe-res-face) (eq kind 'continuation) '(3)))
+
+(ert-deftest fe-reserve/define-property-rejects-non-function ()
+  (let ((face-extra--registry   (copy-hash-table face-extra--registry))
+        (face-extra--pass-order (copy-hash-table face-extra--pass-order)))
+    (should-error (face-extra-define-property 'fe-test-res
+                    :pass 2 :mode 'fe-test-res-mode :apply #'ignore
+                    :reserve 'not-a-function-at-all-1))
+    (face-extra-define-property 'fe-test-res
+      :pass 2 :mode 'fe-test-res-mode :apply #'ignore
+      :reserve #'fe-test--res-left)
+    (should (eq #'fe-test--res-left
+                (plist-get (gethash '(fe-test-res . 2) face-extra--registry)
+                           :reserve)))))
+
+(ert-deftest fe-reserve/sums-all-providers-in-pixels ()
+  (fe-test--with-reserves '((a . fe-test--res-left) (b . fe-test--res-right)
+                            (c . fe-test--res-hang))
+    (insert (propertize "text" 'face 'fe-res-face))
+    ;; 4 units left, 2 right: 36 and 18 px.  The hang is continuation only.
+    (should (equal '(36 . 18) (face-extra-line-reserve 1 'first)))
+    (should (equal '(63 . 18) (face-extra-line-reserve 1 'continuation)))))
+
+(ert-deftest fe-reserve/mode-off-and-no-face-reserve-nothing ()
+  (fe-test--with-reserves '((a . fe-test--res-left))
+    (insert (propertize "text" 'face 'fe-res-face) "plain")
+    (should (equal '(0 . 0) (face-extra-line-reserve 5 'first))) ; no face
+    (let ((fe-test-res-mode nil))
+      (should (equal '(0 . 0) (face-extra-line-reserve 1 'first))))
+    (should (equal '(36 . 0) (face-extra-line-reserve 1 'first)))))
+
+(ert-deftest fe-reserve/finds-the-value-on-any-face-at-the-position ()
+  ;; (org-link-id org-quote): the first face has nothing, the second does.
+  (fe-test--with-reserves '((a . fe-test--res-left))
+    (insert (propertize "text" 'face '(fe-other-face fe-res-face)))
+    (should (equal '(36 . 0) (face-extra-line-reserve 1 'first)))
+    (put-text-property 1 5 'face nil)
+    (put-text-property 1 5 'font-lock-face '(fe-other-face fe-res-face))
+    (should (equal '(36 . 0) (face-extra-line-reserve 1 'first)))))
+
+(ert-deftest fe-reserve/unit-is-the-frame-column-width ()
+  (should (= (frame-char-width) (face-extra-space-unit-px))))
+
+(ert-deftest fe-reserve/context-avail-is-net-of-the-reservation ()
+  (fe-test--with-reserves '((a . fe-test--res-left) (b . fe-test--res-right)
+                            (c . fe-test--res-hang))
+    (insert (propertize "aa bb cc dd ee" 'face 'fe-res-face))
+    (let ((ctx (face-extra--make-line))
+          (this-command 'ignore))
+      (cl-letf (((symbol-function 'get-buffer-window)
+                 (lambda (&rest _) 'fake-win))
+                ((symbol-function 'window-body-width)
+                 (lambda (&rest _) 800)))
+        ;; A first line: left 36, right 18.
+        (face-extra--fill-line-context ctx 1 8)
+        (should (eq 'first (face-extra-line-kind ctx)))
+        (should (= 36 (face-extra-line-left ctx)))
+        (should (= 18 (face-extra-line-right ctx)))
+        (should (= (- 800 36 18) (face-extra-line-avail ctx)))
+        ;; A continuation line adds the hang (27 px) on the left.
+        (face-extra--fill-line-context ctx 4 8)
+        (should (eq 'continuation (face-extra-line-kind ctx)))
+        (should (= 63 (face-extra-line-left ctx)))
+        (should (= (- 800 63 18) (face-extra-line-avail ctx)))))))
+
+(ert-deftest fe-reserve/context-without-a-window-has-no-avail ()
+  (fe-test--with-reserves '((a . fe-test--res-left))
+    (insert (propertize "aa bb cc" 'face 'fe-res-face))
+    (let ((ctx (face-extra--make-line))
+          (this-command 'ignore))
+      (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) nil)))
+        (face-extra--fill-line-context ctx 1 5))
+      (should-not (face-extra-line-avail ctx))
+      (should-not (face-extra-line-left ctx)))))
+
+;;; -----------------------------------------------------------------------
 ;;; Run
 ;;; -----------------------------------------------------------------------
 

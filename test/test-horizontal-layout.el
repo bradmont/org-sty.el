@@ -319,5 +319,124 @@ invisible), so block-start-p returns nil and line-prefix is applied normally."
     (should (null (cl-some (lambda (ov) (overlay-get ov horizontal-layout--prop))
                            (overlays-at 2))))))
 
+;;; -----------------------------------------------------------------------
+;;; Reservations and the justify stamp (step 4a/4b)
+;;; -----------------------------------------------------------------------
+
+(ert-deftest hl/reserve/callbacks-declare-what-the-apply-functions-stamp ()
+  (hl-test--with-buffer
+    (face-extra-add-relative 'fe-hl-test-face 'horizontal-layout-margin-left 4)
+    (face-extra-add-relative 'fe-hl-test-face 'horizontal-layout-margin-right 2)
+    (face-extra-add-relative 'fe-hl-test-face 'horizontal-layout-hanging-wrap 3)
+    (should (equal '(4)     (horizontal-layout--reserve-margin-left
+                             'fe-hl-test-face 'first)))
+    (should (equal '(4)     (horizontal-layout--reserve-margin-left
+                             'fe-hl-test-face 'continuation)))
+    (should (equal '(nil . 2) (horizontal-layout--reserve-margin-right
+                               'fe-hl-test-face 'first)))
+    (should-not (horizontal-layout--reserve-hanging-wrap
+                 'fe-hl-test-face 'first))
+    (should (equal '(3) (horizontal-layout--reserve-hanging-wrap
+                         'fe-hl-test-face 'continuation)))
+    ;; A face with nothing, or explicitly suppressed (0), reserves nothing.
+    (should-not (horizontal-layout--reserve-margin-left 'fe-hl-none 'first))
+    (face-extra-add-relative 'fe-hl-test-face 'horizontal-layout-margin-left 0)
+    (should-not (horizontal-layout--reserve-margin-left
+                 'fe-hl-test-face 'first))))
+
+(ert-deftest hl/reserve/registered-on-pass-2-only ()
+  (dolist (prop '(horizontal-layout-margin-left horizontal-layout-margin-right
+                  horizontal-layout-hanging-wrap))
+    (should (functionp (plist-get (gethash (cons prop 2) face-extra--registry)
+                                  :reserve))))
+  ;; The pass-3 registration of margin-right must not count twice.
+  (should-not (plist-get (gethash '(horizontal-layout-margin-right . 3)
+                                  face-extra--registry)
+                         :reserve)))
+
+(defun hl-test--stamp-justify (reserve measured)
+  "Stamp a justify line with RESERVE (LEFT . RIGHT) px; return the results.
+The measurement returns MEASURED px, the body is 800 px, a space is 5 px.
+Result: (NATURAL PREV-SLACK EXTRA RESERVE-ARGS) where EXTRA is the total
+width added to the interword spaces."
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff")
+    (let ((args nil))
+      (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'fake-win))
+                ((symbol-function 'window-body-width) (lambda (&rest _) 800))
+                ((symbol-function 'window-text-pixel-size)
+                 (lambda (&rest _) (list measured 20)))
+                ((symbol-function 'text-align--natural-space-px)
+                 (lambda (&rest _) 5))
+                ((symbol-function 'face-extra-word-pixel-width)
+                 (lambda (&rest _) 20))
+                ((symbol-function 'face-extra-line-reserve)
+                 (lambda (&rest a) (setq args a) reserve)))
+        ;; Line [1,13) = "aa bb cc dd ", the visual line before "ee ff".
+        (text-align--stamp 1 13 'justify))
+      (let ((extra 0))
+        (dolist (sp '(3 6 9))
+          (let ((d (get-text-property sp 'display)))
+            (when d
+              (cl-incf extra (- (car (plist-get (cdr d) :width)) 5)))))
+        (list (get-text-property 1 text-align--line-natural-prop)
+              (get-text-property 13 text-align--line-prev-slack-prop)
+              extra args)))))
+
+(ert-deftest hl/stamp-justify/natural-is-text-only ()
+  ;; Measured 700 px of which 54 are reservation: natural 646, and the zone
+  ;; is 800 - 54, so the slack is 100 either way.
+  (let ((r (hl-test--stamp-justify '(36 . 18) 700)))
+    (should (= 646 (nth 0 r)))
+    (should (= 100 (nth 1 r)))
+    (should (= 100 (nth 2 r)))
+    (should (equal '(1 first) (nth 3 r)))))
+
+(ert-deftest hl/stamp-justify/slack-is-unchanged-by-the-reservation ()
+  ;; The same line with no reservation: natural is the whole measurement,
+  ;; and the slack and the distributed width are identical.
+  (let ((with (hl-test--stamp-justify '(36 . 18) 700))
+        (none (hl-test--stamp-justify '(0 . 0) 700)))
+    (should (= 700 (nth 0 none)))
+    (should (= (nth 1 with) (nth 1 none)))
+    (should (= (nth 2 with) (nth 2 none)))))
+
+(ert-deftest hl/stamp-justify/precomputed-natural-is-used-as-stored ()
+  ;; A hash hit passes the stored (net) natural; it must not have the
+  ;; reservation taken off a second time.
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff")
+    (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'fake-win))
+              ((symbol-function 'window-body-width) (lambda (&rest _) 800))
+              ((symbol-function 'window-text-pixel-size)
+               (lambda (&rest _) (error "must not measure")))
+              ((symbol-function 'text-align--natural-space-px)
+               (lambda (&rest _) 5))
+              ((symbol-function 'face-extra-word-pixel-width)
+               (lambda (&rest _) 20))
+              ((symbol-function 'face-extra-line-reserve)
+               (lambda (&rest _) '(36 . 18))))
+      (text-align--stamp 1 13 'justify 646.0))
+    (should (= 646 (get-text-property 1 text-align--line-natural-prop)))
+    (should (= 100 (get-text-property 13 text-align--line-prev-slack-prop)))))
+
+(ert-deftest hl/stamp-justify/continuation-line-asks-for-continuation ()
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff")
+    (let ((kind nil))
+      (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'fake-win))
+                ((symbol-function 'window-body-width) (lambda (&rest _) 800))
+                ((symbol-function 'window-text-pixel-size)
+                 (lambda (&rest _) (list 700 20)))
+                ((symbol-function 'text-align--natural-space-px)
+                 (lambda (&rest _) 5))
+                ((symbol-function 'face-extra-word-pixel-width)
+                 (lambda (&rest _) 20))
+                ((symbol-function 'face-extra-line-reserve)
+                 (lambda (_pos k) (setq kind k) '(0 . 0))))
+        ;; Mid logical line: [7,16) is a continuation visual line.
+        (text-align--stamp 7 16 'justify))
+      (should (eq 'continuation kind)))))
+
 (provide 'test-horizontal-layout)
 ;;; test-horizontal-layout.el ends here

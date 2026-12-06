@@ -719,22 +719,49 @@ owns pass 3 (right-margin expansion).  Both are managed here."
 ;;;; Section 5 — face-extra registration (load time)
 ;;;; ================================================================
 
+;; `:reserve' callbacks (see `face-extra-define-property' and
+;; `face-extra-line-reserve').  Each returns the number the property stamps,
+;; in `:width' units, or nil.  They resolve the value exactly as the apply
+;; functions do, so the declared reservation is what is rendered.  Only the
+;; pass-2 registration of each property carries `:reserve' (values of all
+;; registrations are summed).
+
+(defun horizontal-layout--reserve-margin-left (face _kind)
+  "Return (LEFT . nil) for FACE's left margin, or nil.  Both line kinds."
+  (let ((n (face-extra--resolve-property face 'horizontal-layout-margin-left)))
+    (and (numberp n) (> n 0) (cons n nil))))
+
+(defun horizontal-layout--reserve-margin-right (face _kind)
+  "Return (nil . RIGHT) for FACE's right margin, or nil.  Both line kinds."
+  (let ((n (face-extra--resolve-property face 'horizontal-layout-margin-right)))
+    (and (numberp n) (> n 0) (cons nil n))))
+
+(defun horizontal-layout--reserve-hanging-wrap (face kind)
+  "Return (HANG . nil) for FACE's hanging indent on `continuation' lines."
+  (and (eq kind 'continuation)
+       (let ((n (face-extra--resolve-property
+                 face 'horizontal-layout-hanging-wrap)))
+         (and (numberp n) (> n 0) (cons n nil)))))
+
 (face-extra-define-property 'horizontal-layout-margin-left
   :pass 2 :mode 'horizontal-layout-mode :after nil
   :apply #'horizontal-layout--apply-margin-left
-  :clear #'horizontal-layout--clear-margin-left)
+  :clear #'horizontal-layout--clear-margin-left
+  :reserve #'horizontal-layout--reserve-margin-left)
 
 (face-extra-define-property 'horizontal-layout-margin-right
   :pass 2 :mode 'horizontal-layout-mode
   :after '(horizontal-layout-margin-left)
   :apply #'horizontal-layout--apply-margin-right-pass2
-  :clear #'horizontal-layout--clear-margin-right)
+  :clear #'horizontal-layout--clear-margin-right
+  :reserve #'horizontal-layout--reserve-margin-right)
 
 (face-extra-define-property 'horizontal-layout-hanging-wrap
   :pass 2 :mode 'horizontal-layout-mode
   :after '(horizontal-layout-margin-left)
   :apply #'horizontal-layout--apply-hanging-wrap
-  :clear #'horizontal-layout--clear-hanging-wrap)
+  :clear #'horizontal-layout--clear-hanging-wrap
+  :reserve #'horizontal-layout--reserve-hanging-wrap)
 
 (face-extra-define-property 'horizontal-layout-margin-right
   :pass 3 :mode 'horizontal-layout-mode :after nil
@@ -1075,7 +1102,12 @@ each carries a unique offset computed for that specific visual line.
 
 Preserves the `:height' component written by pass 1 so vertical rhythm
 is not disturbed.  Any prior alignment stamp not overwritten by pass 1
-is explicitly neutralised before measuring to keep measurements clean."
+is explicitly neutralised before measuring to keep measurements clean.
+
+For justify, the width stored as the line's natural width (and the zone
+slack is taken from) is the text only: the measurement minus the line's
+reservations from `face-extra-line-reserve'.  PRECOMPUTED-NATURAL-PX, when
+given, is such a stored value and is used as is."
   ;; Paragraph-final guard — bail out before any measurement.
   ;; For justify, the last line of a paragraph has \n immediately before
   ;; lend; stretching it would look wrong.  Returning early skips the
@@ -1108,32 +1140,36 @@ is explicitly neutralised before measuring to keep measurements clean."
                                                  fa 'horizontal-layout-margin-right))
                                               faces)
                                      0)))
-             ;; Zone width for alignment/justification.
-             ;; center, right: zone = avail - left - right; alignment offset
-             ;;   computed relative to this zone.
-             ;; justify: zone = avail.
-             ;;   Reason: step 1 of --apply-margin-right-pass3 restores
-             ;;   line-prefix/wrap-prefix at lbeg to left-only, AND step 2
-             ;;   stamps the after-string (for justify only — see comment
-             ;;   there).  So window-text-pixel-size measures:
-             ;;     text-px = left_visual_px + body + right_visual_px
-             ;;   All three terms are in the same face-character-width units
-             ;;   (org-quote font), unlike frame-char-width which would give
-             ;;   a different pixel value.
-             ;;     slack = avail - text-px = underfill only          ✓
-             ;;   Using zone = avail - right-px (frame-char-width based)
-             ;;   is wrong because frame-char-width is the floor/default
-             ;;   font width, not the face's own character width; the two
-             ;;   differ in WP buffers where variable-spacing remaps default
-             ;;   to a small floor face.
-             (zone     (if (eq value 'justify)
-                           avail
-                         (- avail left-px right-px)))
              ;; line-prefix fires at logical BOL; wrap-prefix fires at
              ;; continuation visual-line starts.
              (logical-bol-p (= lbeg (save-excursion
                                       (goto-char lbeg)
                                       (line-beginning-position))))
+             ;; justify: what the measurement below contains besides the
+             ;; text.  Step 1 of --apply-margin-right-pass3 restores
+             ;; line-prefix/wrap-prefix at lbeg to left (+ hang), and step 2
+             ;; stamps the right-margin after-string (justify only — see
+             ;; comment there), so `window-text-pixel-size' returns
+             ;;   left_visual + body + right_visual.
+             ;; `face-extra-line-reserve' declares those same widths
+             ;; (ARCHITECTURE.org §2.5a, step 4).  Subtracting them from
+             ;; both the zone and the measurement leaves the slack as it
+             ;; was and makes `natural' text only, in the units `avail' of
+             ;; the line context uses.  center/right measure with the
+             ;; prefix neutralised, so nothing is subtracted for them.
+             (reserved-px (if (eq value 'justify)
+                              (let ((r (face-extra-line-reserve
+                                        lbeg (if logical-bol-p
+                                                 'first 'continuation))))
+                                (+ (car r) (cdr r)))
+                            0))
+             ;; Zone width for alignment/justification.
+             ;; center, right: zone = avail - left - right; alignment offset
+             ;;   computed relative to this zone.
+             ;; justify: zone = avail - reserved-px (text only).
+             (zone     (if (eq value 'justify)
+                           (- avail reserved-px)
+                         (- avail left-px right-px)))
              (prefix-prop   (if logical-bol-p 'line-prefix 'wrap-prefix))
              (existing      (horizontal-layout--unwrap-spec
                              (get-text-property lbeg prefix-prop)))
@@ -1147,14 +1183,17 @@ is explicitly neutralised before measuring to keep measurements clean."
                                             (list prefix-prop nil)))))
              ;; Use the precomputed natural width when the caller has a
              ;; valid cached value (hash hit), avoiding window-text-pixel-size.
+             ;; It is the stored property, already net of the reservations.
+             ;; A fresh measurement is made net here.
              ;; truncate ensures text-px is always an integer: window-text-
              ;; pixel-size returns integers, but the cached value was stored
              ;; as (float text-px) for ring arithmetic and must be truncated
              ;; back — otherwise (% slack n) fails on a float slack.
              (text-px (truncate
                        (or precomputed-natural-px
-                           (car (window-text-pixel-size
-                                 win lbeg lend (* 2 avail)))))))
+                           (- (car (window-text-pixel-size
+                                    win lbeg lend (* 2 avail)))
+                              reserved-px)))))
         (cond
          ;; ── center / right ─────────────────────────────────────────
          ((memq value '(center right))
@@ -1251,11 +1290,11 @@ is explicitly neutralised before measuring to keep measurements clean."
                                 (overlays-at (1- lbeg))))
             (let ((slack (- zone text-px)))
               (when text-align--debug-delete
-                (message "jd stamp: lbeg=%s lend=%s text-px=%s zone=%s slack=%s edit-beg=%s pre-nat=%s"
+                (message "jd stamp: lbeg=%s lend=%s text-px=%s zone=%s slack=%s edit-beg=%s pre-nat=%s reserved=%s"
                          lbeg lend text-px zone slack
                          (or text-align--edit-line-beg
                              (text-align--live-line-beg))
-                         precomputed-natural-px))
+                         precomputed-natural-px reserved-px))
               (when (> slack 0)
                 ;; Collect interword space positions in the visual line,
                 ;; excluding the wrap character at (1- lend).

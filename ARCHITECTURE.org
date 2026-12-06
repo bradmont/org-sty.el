@@ -749,6 +749,196 @@ body width in pixels (interim definition above).
 Not in step 3: the idle-flush timer bug (documented above), the dispatcher-
 owned cascade reflow, and paragraph-final natural width (step 5).
 
+*** Step 4 specifics
+
+Status: DESIGN ONLY.  Nothing below is implemented.  Labels: (measured) =
+observed in a running Emacs; (read) = from reading the code, not run;
+(decision) = a choice recorded here.
+
+**** What step 4 is for, honestly
+
+Justify already works without it: =avail= (whole window body) and =natural=
+(measured width, including the prefix and the right-margin after-string)
+carry the same margin amount, so every comparison in the predictors is right
+as it stands.  Step 4 therefore changes DEFINITIONS, not outcomes, for
+justify.  What it buys:
+- centre/right alignment on faces that have margins (today's code mixes
+  units and, by reading, double counts the left margin; see below);
+- one place that knows how much horizontal space each property reserves,
+  which the right margin (commented out in =org-sty-config.el= because it
+  is buggy) and any future property can use;
+- removal of the duplicated =frame-char-width= arithmetic in
+  =text-align--stamp=.
+In the current personal config only =org-document-title= is centred (no
+margins) and only =margin-left= is used (=org-quote=, =org-verse=,
+=org-footnote=), so little of this is visible on screen.  Treat step 4 as
+enabling work.  If that is not worth the risk, steps 4 and 5 can be
+reordered or dropped without affecting steps 1–3.
+
+**** What "units" means here
+
+Not pixels versus something else.  Two things differ between the interim
+definitions (step 3c) and the §2.5a contract:
+1. WHAT IS INCLUDED.  Interim: =avail= = window body width; =natural= =
+   measured width of the line INCLUDING its prefix (left margin, hanging
+   indent) and right-margin after-string.  Contract: =avail= = window body
+   width minus the reservations for that line's =kind=; =natural= = the
+   text only (still including the trailing break space).  The slack
+   =avail - natural= is the same number either way; the stored natural,
+   =prev-slack= base and =zone= all shift by the reservation.
+2. HOW A RESERVATION BECOMES PIXELS.  Margins are stored as the integer N in
+   =(space :width N)= (or =line-prefix=).  A pixel figure is needed to
+   subtract them from =avail=.  §2.5a said "converted using the cached
+   natural space width"; that assumed what one =:width= unit is worth, which
+   the measurement below shows is not safe to assume.
+
+**** Measurement: what one =:width= unit is worth
+
+(measured, this session, Emacs 30.2 PGTK, invisible frame, fresh =-Q=
+Emacs, so the frame font, not the user's session):
+=frame-char-width= 9.  Buffer-local remaps: =default= to a 6 pt mono face
+(5 px glyphs), =bold= to a 24 pt serif face (21 px glyphs).  For both
+faces, =(space :width 4)= measured 36 px (9 px per unit), both as a
+=display= spec on a space and as a =line-prefix=.  So one unit equalled the
+FRAME's column width and did not follow the face.
+
+Confirmed in the user's session (measured, scratch buffer displayed in the
+user's window with a copy of the Org buffer's =face-remapping-alist=):
+=(space :width 4)= as =line-prefix= is 36 px for =default=, =body= and
+=org-quote= alike (glyph widths 9, 18, 18 px), =frame-char-width= 9; after
+one =text-scale-increase= the glyphs grew (11, 22, 22 px), the prefix stayed
+36 px and =frame-char-width= stayed 9.  So in both frames one unit =
+=(frame-char-width)=, independent of the face and of text scale.
+
+Consequences, stated as such:
+- It contradicts the explanation in the AGENTS.md bug log ("N counts
+  face-character widths"; "=frame-char-width= is the floor font's width").
+  The fix recorded there (stamp the raw N, do not multiply) stands; the
+  stated cause does not, and the rule "never multiply by =frame-char-width="
+  is not supported by this measurement.
+- =(* N (frame-char-width))= is the right pixel value for a margin, and
+  margins do NOT scale with =text-scale-mode= (the =horizontal-layout.el=
+  commentary says they do).  The user sees this as a bug (the indent stays
+  the same absolute size while the text grows, so it no longer lines up
+  with earlier, wider characters) to fix later; NOT part of step 4.
+- (decision, revised) No per-face measurement or cache is needed.  The
+  unit is read in exactly one function, =face-extra-space-unit-px=
+  (today =frame-char-width=), so that when margins are made to follow the
+  face or the text scale, that function is the single place that changes.
+  The earlier plan to measure and cache a unit per face is withdrawn.
+
+**** Reading: current centre/right code (not run)
+
+=text-align--stamp= for =center= / =right=:
+- =left-px= / =right-px= are =(* (frame-char-width) N)=; correct only if
+  the unit is the frame column width (above).
+- =text-px= is measured after "neutralising any prior alignment stamp".
+  Neutralising happens only when =text-align--prop= is already present at
+  =lbeg=; on the FIRST stamp of a line the margin prefix is still in place,
+  and =window-text-pixel-size= counts a line prefix in its width (measured,
+  step 3a).  By reading, =text-px= then includes the left margin, while
+  =offset= adds =left-px= again: the left margin is counted twice on first
+  stamp.  Unverified; never visible in the current config (no margin on a
+  centred face).
+- The hanging indent is ignored.
+- Lines are stamped only by the pass-3 walk; centre/right take no part in
+  the typing-time wrap events.  That stays so in step 4.
+
+**** Design
+
+(decision) Registration key =:reserve= on =face-extra-define-property=:
+=(fn FACE KIND)= returns =(LEFT . RIGHT)= in =:width= units (the number
+that property stamps), either element =nil= or 0 for none.  KIND is =first=
+or =continuation=.  LEFT is space at the start of the line (centre/right
+offsets need to know which side), RIGHT space at the end.
+=horizontal-layout= registers: =margin-left= (LEFT, both kinds),
+=hanging-wrap= (LEFT, =continuation= only), =margin-right= (RIGHT, both).
+
+Dispatcher side, in =face-extra=:
+- =face-extra-space-unit-px (&optional FRAME)=: pixels per =:width= unit.
+  Today =(frame-char-width FRAME)=; the single place to change if margins
+  ever follow the face or text scale.
+- =face-extra-line-reserve (POS KIND)= -> =(LEFT-PX . RIGHT-PX)= (integers,
+  0 for none): for every registered property that has a =:reserve= and
+  whose =:mode= is on in the buffer, the first of the faces at POS (all
+  symbols of =font-lock-face= / =face=, the multi-face lesson from the bug
+  log) whose callback returns a value; the unit-converted values are summed.
+- Context slots =left= and =right= (px), filled with =avail=.  =avail= :=
+  body width - left - right.  =natural= := the stored property (see 4b).
+
+**** Chunks
+
+*4a — Unit, =:reserve=, accessor.*  Done together with 4b (user's
+decision, after the live unit check above replaced 4a's debug command: the
+check was run by hand and the unit needs no measurement).  Adds the
+registration key, the three horizontal-layout registrations,
+=face-extra-space-unit-px=, =face-extra-line-reserve= and the context slots
+=left= / =right=.  Batch ERT: key registration, summing, the =:mode= guard,
+multi-face resolution, =avail= in the filled context.
+
+*4b — =avail= and =natural= take the contract definitions.*  =avail= :=
+body - left - right.  The stamp stores =natural= = measured width minus the
+reservations the measurement contained (justify: left + hang + right as
+rendered; centre/right: whatever was not neutralised).  =zone= for justify
+becomes =avail= (reserved already subtracted), so =slack= is unchanged.
+=prev-slack= unchanged numerically.  Expected live result: on a body line
+every traced number is identical to today; on an =org-quote= line =natural=,
+=zone= and =avail= are each smaller by the margin px, and slack, wrap events
+and stats are identical.  Any other difference is a bug in the conversion.
+The first-stamp prefix problem above is NOT fixed here (justify is
+unaffected); it is the subject of 4c.
+
+Why the slack cannot change, whatever the reservation turns out to be: the
+stamp subtracts the SAME number from the zone and from the measurement, and
+the context subtracts the same number from =avail= that the stamp took off
+=natural=.  If the declared reservation differs from what was rendered (for
+example the first line of a block, whose margin is an overlay =before-string=
+the measurement may not contain), only the meaning of =natural= as "text
+only" is off by that amount; every comparison is still between like
+quantities.
+
+Status (4a + 4b): IMPLEMENTED (uncommitted), batch-verified only.  New
+=fe-reserve/*= (7) and =hl/reserve/*=, =hl/stamp-justify/*= (6) tests pass;
+=test-face-extra.el= otherwise as before (the 9 known failures);
+=test-horizontal-layout.el= has 21 failures that exist at =HEAD= (not
+touched here).  Clean compile except the known =org-footnote-extra=
+docstring warning.  The =jd stamp:= trace line gains =reserved=<px>= (0 on
+body lines; 36 on an =org-quote= line with margin-left 4).
+Live check: body-line traces identical to before; on an =org-quote= line
+=zone= and the =text-px= / =natural= values are 36 smaller, =avail= in the
+=jd del-pre= line is 36 smaller, slack, wrap events, stats and rendering
+unchanged.
+
+*4c — Centre/right use =natural= and =avail=.*  =text-align--stamp= takes
+=left=/=right= from =face-extra-line-reserve=, measures once with the
+prefix and after-string accounted for exactly as 4b does for justify, and
+computes
+=centre: offset = left + (avail - natural) / 2=,
+=right: offset = left + avail - natural=
+(=avail= already net of both margins).  The =frame-char-width= arithmetic is
+removed from the function.  Hanging indent is part of =left= for
+continuation lines.  Cosmetic check (from 3d): =natural= includes the
+trailing break space, so right-aligned text may end one space short and
+centred text sit half a space left; look at it live, and only if visible
+subtract the break space at the point of use here.  Verification (live):
+the centred document title (no margin) looks as before; temporarily give a
+paragraph face =text-align right= with and without a margin-left and check
+the right edge and that the first stamp equals the second.
+
+*4d — Right margin (tentative; decide after 4c).*  The right margin is
+today a pass-2 prefix narrowing during the walk, restored to left-only in
+pass 3 with the margin carried by an after-string (the "double subtract"
+and "measurement" bugs in AGENTS.md live here).  With =:reserve= the
+capacity is known without measuring the after-string, so the pass-3
+restore/after-string dance may be replaceable by keeping the narrowed
+prefix and reading =right= from the accessor.  Whether that renders the
+same wrap is not knowable from the source; it needs a live trial with
+=:horizontal-layout-margin-right= switched back on.  Not started and not
+promised.
+
+Not in step 4: typing-time wrap events for centre/right, paragraph-final
+natural width (step 5), the first-word / hyphen rule.
+
 *** Implementation order
 
 1. Two-marker cache, after-change coherence, =face-extra-vline-invalidate=,
@@ -805,7 +995,8 @@ owned cascade reflow, and paragraph-final natural width (step 5).
 4. Port centre/right to use =natural= and =avail=; make the right margin use
    the shared natural width; =:reserve= for =avail=.  =natural= keeps the
    trailing break space (see 3d); check whether centre/right then look
-   visibly off by a space before adding any correction.
+   visibly off by a space before adding any correction.  Design and chunks
+   4a–4d: see "Step 4 specifics" (design only, nothing implemented).
 5. Natural width for final lines.
 
 *** Ideas to investigate later (not planned work)
