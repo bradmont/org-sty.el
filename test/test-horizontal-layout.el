@@ -1079,6 +1079,137 @@ RING NOTE) where RING is whether a ring exists afterwards."
   (let ((r (hl-test--cold-pre-change ?a '(39 38 38) 'overflow)))
     (should (equal '(reflow nil nil) r))))
 
+;; Deletions (step 11b): the same rebuild before a reverse ring-walk.
+
+(defun hl-test--cold-delete (pos widths &optional wrap char-px start-beg)
+  "Run the delete pre-change with a COLD ring, forward-deleting at POS.
+WIDTHS stamps the line as in `hl-test--rebuild'; WRAP is the predicted wrap
+event; CHAR-PX the deleted character's width (default 8, `none' = nil);
+START-BEG the context's re-work start.  Returns (ACTION RING NOTE
+PENDING-DELETE-PX)."
+  (hl-test--with-window-buffer
+    (insert "aa bb cc dd ee ff\n")
+    (put-text-property 1 (point-max) 'face 'default)
+    (let ((ctx (face-extra--make-line))
+          (this-command 'delete-char))
+      (setf (face-extra-line-beg ctx) 1
+            (face-extra-line-next-beg ctx) 13
+            (face-extra-line-start-beg ctx) start-beg
+            (face-extra-line-final-p ctx) nil
+            (face-extra-line-natural ctx) 700
+            (face-extra-line-avail ctx) 800
+            (face-extra-line-edit-px ctx) (cond ((eq char-px 'none) nil)
+                                                (t (or char-px 8))))
+      (put-text-property 1 2 text-align--line-justified-prop t)
+      (hl-test--chain-record 1 13)
+      (cl-mapc (lambda (sp w)
+                 (when w
+                   (put-text-property sp (1+ sp) 'display
+                                      `(space :width (,w)))
+                   (put-text-property sp (1+ sp) text-align--justify-prop t)))
+               '(3 6 9) widths)
+      (goto-char pos)
+      (setq text-align--pending-action nil
+            text-align--pending-delete-px nil
+            text-align--space-ring nil
+            text-align--ring-lbeg nil)
+      (cl-letf (((symbol-function 'text-align--justify-clear) #'ignore)
+                ((symbol-function 'text-align--pre-clear-stamps) #'ignore)
+                ((symbol-function 'face-extra--paragraph-bounds)
+                 (lambda (&rest _) (cons 1 19))))
+        (text-align--pre-change ctx wrap))
+      (setq hl-test--last-delete
+            (list (mapcar (lambda (c) (cons (marker-position (car c)) (cdr c)))
+                          text-align--space-ring)
+                  (face-extra-line-edit-px ctx)
+                  text-align--ring-cursor-idx))
+      (prog1 (list text-align--pending-action
+                   (and text-align--space-ring t)
+                   (face-extra-line-note ctx)
+                   text-align--pending-delete-px)
+        (setq text-align--pending-action nil
+              text-align--pending-delete-px nil
+              text-align--space-ring nil
+              text-align--ring-lbeg nil)))))
+
+(defvar hl-test--last-delete nil
+  "(RING EDIT-PX CURSOR) left by the last `hl-test--cold-delete'.")
+
+(ert-deftest hl/ring/cold-delete-of-a-letter-becomes-a-reverse-ring-walk ()
+  (should (equal '(reverse-ring-walk t "rebuilt" 8)
+                 (hl-test--cold-delete 4 '(39 38 38)))))
+
+(ert-deftest hl/ring/cold-delete-of-a-space-gives-its-width-to-the-others ()
+  ;; Space at 3: natural 5 + extra 34 = 39 px for the two that remain.  Its
+  ;; entry is gone, the edit width is the natural one (not the stamped 39),
+  ;; and the cursor (index 0, the removed one) wraps to the last.
+  (should (equal '(reverse-ring-walk t "rebuilt" 39)
+                 (hl-test--cold-delete 3 '(39 38 38))))
+  (should (equal '(((6 . 33) (9 . 33)) 5 1) hl-test--last-delete)))
+
+(ert-deftest hl/ring/cold-delete-of-an-unstamped-space-takes-its-natural-width ()
+  ;; Extras 0, 50, 50: the space at 3 carries no stamp, only its 5 px go.
+  (should (equal '(reverse-ring-walk t "rebuilt" 5)
+                 (hl-test--cold-delete 3 '(nil 55 55))))
+  (should (equal '(((6 . 50) (9 . 50)) 5 1) hl-test--last-delete)))
+
+(ert-deftest hl/ring/cold-delete-of-a-middle-space-keeps-the-order ()
+  (should (equal '(reverse-ring-walk t "rebuilt" 38)
+                 (hl-test--cold-delete 6 '(39 38 38))))
+  (should (equal '(((3 . 34) (9 . 33)) 5 0) hl-test--last-delete)))
+
+(ert-deftest hl/ring/delete-of-the-space-that-ends-the-line-keeps-the-restamp ()
+  ;; Position 12 ends the visual line [1,13): deleting it glues the next
+  ;; line's first word on.
+  (should (equal '(delete-restamp nil nil nil)
+                 (hl-test--cold-delete 12 '(39 38 38)))))
+
+(ert-deftest hl/ring/delete-of-a-space-with-a-predicted-wrap-keeps-its-path ()
+  (should (equal '(reflow nil nil nil)
+                 (hl-test--cold-delete 3 '(39 38 38) 'underflow))))
+
+(ert-deftest hl/ring/delete-of-the-only-ring-space-keeps-the-restamp ()
+  ;; Only one candidate space on the line: nothing could take the pixels.
+  (hl-test--with-window-buffer
+    (insert "aa bbbb cc\nee\n")
+    (put-text-property 1 (point-max) 'face 'default)
+    (let ((ctx (face-extra--make-line))
+          (this-command 'delete-char))
+      (setf (face-extra-line-beg ctx) 1
+            (face-extra-line-next-beg ctx) 8
+            (face-extra-line-natural ctx) 700
+            (face-extra-line-avail ctx) 800
+            (face-extra-line-edit-px ctx) 5)
+      ;; Candidates for [1,8): the space at 3 only ("bbbb c" has the wrap
+      ;; char at 7, and position 6 is the last word's start).
+      (setq text-align--space-ring (list (cons (copy-marker 3) 100))
+            text-align--ring-lbeg 1
+            text-align--ring-cursor-idx 0
+            text-align--pending-action nil)
+      (goto-char 3)
+      (cl-letf (((symbol-function 'text-align--justify-clear) #'ignore))
+        (text-align--pre-change ctx nil))
+      (should (eq 'delete-restamp text-align--pending-action))
+      (setq text-align--pending-action nil
+            text-align--space-ring nil))))
+
+(ert-deftest hl/ring/cold-delete-with-unknown-width-keeps-the-restamp ()
+  (should (equal '(delete-restamp nil nil nil)
+                 (hl-test--cold-delete 4 '(39 38 38) nil 'none))))
+
+(ert-deftest hl/ring/cold-delete-with-predicted-underflow-does-not-rebuild ()
+  (should (equal '(reflow nil nil nil)
+                 (hl-test--cold-delete 4 '(39 38 38) 'underflow))))
+
+(ert-deftest hl/ring/cold-delete-at-a-visual-bol-does-not-rebuild ()
+  ;; The deleted character ends the previous visual line.
+  (should (equal '(reflow nil nil nil)
+                 (hl-test--cold-delete 4 '(39 38 38) nil nil 0))))
+
+(ert-deftest hl/ring/cold-delete-that-fails-the-checks-keeps-the-restamp ()
+  (should (equal '(delete-restamp nil "refused:sum" nil)
+                 (hl-test--cold-delete 4 '(39 38 28)))))
+
 (ert-deftest hl/ring/unstamped-line-is-not-asked-to-rebuild ()
   ;; No justified sentinel: nothing to read, and no refusal counted.
   (with-temp-buffer

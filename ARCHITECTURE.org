@@ -1575,9 +1575,55 @@ has to be measured.
 4. After a rebuild the existing machinery applies unchanged: a letter is a
    =ring-walk= (post-change, before any layout), a space is =space-reflow=
    (step 10).
-5. Inserts only.  Deletions (a reverse ring-walk, and the backflow that
-   touches the previous line) are a second step, after the insert path has
-   been checked live.
+5. Inserts first (live-checked: 4 rebuilds, 0 refusals in the first session
+   after the width-lookup fix).  Deletions are point 7.
+6. The natural space width is looked up under the display-less cache key
+   (=((FACE . ?\s) . nil)=, face of the first ring space), exactly as
+   =ring-walk= does.  The cache key includes the =display= property, so
+   asking =text-align--natural-space-px= about an already stamped space
+   misses and measures the stamp itself: the first live version refused
+   every line (=bad-stamp=, =sum=) for that reason.  If the stamp's cache
+   entry is gone (scale change) the rebuild refuses as =no-space-width=
+   and the reflow re-warms it.
+7. Deletions (step 11b).  =text-align--pre-change= already chooses a
+   =reverse-ring-walk= for a non-space character deleted on a warm ring
+   whose width is known, and otherwise (cold ring) clears the line and
+   restamps.  The same rebuild is tried first, only when that case would
+   otherwise apply: the deleted character is on point's line (not the end
+   of the previous visual line), no underflow is predicted, it is not a
+   space (a deleted space removes a gap the ring lists), its width is
+   known, and the line carries the justified sentinel.  The ring's cursor
+   convention is the stamp's, so the reverse walk adds back to the spaces
+   in the order the stamp would.  A refusal takes the old fallback
+   (=delete-restamp=); the note and counters are shared with inserts.
+   Not covered, as before: backspace at a visual BOL (the previous line's
+   last word may rejoin) and a predicted underflow keep their existing
+   paths.
+8. A deleted space (step 11b, second part).  The first version left spaces
+   out because the existing delete path did.  It is not necessary: with S
+   the space's natural width and E the extra it carries, the line's
+   natural width drops by S and E leaves with the space, so the other
+   spaces must take up S + E pixels, which is the reverse ring-walk with
+   that many pixels.  Three things have to be handled:
+   - =face-extra= measures the deleted character under a key that includes
+     =display=, so for a stamped space it reports the stamped width S + E
+     and =face-extra--update-natural= would store a natural width too small
+     by E (the unsafe direction for overflow prediction).
+     =text-align--prepare-space-delete= therefore overwrites the context's
+     =edit-px= with S (the display-less cache entry).  The wrap predicted
+     with the larger width can only be too eager (underflow), never too
+     lazy, so it is not recomputed.
+   - The space's ring marker would collapse onto the next character, and the
+     walk would stamp a letter: its entry is removed from the ring before
+     the deletion, and the cursor index kept on the same space.
+   - The space that ends the visual line is excluded (deleting it glues the
+     next line's first word on: the old path), as is a space not in the
+     ring (a gap someone else owns, or trailing spaces), a ring that would be
+     left empty, and any predicted wrap.
+   Deliberately not done: marking the edit boundary-safe, so the visual-line
+   cache is still dropped after such a deletion (one extra layout on the
+   next keystroke).  The next line's stored =prev-slack= is stale by S, as it
+   already is after a letter deletion; the idle flush refreshes it.
 
 *Logging.*  =face-extra-line= has a free-form =note= slot a handler may set
 (face-extra never reads it; handlers do not decide anything from it).

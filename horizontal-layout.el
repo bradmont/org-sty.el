@@ -1896,6 +1896,18 @@ reverse order so the distribution converges back toward Bresenham."
        text-align--ring-lbeg
        (= text-align--ring-lbeg lbeg)))
 
+(defun text-align--space-natural-px (pos)
+  "Return the cached natural pixel width of the space at POS, or nil.
+Looked up under the display-less key, as `ring-walk' does: the cache key
+includes `display', so asking `text-align--natural-space-px' about a stamped
+space would measure the stamp.  nil when the face has no entry (not yet
+measured, or cleared by a scale change) or POS has no face."
+  (when text-align--char-width-cache
+    (let ((f (or (get-text-property pos 'font-lock-face)
+                 (get-text-property pos 'face))))
+      (and f (gethash (cons (cons f ?\s) nil)
+                      text-align--char-width-cache)))))
+
 (defvar-local text-align--ring-rebuilds 0
   "Number of space rings rebuilt from a line's stamps in this buffer.")
 
@@ -1938,18 +1950,11 @@ rebuilt.  Called before the insertion, from `text-align--pre-change'
          (entries nil) (cursor 0))
     (unless why
       (let* ((spaces     (text-align--justify-spaces lbeg lend t))
-             ;; The natural width of a space, looked up as `ring-walk' does:
-             ;; the cache key includes the `display' property, so asking
-             ;; `text-align--natural-space-px' about a stamped space would
-             ;; measure the stamp itself (live: every rebuild refused).  The
-             ;; stamp cached the natural width under the display-less key.
-             (natural-px (and spaces text-align--char-width-cache
-                              (let ((f (or (get-text-property
-                                            (car spaces) 'font-lock-face)
-                                           (get-text-property
-                                            (car spaces) 'face))))
-                                (and f (gethash (cons (cons f ?\s) nil)
-                                                text-align--char-width-cache)))))
+             ;; The natural width of a space, from the display-less cache
+             ;; key (live: asking about a stamped space measured the stamp
+             ;; and every rebuild was refused).
+             (natural-px (and spaces
+                              (text-align--space-natural-px (car spaces))))
              (sum 0) (best -1) (least nil) (i 0))
         (cond
          ((null spaces) (setq why 'no-spaces))
@@ -1986,6 +1991,39 @@ rebuilt.  Called before the insertion, from `text-align--pre-change'
             text-align--ring-lbeg       lbeg
             text-align--ring-cursor-idx cursor)
       t)))
+
+(defun text-align--prepare-space-delete (ctx del-pos)
+  "Prepare the ring for deleting the stamped space at DEL-POS; non-nil if done.
+Removes the space's entry from `text-align--space-ring' (its marker would
+collapse onto the next character once the space is gone) and sets
+`text-align--pending-delete-px' to the width the other spaces must take up:
+the space's natural width plus the extra pixels it carried.  Also puts the
+natural width in CTX's `edit-px': `face-extra' measured the stamped space,
+and subtracting that from the line's stored natural width would leave it
+too small by the extra (ARCHITECTURE.org, step 11, point 8).  Returns nil,
+changing nothing, when DEL-POS is not in the ring, the natural width is not
+cached, or no other space would be left to take the pixels."
+  (let* ((ring text-align--space-ring)
+         (cell (cl-find-if (lambda (c) (eql (marker-position (car c)) del-pos))
+                           ring))
+         (sp   (and cell (text-align--space-natural-px del-pos))))
+    (when (and cell sp (> (length ring) 1))
+      (let* ((k    (cl-position cell ring))
+             (idx  text-align--ring-cursor-idx)
+             (left (delq cell (copy-sequence ring)))
+             (n    (length left)))
+        (set-marker (car cell) nil)
+        (setq text-align--space-ring left
+              ;; Keep the cursor on the same space where it still exists.
+              text-align--ring-cursor-idx
+              (cond ((null idx) nil)
+                    ((> idx k) (1- idx))
+                    ((= idx k) (if (> k 0) (1- k) (1- n)))
+                    (t idx))
+              text-align--pending-delete-px (+ sp (cdr cell))
+              text-align--pending-action    'reverse-ring-walk)
+        (setf (face-extra-line-edit-px ctx) sp)
+        t))))
 
 (defun text-align--post-command-reverse-ring-walk (ctx)
   "Restore justify stamps after a deletion.
@@ -2339,7 +2377,12 @@ For self-inserting commands:
   ;;    next visual line to flow back onto this line.
   ;;    Action: nil ring, clear from this line on, reflow after the edit.
   ;;
-  ;; 2. Ring warm + non-space deleted (and no underflow): reverse ring-walk.
+  ;; 2a. A space inside the line, in the ring, no wrap predicted: remove its
+  ;;    ring entry, then the same reverse ring-walk with its natural width
+  ;;    plus the extra it carried (`text-align--prepare-space-delete').
+  ;;
+  ;; 2. Ring warm, or rebuilt from the line's stamps (step 11), + non-space
+  ;;    deleted (and no underflow): reverse ring-walk.
   ;;    Schedule `text-align--post-command-reverse-ring-walk' to add back
   ;;    the deleted character's pixels to the interword spaces.
   ;;
@@ -2361,9 +2404,29 @@ For self-inserting commands:
            ;; ring and natural width describe point's line, not that one.
            (sbeg      (face-extra-line-start-beg ctx))
            (in-prev   (and sbeg vbeg (< sbeg vbeg)))
-           (ring-warm (and del-char
-                           (not in-prev)
-                           (text-align--ring-valid-p vbeg))))
+           ;; A space inside the line (not the one that ends it, which
+           ;; glues the next line's first word on) with no wrap predicted:
+           ;; its width goes back to the other spaces (point 8).
+           (space-ok (and del-char (= del-char ?\s)
+                          (null wrap) (not in-prev) vend
+                          (/= del-pos (1- vend))))
+           (ring-warm
+            (and del-char
+                 (not in-prev)
+                 (cond
+                  ((text-align--ring-valid-p vbeg)
+                   (setf (face-extra-line-note ctx) "warm")
+                   t)
+                  ;; Cold ring: read it off the line's stamps, but only
+                  ;; when a case below would use it (ARCHITECTURE.org,
+                  ;; step 11, points 7 and 8).
+                  ((and vbeg
+                        (not (eq wrap 'underflow))
+                        (or (and char-px (/= del-char ?\s))
+                            space-ok)
+                        (get-text-property vbeg
+                                           text-align--line-justified-prop))
+                   (text-align--rebuild-ring ctx))))))
       (when text-align--debug-delete
         (message
          "jd del-pre: cmd=%s del-char=%s char-px=%s ring-warm=%s natural=%s ring=%s vbeg=%s nw=%s sp=%s avail=%s wrap=%s"
@@ -2417,6 +2480,14 @@ For self-inserting commands:
         ;; `text-align--post-command-reflow' sets `face-extra--pass3-force-full'
         ;; and calls `face-extra--dispatch-pass3' over the whole paragraph.
         (setq text-align--pending-action 'reflow))
+       ;; Case 2a — a stamped space inside the line: drop its ring entry
+       ;; and give its width (natural + extra) back to the other spaces
+       ;; (ARCHITECTURE.org, step 11, point 8).  Falls through to case 3
+       ;; when the space is not in the ring or would leave it empty.
+       ((and ring-warm space-ok (text-align--prepare-space-delete ctx del-pos))
+        (when text-align--debug-delete
+          (message "jd del-pre: space ring-walk px=%s"
+                   text-align--pending-delete-px)))
        ;; Case 2 — Ring warm + non-space: reverse ring-walk.
        ((and ring-warm (not (= del-char ?\s)) char-px)
         (when text-align--debug-delete

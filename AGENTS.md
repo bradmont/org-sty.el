@@ -1150,8 +1150,22 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
   `refused:REASON`) that `NARROW-END` log lines show as `note=`; counters
   `text-align--ring-rebuilds`/`-refusals`.  Check live: `NARROW-END` with
   `wrap=nil` after moving to a line should be gone; if `note=refused:sum`
-  appears every time, `avail - natural` is not the stamp's slack.  Next:
-  deletions (reverse ring-walk), then the crossing-`rend` fix.
+  appears every time, `avail - natural` is not the stamp's slack.
+  Live-checked for inserts (4 rebuilds, 0 refusals after the width-lookup
+  fix: the cache key includes `display`, so a stamped space must be looked
+  up under the display-less key).  **Step 11b (implemented, not yet
+  live-checked):** the delete branch of `text-align--pre-change` tries the
+  same rebuild on a cold ring when its reverse ring-walk case would
+  otherwise apply (letter deleted on point's line, no predicted underflow,
+  width known, line justified); backspace at a visual BOL and underflow
+  keep their old paths.  A deleted SPACE inside the line (not the one that
+  ends it) is handled too: `text-align--prepare-space-delete` removes its
+  ring entry and the other spaces take up natural + extra pixels (point 8
+  of the design).  Watch out for: `face-extra` measures a stamped space
+  under a `display`-keyed cache entry (the stamped width), so the handler
+  overwrites the context's `edit-px` with the natural width, otherwise
+  `face-extra--update-natural` stores a natural width too small by the extra.
+  Next: the crossing-`rend` fix.
   Not ours: `projectile-update-mode-line-on-window-change` 4.5% (it runs
   `all-completions` through orderless), M-x completion 6.6% (profiling
   artefact, see the checklist).
