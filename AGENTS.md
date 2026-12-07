@@ -1165,7 +1165,19 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
   under a `display`-keyed cache entry (the stamped width), so the handler
   overwrites the context's `edit-px` with the natural width, otherwise
   `face-extra--update-natural` stores a natural width too small by the extra.
-  Next: the crossing-`rend` fix.
+- **Crossing-`rend` fix (8c item 4; implemented, not yet live-checked):**
+  `face-extra--line-end-from` (now given `rend` for this) refuses a record
+  end past `rend` and, when a layout ends past `rend`, calls
+  `face-extra--settle-crossing-line`: clear the stamps in [`rend`, end)
+  with the `:before-pass3-walk` callbacks (`face-extra--run-before-walk`),
+  lay the line out again, repeat while the end moves later.  Counter
+  `face-extra--chain-crossings` (`crossings=` in the log summary).  Design:
+  ARCHITECTURE.org Step 8c item 4.  Check live: no `crosses-rend=t` hop
+  mismatches.  The nine stale `fe-*` tests (registry key shape, `:mode`,
+  removed `face-extra--collect-spans`) were rewritten; the face-extra suite
+  is green (116/116).  `test-horizontal-layout.el` (21) and
+  `test-variable-spacing.el` (15) still fail on the same kind of API drift
+  (`apply-margin-left`/`apply-ratio` take `(beg end value)` per span now).
   Not ours: `projectile-update-mode-line-on-window-change` 4.5% (it runs
   `all-completions` through orderless), M-x completion 6.6% (profiling
   artefact, see the checklist).

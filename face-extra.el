@@ -1349,6 +1349,11 @@ Counted in debug mode too, where each is also a check.")
 (defvar-local face-extra--chain-layouts 0
   "Number of lines whose end came from `vertical-motion' in a pass-3 walk.")
 
+(defvar-local face-extra--chain-crossings 0
+  "Number of lines laid out again because they crossed the end of the range.
+A visual line that starts inside the range a pass-3 walk cleared and ends
+after it; see `face-extra--settle-crossing-line'.")
+
 (defvar-local face-extra--chain-checks 0
   "Hops validated against `vertical-motion' while `face-extra-chain-debug'.")
 
@@ -1391,6 +1396,7 @@ One of `overflow', `underflow', `backflow' or nil.  For the logs.")
   (interactive)
   (setq face-extra--chain-hops 0
         face-extra--chain-layouts 0
+        face-extra--chain-crossings 0
         face-extra--chain-checks 0
         face-extra--chain-mismatches 0
         face-extra--chain-sample-tick 0
@@ -1443,13 +1449,15 @@ is a positive integer N."
   "Return the line-record counters of this buffer as a string."
   (format (concat "hops=%d layouts=%d checks=%d mismatches=%d sample=%s "
                   "debug=%s narrow-hits=%d narrow-misses=%d narrow-checks=%d "
-                  "narrow-start-mismatches=%d narrow-end-mismatches=%d")
+                  "narrow-start-mismatches=%d narrow-end-mismatches=%d "
+                  "crossings=%d")
           face-extra--chain-hops face-extra--chain-layouts
           face-extra--chain-checks face-extra--chain-mismatches
           face-extra-chain-sample (and face-extra-chain-debug t)
           face-extra--narrow-hits face-extra--narrow-misses
           face-extra--narrow-checks face-extra--narrow-mismatches
-          face-extra--narrow-end-mismatches))
+          face-extra--narrow-end-mismatches
+          face-extra--chain-crossings))
 
 (defvar face-extra--chain-log-session nil
   "Log file to which this Emacs session has already written its marker.
@@ -1548,6 +1556,37 @@ cause can be read off the message."
             face-extra--layout-gen
             (and (current-idle-time) t) this-command)))
 
+(defun face-extra--run-before-walk (beg end)
+  "Call the `:before-pass3-walk' function of each enabled pass-3 property.
+They clear the stamps in BEG..END so that a layout sees natural widths."
+  (dolist (prop (gethash 3 face-extra--pass-order))
+    (let* ((entry  (gethash (cons prop 3) face-extra--registry))
+           (mode   (plist-get entry :mode))
+           (pre-fn (plist-get entry :before-pass3-walk)))
+      (when (and pre-fn mode (symbol-value mode))
+        (funcall pre-fn beg end)))))
+
+(defun face-extra--settle-crossing-line (lbeg lend rend)
+  "Lay out the line at LBEG again with its tail unstamped; return the count.
+The line [LBEG, LEND) was laid out while the text past REND, the end of the
+range the walk cleared, still carried justify stamps; stamps only widen, so
+it ended too early.  Clear the stamps in [REND, LEND), lay the line out
+again, and repeat while the end moves later, clearing the text it newly
+covers.  Point is left at the final end; the value is that of the last
+`vertical-motion'.  ARCHITECTURE.org §2.5a, step 8c item 4."
+  (setq face-extra--chain-crossings (1+ face-extra--chain-crossings))
+  (let ((from rend) (moved 1))
+    (while (progn
+             (face-extra--run-before-walk from lend)
+             (goto-char lbeg)
+             (setq moved (let ((fontification-functions nil))
+                           (vertical-motion 1)))
+             (when (> (point) lend)
+               (setq from lend
+                     lend (point))
+               t)))
+    moved))
+
 (defun face-extra--line-end-from (lbeg chain-p &optional rend)
   "Move point to the end of the visual line starting at LBEG; return a count.
 CHAIN-P non-nil means LBEG is a known visual line start (a logical line
@@ -1555,37 +1594,54 @@ start, or the end of the line before): a stored record may then supply the
 end without laying the line out, and the return value is 1.  Otherwise, or
 when no record is intact, one `vertical-motion' finds it and its value is
 returned (0 at the end of the buffer).  Point is left at the end either
-way.  REND, the end of the range being walked, is used only to describe a
-mismatch.  `face-extra-chain-enabled' nil disables hopping; see also
-`face-extra-chain-debug' and `face-extra-chain-sample'."
-  (let ((hop (and chain-p face-extra-chain-enabled
-                  (face-extra--intact-line-end lbeg))))
-    (cond
-     ((and hop (face-extra--chain-validate-p))
-      (goto-char lbeg)
-      (let ((moved (let ((fontification-functions nil)) (vertical-motion 1)))
-            (true  (point)))
-        (setq face-extra--chain-hops   (1+ face-extra--chain-hops)
-              face-extra--chain-checks (1+ face-extra--chain-checks))
-        (unless (= true hop)
-          (setq face-extra--chain-mismatches (1+ face-extra--chain-mismatches))
-          (let ((report (concat (face-extra--chain-describe lbeg hop true rend)
-                                " "
-                                (face-extra--chain-context
-                                 lbeg (max hop true)))))
-            (message "face-extra chain MISMATCH %s" report)
-            (face-extra--chain-log (concat "MISMATCH " report))))
-        (face-extra--chain-log-summary)
-        moved))
-     (hop
-      (setq face-extra--chain-hops (1+ face-extra--chain-hops))
-      (goto-char hop)
-      1)
-     (t
-      (setq face-extra--chain-layouts (1+ face-extra--chain-layouts))
-      (goto-char lbeg)
-      (let ((fontification-functions nil))
-        (vertical-motion 1))))))
+way.  `face-extra-chain-enabled' nil disables hopping; see also
+`face-extra-chain-debug' and `face-extra-chain-sample'.
+
+REND is the end of the range being walked, whose stamps the walk has
+cleared.  A line that starts before REND and would end after it has a
+tail that still carries stamps: a record end past REND is not trusted (the
+record may come from such a layout), and a layout that ends past REND is
+redone by `face-extra--settle-crossing-line'."
+  (let* ((hop0 (and chain-p face-extra-chain-enabled
+                    (face-extra--intact-line-end lbeg)))
+         (crossing-p (and rend (< lbeg rend)))
+         (hop (and hop0 (not (and crossing-p (> hop0 rend))) hop0))
+         (moved (face-extra--line-end-from-1 lbeg hop rend)))
+    (if (and crossing-p (> (point) rend))
+        (face-extra--settle-crossing-line lbeg (point) rend)
+      moved)))
+
+(defun face-extra--line-end-from-1 (lbeg hop rend)
+  "Move point to the end of the visual line at LBEG; return a count.
+HOP is the end from an intact stored record, or nil: with it the line is
+not laid out (unless the sampled check validates it).  REND is only used
+to describe a mismatch.  The body of `face-extra--line-end-from'."
+  (cond
+   ((and hop (face-extra--chain-validate-p))
+    (goto-char lbeg)
+    (let ((moved (let ((fontification-functions nil)) (vertical-motion 1)))
+          (true  (point)))
+      (setq face-extra--chain-hops   (1+ face-extra--chain-hops)
+            face-extra--chain-checks (1+ face-extra--chain-checks))
+      (unless (= true hop)
+        (setq face-extra--chain-mismatches (1+ face-extra--chain-mismatches))
+        (let ((report (concat (face-extra--chain-describe lbeg hop true rend)
+                              " "
+                              (face-extra--chain-context
+                               lbeg (max hop true)))))
+          (message "face-extra chain MISMATCH %s" report)
+          (face-extra--chain-log (concat "MISMATCH " report))))
+      (face-extra--chain-log-summary)
+      moved))
+   (hop
+    (setq face-extra--chain-hops (1+ face-extra--chain-hops))
+    (goto-char hop)
+    1)
+   (t
+    (setq face-extra--chain-layouts (1+ face-extra--chain-layouts))
+    (goto-char lbeg)
+    (let ((fontification-functions nil))
+      (vertical-motion 1)))))
 
 ;;;; ------ Typing narrowing from the visual-line cache (step 9) ------
 ;;
@@ -2049,12 +2105,7 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
           ;; Before-pass3-walk pass: call :before-pass3-walk for each registered
           ;; pass-3 property.  Used to clear stale stamps so vertical-motion
           ;; during the walk sees natural character widths.
-          (dolist (prop (gethash 3 face-extra--pass-order))
-            (let* ((entry  (gethash (cons prop 3) face-extra--registry))
-                   (mode   (plist-get entry :mode))
-                   (pre-fn (plist-get entry :before-pass3-walk)))
-              (when (and pre-fn mode (symbol-value mode))
-                (funcall pre-fn rbeg rend))))
+          (face-extra--run-before-walk rbeg rend)
           (save-excursion
             (goto-char rbeg)
             ;; The first line is a known start only if RBEG is a logical

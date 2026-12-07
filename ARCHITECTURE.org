@@ -1366,16 +1366,35 @@ the stored records for the line's end before it lays the line out.
      unfontified, so that is a separate change.  A measurement, not a fix.
   3. *Docstring.*  DONE.  =text-align--post-command-reflow= describes the
      hop.
-  4. *Lines crossing the end of the walked range.*  NOT DONE, scheduled; a
-     correctness fix found by the sampled check (=crosses-rend=t=, the
-     visual line that starts at a hidden =#+begin_quote= line and runs on
-     into the first content line).  The pre-clear removes justify stamps
-     only inside the range, so the tail of a crossing line keeps its
-     stamps; the line is then laid out with them, and the record stored
-     from that layout is not the natural one.  Candidate: when a laid-out
-     line ends past =rend=, clear the stamps from =rend= to its end
-     (=:before-pass3-walk=) and lay that one line out again before it is
-     stamped and recorded: one extra layout, only for such lines.
+  4. *Lines crossing the end of the walked range.*  A correctness fix found
+     by the sampled check (=crosses-rend=t=: a visual line that starts at a
+     hidden =#+begin_quote= line and runs on into the first content line;
+     also a typing narrowing whose end came from a layout with stamps on).
+     The pre-clear removes justify stamps only inside the range, so the
+     tail of a crossing line keeps its stamps; the line is then laid out
+     with them (stamps only widen, so it ends too early), and the record
+     stored from that layout is not the natural one.  IMPLEMENTED (not yet
+     live-checked), in =face-extra--line-end-from= (which already receives
+     =rend=), for a line that STARTS inside the range:
+     - a hop to a record end past =rend= is not taken: the record may have
+       been made from such a layout, so the line is laid out;
+     - a laid-out line that ends past =rend= is settled by
+       =face-extra--settle-crossing-line=: clear the stamps in [=rend=,
+       line end) with the =:before-pass3-walk= callbacks
+       (=face-extra--run-before-walk=, the same call the walk's pre-clear
+       makes), lay the line out again, and repeat while the end moves
+       later (the end can only move later: no stamp is left to widen the
+       line), clearing the newly covered text each time.  The common case
+       costs one extra layout, and only for such lines;
+     - the walk then restamps the whole line, so the tail text that a stale
+       next-line stamp covered is stamped fresh.  The stamps of the lines
+       after the crossing line are not touched (they are ahead of the
+       walk's end and belong to the cascade or the idle flush as before).
+     Counter: =face-extra--chain-crossings= (lines laid out again),
+     in the log summaries.  Batch tests: =fe-chain/crossing-*=.  Live check:
+     no =crosses-rend=t= hop mismatches in the log, and the counter
+     rises only on lines that start at a hidden line or after a typing
+     narrowing.
 - 8d: predicted ends, OPTIONAL and deferred by decision.  A word-wrap
   ripple near the top of a paragraph changes every line below it, so no
   record is intact and the stop rule cannot stop early; only predicting
@@ -1724,16 +1743,96 @@ keystroke on a line should no longer show the full reflow in a profile.
   width; we re-derive them with =vertical-motion= and
   =window-text-pixel-size=.  =visual-line-mode= itself exposes nothing (it is
   =word-wrap= plus command remaps; wrapping happens in the C iterator in
-  =xdisp.c=).  Worth reading =xdisp.c= for any state or hook Lisp can reach.
-  Known candidates (Emacs 30.2, docstrings checked, behaviour NOT tested):
-  =window-lines-pixel-dimensions= (right edge of the last glyph of each
-  displayed row, from the current glyph matrix; nil unless the display is up
-  to date, and unavailable mid-command, so usable from a zero-delay idle
-  timer), =window-line-height=, =pos-visible-in-window-p=.  Rows include
-  stamped justify spaces, so these are rendered widths, not natural widths.
-  Possible use: cheap validation of the vline cache and detection of the
-  known one-pixel justify overflow, not the per-keystroke path.  There is no
-  known post-layout hook; =pre-redisplay-functions= fires before layout.
+  =xdisp.c=).
+
+  Result of reading the Emacs 30.2 C source (=src/xdisp.c=, =window.c=,
+  =dispnew.c=, =indent.c=, =keyboard.c=).  Everything below is /read/, not
+  tested live (batch Emacs has no window and these functions return nil).
+
+  - *Functions that read the already-computed glyph matrix* (no layout run):
+    =window-lines-pixel-dimensions= (=window.c=; per displayed row
+    =(ROW-PIXEL-WIDTH . BOTTOM-Y)=; arguments =(WINDOW FIRST LAST BODY
+    INVERSE LEFT)=), =window-line-height= (=(HEIGHT VPOS YPOS OFFBOT)= for
+    point's row or row N), =window-start=, and =window-end= without UPDATE.
+    The first two return nil unless =window_end_valid= and none of
+    =windows_or_buffers_changed=, =clip_changed=,
+    =prevent_redisplay_optimizations_p= or =window_outdated= hold, and always
+    nil when =noninteractive=.  =window_outdated= is
+    =w->last_modified < BUF_MODIFF= or the overlay equivalent, so /any/
+    buffer modification, including our own text-property stamps, makes the
+    matrix unreadable until the next redisplay.  The docstring says to use a
+    zero-delay idle timer; inferred that =pre-command-hook= also works when
+    nothing has modified the buffer since the last redisplay.
+  - *Row width* is =compute_line_metrics=' =row->pixel_width= = =row->x= plus
+    the =pixel_width= of every text-area glyph of the row.  It therefore
+    includes stamped spaces and display-string/overlay glyphs (inferred:
+    also the line-prefix/wrap-prefix and the trailing break space; the
+    continuation glyph is in the fringe).  Row heights are the deltas of the
+    returned y values.
+  - *Everything else re-runs the iterator from the window start*
+    (=start_display= plus =move_it_*=), i.e. the same engine and similar cost
+    as =vertical-motion=: =pos-visible-in-window-p=, =posn-at-point=,
+    =posn-at-x-y= (=buffer_posn_from_coords=; the matrix only refines hpos),
+    =move-to-window-line= (calls =vertical-motion=), =window-text-pixel-size=,
+    =buffer-text-pixel-size=, =line-pixel-height=,
+    =display--line-is-continued-p=.  =window-text-pixel-size= with a cons
+    FROM returns the actual start position but no end position.
+    =compute-motion= is not display-pixel-aware.
+  - *Row start/end buffer positions* (=row->start.pos=, =row->end.pos=)
+    exist in the C matrix but no Lisp function exposes them.  Only
+    =dump-glyph-row= / =dump-glyph-matrix= / =dump-redisplay-history= /
+    =trace-redisplay= do, and those are =GLYPH_DEBUG=-gated and write to
+    stderr (checked with =fboundp= in the installed build: all nil).
+    Exposing positions needs a C patch, not possible with the distro Emacs.
+  - *Hooks inside redisplay:* =pre-redisplay-function= (before layout),
+    =fontification-functions= (called with the position the iterator
+    reached), =window-scroll-functions=, and the window-level
+    =window-size-change-functions= and friends.  There is no post-layout
+    hook; a zero-second idle timer is the way to read the matrix.
+
+  Conclusions.  Row ends cannot be replaced: without positions the display
+  engine cannot give us the vline cache, so the per-keystroke geometry cost
+  stays with =vertical-motion=.  What it can give, cheaply and with no
+  layout, is /verification and detection/ at idle time:
+
+  1. *Verification oracle.*  After redisplay each justified non-final row's
+     =pixel_width= should equal the justify zone (inferred: possibly minus
+     the right reserve).  A row that is narrower or wider flags a stale
+     stamp, an overflow, or the one-word-overflow wobble, and can trigger a
+     targeted restamp of that row.  Mapping a row to its buffer line needs
+     our own records (the =text-align--line-length-prop= chain from
+     =window-start=) or one =vertical-motion= walk at idle.
+  2. *Spacing-loss detector.*  Row heights (y deltas) against the expected
+     spacer height for body paragraphs find unspaced paragraphs for free;
+     the "trap" for the spacing-loss bug (see AGENTS.md) and a detector for
+     a deferred repair.
+  3. *Pre-command ground truth* for point's row (rendered width, vpos/ypos
+     via =window-line-height=): could re-sync the stored natural width
+     (natural = rendered - sum of extras - reserve; the drift issue) and
+     give a stronger ring-validity check than the =sum= guard.  Needs an
+     experiment to confirm what the row width includes.
+  4. Not available: row end positions, hence no replacement for
+     =vertical-motion= in the walk or the narrowing.
+
+  Proposed one-shot experiment (needs a live window; evaluate with =M-:= in
+  the text window): from a zero-delay idle timer, print =window-body-width=
+  in pixels, =window-start=, the number of rows, the first 15 rows as
+  =(width height)= from =window-lines-pixel-dimensions= with BODY t, and
+  =window-line-height=.  Questions: is the data available at idle; are
+  justified-row widths about the body width (or less the right reserve);
+  do row heights equal the variable-spacing spacer height.
+
+  Result (MEASURED live, =scrooge.org=, window body 764 px, one run, 24
+  rows): the data /is/ available from a zero-delay idle timer.  Justified
+  non-final rows are exactly 764 px wide (the full body width, so the right
+  reserve is not subtracted and any shortfall is a real defect); final
+  rows are narrower (407, 500); blank separator rows are 5 px wide and 22 px
+  high; text rows are 30 px high (the spacer height); the first visible row
+  was 28 px (inferred: partly scrolled off the top).  =window-line-height=
+  at point returned =(30 14 402 0)=, i.e. height, row index, y, not cut off
+  at the bottom.  Not yet checked: row heights of an /unspaced/ paragraph
+  (expected the natural body height, below 30), and rows containing
+  overlays or citations.
 - *Dispatcher-owned cascade reflow.* The dispatcher could detect cascade
   reflows and run the re-render itself: split =face-extra--dispatch-pass3=
   into the jit-lock entry policy and a policy-free walk, let handlers

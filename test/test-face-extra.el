@@ -29,11 +29,22 @@
   (push spans fe-test--apply-calls))
 (defun fe-test--clear (_cookie) nil)
 
-(defun fe-test--register-prop (sym pass)
-  "Register SYM as a test property at PASS, clobbering any prior entry."
-  (puthash sym (list :pass pass :after nil
-                     :apply #'fe-test--apply
-                     :clear #'fe-test--clear)
+(defvar fe-test-mode t
+  "Stand-in for the minor mode that owns the test properties.")
+
+(defun fe-test--apply-span (beg end value)
+  "Record a pass-1/2 :apply call as (BEG END VALUE)."
+  (push (list beg end value) fe-test--apply-calls))
+
+(defun fe-test--register-prop (sym pass &optional apply-fn)
+  "Register SYM as a test property at PASS, clobbering any prior entry.
+The registry is keyed by (PROPERTY . PASS) and every entry names its
+owning mode (here `fe-test-mode').  APPLY-FN defaults to
+`fe-test--apply'."
+  (puthash (cons sym pass)
+           (list :pass pass :mode 'fe-test-mode :after nil
+                 :apply (or apply-fn #'fe-test--apply)
+                 :clear #'fe-test--clear)
            face-extra--registry)
   (face-extra--sort-pass pass)
   (face-extra--invalidate-all-caches))
@@ -42,7 +53,7 @@
   "Run BODY with a fresh face-extra registry and pass-order tables.
 Restores original values on exit."
   (declare (indent 0))
-  `(let ((face-extra--registry  (make-hash-table :test #'eq))
+  `(let ((face-extra--registry  (make-hash-table :test #'equal))
          (face-extra--pass-order (make-hash-table :test #'eql)))
      ,@body))
 
@@ -247,19 +258,28 @@ Restores original values on exit."
 (ert-deftest fe-registry/define-property-basic ()
   "face-extra-define-property registers the entry correctly."
   (with-clean-registry
-    (face-extra-define-property 'test-prop :pass 1
+    (face-extra-define-property 'test-prop :pass 1 :mode 'fe-test-mode
                                 :apply #'fe-test--apply
                                 :clear #'fe-test--clear)
-    (let ((entry (gethash 'test-prop face-extra--registry)))
+    (let ((entry (gethash '(test-prop . 1) face-extra--registry)))
       (should entry)
       (should (eql 1 (plist-get entry :pass)))
+      (should (eq 'fe-test-mode (plist-get entry :mode)))
       (should (eq #'fe-test--apply (plist-get entry :apply))))))
 
 (ert-deftest fe-registry/invalid-pass-errors ()
   "face-extra-define-property signals on invalid :pass."
   (with-clean-registry
     (should-error
-     (face-extra-define-property 'test-bad :pass 4
+     (face-extra-define-property 'test-bad :pass 4 :mode 'fe-test-mode
+                                 :apply #'fe-test--apply
+                                 :clear #'fe-test--clear))))
+
+(ert-deftest fe-registry/mode-is-required ()
+  "face-extra-define-property signals when :mode is missing."
+  (with-clean-registry
+    (should-error
+     (face-extra-define-property 'test-nomode :pass 1
                                  :apply #'fe-test--apply
                                  :clear #'fe-test--clear))))
 
@@ -267,11 +287,11 @@ Restores original values on exit."
   "face-extra-define-property rejects :after referencing a different pass."
   (with-clean-registry
     ;; Register prop-a at pass 1.
-    (face-extra-define-property 'test-prop-a :pass 1
+    (face-extra-define-property 'test-prop-a :pass 1 :mode 'fe-test-mode
                                 :apply #'fe-test--apply :clear #'fe-test--clear)
     ;; prop-b at pass 2 with :after test-prop-a (pass 1) — must error.
     (should-error
-     (face-extra-define-property 'test-prop-b :pass 2
+     (face-extra-define-property 'test-prop-b :pass 2 :mode 'fe-test-mode
                                  :after '(test-prop-a)
                                  :apply #'fe-test--apply :clear #'fe-test--clear))))
 
@@ -279,9 +299,10 @@ Restores original values on exit."
   "Pass order after registration respects :after constraints."
   (with-clean-registry
     ;; prop-b must run after prop-a (both pass 1).
-    (face-extra-define-property 'prop-a :pass 1
+    (face-extra-define-property 'prop-a :pass 1 :mode 'fe-test-mode
                                 :apply #'fe-test--apply :clear #'fe-test--clear)
-    (face-extra-define-property 'prop-b :pass 1 :after '(prop-a)
+    (face-extra-define-property 'prop-b :pass 1 :mode 'fe-test-mode
+                                :after '(prop-a)
                                 :apply #'fe-test--apply :clear #'fe-test--clear)
     (let ((order (gethash 1 face-extra--pass-order)))
       (should (< (cl-position 'prop-a order)
@@ -337,71 +358,80 @@ Restores original values on exit."
 ;;; Dispatch: collect-spans
 ;;; -----------------------------------------------------------------------
 
-(ert-deftest fe-dispatch/collect-spans-basic ()
-  "collect-spans returns triples for faces that carry a registered property."
+(defmacro fe-test--with-dispatch (&rest body)
+  "Run BODY in a test buffer where `face-extra--dispatch' is active.
+`face-extra-mode' is set directly (no hooks installed) and the test mode
+variable is on, outside any typing command."
+  (declare (indent 0))
+  `(with-test-buffer
+     (let ((face-extra-mode t)
+           (face-extra--backend-alist nil)
+           (this-command nil)
+           (fe-test--apply-calls nil))
+       ,@body)))
+
+(ert-deftest fe-dispatch/pass1-applies-per-span-with-the-resolved-value ()
+  "Passes 1-2 call :apply with (BEG END VALUE) for each face span."
   (with-clean-registry
-    (fe-test--register-prop 'span-prop 1)
+    (fe-test--register-prop 'span-prop 1 #'fe-test--apply-span)
     (unwind-protect
         (progn
-          (put 'fe-test-face-a 'span-prop 1.5))
-      (with-test-buffer
-        (insert "hello world")
-        ;; Stamp font-lock-face over positions 1-6 ("hello ").
-        (put-text-property 1 6 'font-lock-face 'fe-test-face-a)
-        (let ((spans-table (face-extra--collect-spans 1 (point-max))))
-          (let ((spans (gethash 'span-prop spans-table)))
-            (should spans)
-            ;; Should have at least one triple covering [1,6).
-            (should (cl-some (lambda (s) (and (= (nth 0 s) 1) (= (nth 1 s) 6)))
-                             spans)))))
+          (put 'fe-test-face-a 'span-prop 1.5)
+          (fe-test--with-dispatch
+            (insert "hello world")
+            ;; Stamp font-lock-face over positions 1-6 ("hello ").
+            (put-text-property 1 6 'font-lock-face 'fe-test-face-a)
+            (face-extra--dispatch 1 (point-max))
+            (should (equal '((1 6 1.5)) fe-test--apply-calls))))
       (setplist 'fe-test-face-a
                 (cl-loop for (k v) on (symbol-plist 'fe-test-face-a) by #'cddr
                          unless (eq k 'span-prop) append (list k v))))))
 
-(ert-deftest fe-dispatch/collect-spans-no-face-no-entry ()
-  "collect-spans produces no entry for positions with no face."
+(ert-deftest fe-dispatch/no-face-no-apply ()
+  "Positions with no face produce no :apply call."
   (with-clean-registry
-    (fe-test--register-prop 'nospan-prop 1)
-    (with-test-buffer
+    (fe-test--register-prop 'nospan-prop 1 #'fe-test--apply-span)
+    (fe-test--with-dispatch
       (insert "plain text")
-      ;; No face properties set.
-      (let ((spans-table (face-extra--collect-spans 1 (point-max))))
-        (should (null (gethash 'nospan-prop spans-table)))))))
+      (face-extra--dispatch 1 (point-max))
+      (should (null fe-test--apply-calls)))))
 
 ;;; -----------------------------------------------------------------------
 ;;; Dispatch guard
 ;;; -----------------------------------------------------------------------
 
-(ert-deftest fe-dispatch/guard-no-local-no-backend ()
-  "face-extra--dispatch is a no-op when local-properties is nil and no backend."
+(ert-deftest fe-dispatch/guard-mode-off-is-a-no-op ()
+  "`face-extra--dispatch' does nothing while `face-extra-mode' is off."
   (with-clean-registry
-    (fe-test--register-prop 'guard-prop 1)
-    (with-test-buffer
-      (let ((face-extra--backend-alist nil)
-            (fe-test--apply-calls nil))
-        (put-text-property 1 1 'font-lock-face 'fe-test-face-a) ; noop on empty buf
-        (face-extra--dispatch 1 1)
-        ;; apply should not have been called.
-        (should (null fe-test--apply-calls))))))
-
-(ert-deftest fe-dispatch/guard-runs-with-local-properties ()
-  "face-extra--dispatch runs when face-extra--local-properties is non-nil."
-  (with-clean-registry
-    (fe-test--register-prop 'run-prop 1)
+    (fe-test--register-prop 'guard-prop 1 #'fe-test--apply-span)
     (unwind-protect
         (progn
-          (put 'fe-test-face-a 'run-prop 1.0))
-      (with-test-buffer
-        (let ((face-extra--backend-alist nil)
-              (fe-test--apply-calls nil))
-          (setq face-extra--local-properties (make-hash-table :test #'equal))
-          (insert "hi")
-          (put-text-property 1 3 'font-lock-face 'fe-test-face-a)
-          (face-extra--dispatch 1 3)
-          ;; apply was called (even if with empty spans for faces not in local-props,
-          ;; it should have been invoked if there are spans).
-          ;; Verify dispatch ran by checking apply-calls accumulated something.
-          (should (not (null fe-test--apply-calls)))))
+          (put 'fe-test-face-a 'guard-prop 1.0)
+          (fe-test--with-dispatch
+            (let ((face-extra-mode nil))
+              (insert "hi")
+              (put-text-property 1 3 'font-lock-face 'fe-test-face-a)
+              (face-extra--dispatch 1 3)
+              (should (null fe-test--apply-calls)))))
+      (setplist 'fe-test-face-a
+                (cl-loop for (k v) on (symbol-plist 'fe-test-face-a) by #'cddr
+                         unless (eq k 'guard-prop) append (list k v))))))
+
+(ert-deftest fe-dispatch/guard-owning-mode-off-skips-the-property ()
+  "A property whose :mode variable is nil is not applied in this buffer."
+  (with-clean-registry
+    (fe-test--register-prop 'run-prop 1 #'fe-test--apply-span)
+    (unwind-protect
+        (progn
+          (put 'fe-test-face-a 'run-prop 1.0)
+          (fe-test--with-dispatch
+            (insert "hi")
+            (put-text-property 1 3 'font-lock-face 'fe-test-face-a)
+            (let ((fe-test-mode nil))
+              (face-extra--dispatch 1 3)
+              (should (null fe-test--apply-calls)))
+            (face-extra--dispatch 1 3)
+            (should (equal '((1 3 1.0)) fe-test--apply-calls))))
       (setplist 'fe-test-face-a
                 (cl-loop for (k v) on (symbol-plist 'fe-test-face-a) by #'cddr
                          unless (eq k 'run-prop) append (list k v))))))
@@ -1510,6 +1540,101 @@ callback.  Tables are copies, so the global registry is untouched."
       (should (= 15 (point)))
       (should (= 1 n))
       (should (= 0 face-extra--chain-hops)))))
+
+;;; Lines crossing the end of the walked range (step 8c item 4)
+
+(defmacro fe-chain--with-ends (ends &rest body)
+  "Run BODY with `vertical-motion' moving to successive ENDS, in a temp buffer.
+Each call goes to the next end in ENDS (the last one repeats) and returns
+1.  `face-extra--run-before-walk' is stubbed to record its arguments in
+`calls', newest first."
+  (declare (indent 1))
+  `(let ((calls nil) (queue (copy-sequence ,ends)) (n 0))
+     (ignore n)
+     (cl-letf (((symbol-function 'vertical-motion)
+                (lambda (&rest _)
+                  (setq n (1+ n))
+                  (goto-char (if (cdr queue) (pop queue) (car queue)))
+                  1))
+               ((symbol-function 'face-extra--run-before-walk)
+                (lambda (b e) (push (list b e) calls))))
+       ,@body)))
+
+(ert-deftest fe-chain/crossing-line-is-laid-out-again-with-tail-cleared ()
+  (fe-chain--with-providers '()
+    (fe-chain--with-ends '(15 15)
+      (face-extra-chain-stats-reset)
+      (face-extra--line-end-from 5 t 10)
+      ;; Laid out (15 > rend 10), tail [10, 15) cleared, laid out again.
+      (should (= 15 (point)))
+      (should (equal '((10 15)) calls))
+      (should (= 2 n))
+      (should (= 1 face-extra--chain-crossings)))))
+
+(ert-deftest fe-chain/crossing-repeats-while-the-end-moves-later ()
+  (fe-chain--with-providers '()
+    ;; Stamped layout 15; unstamped tail gives 18; text newly covered by
+    ;; the line is cleared too and the line ends at 18 again.
+    (fe-chain--with-ends '(15 18 18)
+      (face-extra-chain-stats-reset)
+      (face-extra--line-end-from 5 t 10)
+      (should (= 18 (point)))
+      (should (equal '((15 18) (10 15)) calls))
+      (should (= 3 n))
+      (should (= 1 face-extra--chain-crossings)))))
+
+(ert-deftest fe-chain/crossing-refuses-a-record-end-past-the-range ()
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (p) (+ p 7))))
+    (fe-chain--with-ends '(15 15)
+      (face-extra-chain-stats-reset)
+      ;; The record says 12, past rend 10: not taken.
+      (face-extra--line-end-from 5 t 10)
+      (should (= 15 (point)))
+      (should (= 0 face-extra--chain-hops))
+      (should (= 1 face-extra--chain-crossings)))))
+
+(ert-deftest fe-chain/no-crossing-means-no-extra-work ()
+  ;; Ends inside the range: one layout, nothing cleared.
+  (fe-chain--with-providers '()
+    (fe-chain--with-ends '(15)
+      (face-extra-chain-stats-reset)
+      (face-extra--line-end-from 5 t 20)
+      (should (= 15 (point)))
+      (should (= 1 n))
+      (should-not calls)
+      (should (= 0 face-extra--chain-crossings))))
+  ;; A record end inside the range is still hopped.
+  (fe-chain--with-providers '((a fe-chain-mode-a (lambda (p) (+ p 7))))
+    (fe-chain--with-ends '(99)
+      (face-extra-chain-stats-reset)
+      (face-extra--line-end-from 5 t 20)
+      (should (= 12 (point)))
+      (should (= 0 n))
+      (should (= 1 face-extra--chain-hops))))
+  ;; No range given, or a line that starts at or after its end: no check.
+  (fe-chain--with-providers '()
+    (fe-chain--with-ends '(15)
+      (face-extra-chain-stats-reset)
+      (face-extra--line-end-from 5 t)
+      (face-extra--line-end-from 20 t 20)
+      (should-not calls)
+      (should (= 0 face-extra--chain-crossings)))))
+
+(ert-deftest fe-chain/run-before-walk-calls-enabled-providers-only ()
+  (fe-chain--with-providers '((a fe-chain-mode-a nil)
+                              (b fe-chain-mode-b nil))
+    (let (seen)
+      (puthash '(a . 3) (list :pass 3 :mode 'fe-chain-mode-a :apply #'ignore
+                              :before-pass3-walk
+                              (lambda (b e) (push (list 'a b e) seen)))
+               face-extra--registry)
+      (puthash '(b . 3) (list :pass 3 :mode 'fe-chain-mode-b :apply #'ignore
+                              :before-pass3-walk
+                              (lambda (b e) (push (list 'b b e) seen)))
+               face-extra--registry)
+      (setq fe-chain-mode-b nil)
+      (face-extra--run-before-walk 3 9)
+      (should (equal '((a 3 9)) seen)))))
 
 (ert-deftest fe-chain/mismatch-message-says-where-the-line-stands ()
   (fe-chain--with-providers '()
