@@ -1354,6 +1354,28 @@ Counted in debug mode too, where each is also a check.")
 A visual line that starts inside the range a pass-3 walk cleared and ends
 after it; see `face-extra--settle-crossing-line'.")
 
+(defcustom face-extra-cur-col-motion t
+  "When non-nil, lay out from a known visual line start with CUR-COL 0.
+`vertical-motion' from the middle of a logical line scans from the logical
+line start to point twice; given a CUR-COL argument it scans once.  The
+pass-3 walk and the typing narrowing know where their visual lines start,
+so they pass 0 (see `face-extra--vm1').  Nil makes every call the plain
+`(vertical-motion 1)': use it to compare timings, or if
+`face-extra--curcol-mismatches' is ever not zero.  ARCHITECTURE.org §2.5a,
+step 12."
+  :type 'boolean
+  :group 'face-extra)
+(make-variable-buffer-local 'face-extra-cur-col-motion)
+
+(defvar-local face-extra--curcol-checks 0
+  "Calls of `face-extra--vm1' also made the plain way and compared.")
+
+(defvar-local face-extra--curcol-mismatches 0
+  "Checked calls of `face-extra--vm1' whose two ends disagreed.")
+
+(defvar-local face-extra--curcol-sample-tick 0
+  "Calls of `face-extra--vm1' seen since the counters were reset.")
+
 (defvar-local face-extra--chain-checks 0
   "Hops validated against `vertical-motion' while `face-extra-chain-debug'.")
 
@@ -1397,6 +1419,9 @@ One of `overflow', `underflow', `backflow' or nil.  For the logs.")
   (setq face-extra--chain-hops 0
         face-extra--chain-layouts 0
         face-extra--chain-crossings 0
+        face-extra--curcol-checks 0
+        face-extra--curcol-mismatches 0
+        face-extra--curcol-sample-tick 0
         face-extra--chain-checks 0
         face-extra--chain-mismatches 0
         face-extra--chain-sample-tick 0
@@ -1450,14 +1475,15 @@ is a positive integer N."
   (format (concat "hops=%d layouts=%d checks=%d mismatches=%d sample=%s "
                   "debug=%s narrow-hits=%d narrow-misses=%d narrow-checks=%d "
                   "narrow-start-mismatches=%d narrow-end-mismatches=%d "
-                  "crossings=%d")
+                  "crossings=%d curcol-checks=%d curcol-mismatches=%d")
           face-extra--chain-hops face-extra--chain-layouts
           face-extra--chain-checks face-extra--chain-mismatches
           face-extra-chain-sample (and face-extra-chain-debug t)
           face-extra--narrow-hits face-extra--narrow-misses
           face-extra--narrow-checks face-extra--narrow-mismatches
           face-extra--narrow-end-mismatches
-          face-extra--chain-crossings))
+          face-extra--chain-crossings
+          face-extra--curcol-checks face-extra--curcol-mismatches))
 
 (defvar face-extra--chain-log-session nil
   "Log file to which this Emacs session has already written its marker.
@@ -1556,6 +1582,48 @@ cause can be read off the message."
             face-extra--layout-gen
             (and (current-idle-time) t) this-command)))
 
+(defun face-extra--curcol-validate-p ()
+  "Return non-nil if this `face-extra--vm1' call is to be checked.
+True in `face-extra-chain-debug', and for every Nth call when
+`face-extra-chain-sample' is a positive integer N."
+  (or face-extra-chain-debug
+      (and (natnump face-extra-chain-sample)
+           (> face-extra-chain-sample 0)
+           (zerop (mod (setq face-extra--curcol-sample-tick
+                             (1+ face-extra--curcol-sample-tick))
+                       face-extra-chain-sample)))))
+
+(defun face-extra--vm1 (known)
+  "Move point to the start of the next visual line; return the count.
+Like `(vertical-motion 1)' with `fontification-functions' off.  KNOWN
+non-nil means point is at a visual line start, so the column is 0 and the
+call can pass CUR-COL 0, which skips one of the two scans from the logical
+line start (`face-extra-cur-col-motion'; ARCHITECTURE.org §2.5a, step 12).
+Every Nth such call is also made the plain way from the same start and
+compared; the plain result wins, a disagreement is counted in
+`face-extra--curcol-mismatches' and logged as CURCOL-MISMATCH."
+  (let ((fontification-functions nil))
+    (if (not (and known face-extra-cur-col-motion))
+        (vertical-motion 1)
+      (let* ((start (point))
+             (moved (vertical-motion 1 nil 0)))
+        (if (not (face-extra--curcol-validate-p))
+            moved
+          (let ((fast (point)))
+            (goto-char start)
+            (let ((plain-moved (vertical-motion 1)))
+              (setq face-extra--curcol-checks (1+ face-extra--curcol-checks))
+              (unless (= fast (point))
+                (setq face-extra--curcol-mismatches
+                      (1+ face-extra--curcol-mismatches))
+                (let ((report (format "start=%d cur-col-end=%d plain-end=%d %s"
+                                      start fast (point)
+                                      (face-extra--chain-context
+                                       start (max fast (point))))))
+                  (message "face-extra CURCOL MISMATCH %s" report)
+                  (face-extra--chain-log (concat "CURCOL-MISMATCH " report))))
+              plain-moved)))))))
+
 (defun face-extra--run-before-walk (beg end)
   "Call the `:before-pass3-walk' function of each enabled pass-3 property.
 They clear the stamps in BEG..END so that a layout sees natural widths."
@@ -1566,8 +1634,9 @@ They clear the stamps in BEG..END so that a layout sees natural widths."
       (when (and pre-fn mode (symbol-value mode))
         (funcall pre-fn beg end)))))
 
-(defun face-extra--settle-crossing-line (lbeg lend rend)
+(defun face-extra--settle-crossing-line (lbeg lend rend &optional known)
   "Lay out the line at LBEG again with its tail unstamped; return the count.
+KNOWN non-nil means LBEG is a visual line start (see `face-extra--vm1').
 The line [LBEG, LEND) was laid out while the text past REND, the end of the
 range the walk cleared, still carried justify stamps; stamps only widen, so
 it ended too early.  Clear the stamps in [REND, LEND), lay the line out
@@ -1579,8 +1648,7 @@ covers.  Point is left at the final end; the value is that of the last
     (while (progn
              (face-extra--run-before-walk from lend)
              (goto-char lbeg)
-             (setq moved (let ((fontification-functions nil))
-                           (vertical-motion 1)))
+             (setq moved (face-extra--vm1 known))
              (when (> (point) lend)
                (setq from lend
                      lend (point))
@@ -1606,20 +1674,21 @@ redone by `face-extra--settle-crossing-line'."
                     (face-extra--intact-line-end lbeg)))
          (crossing-p (and rend (< lbeg rend)))
          (hop (and hop0 (not (and crossing-p (> hop0 rend))) hop0))
-         (moved (face-extra--line-end-from-1 lbeg hop rend)))
+         (moved (face-extra--line-end-from-1 lbeg hop rend chain-p)))
     (if (and crossing-p (> (point) rend))
-        (face-extra--settle-crossing-line lbeg (point) rend)
+        (face-extra--settle-crossing-line lbeg (point) rend chain-p)
       moved)))
 
-(defun face-extra--line-end-from-1 (lbeg hop rend)
+(defun face-extra--line-end-from-1 (lbeg hop rend known)
   "Move point to the end of the visual line at LBEG; return a count.
 HOP is the end from an intact stored record, or nil: with it the line is
 not laid out (unless the sampled check validates it).  REND is only used
-to describe a mismatch.  The body of `face-extra--line-end-from'."
+to describe a mismatch.  KNOWN non-nil means LBEG is a visual line start
+\(`face-extra--vm1').  The body of `face-extra--line-end-from'."
   (cond
    ((and hop (face-extra--chain-validate-p))
     (goto-char lbeg)
-    (let ((moved (let ((fontification-functions nil)) (vertical-motion 1)))
+    (let ((moved (face-extra--vm1 known))
           (true  (point)))
       (setq face-extra--chain-hops   (1+ face-extra--chain-hops)
             face-extra--chain-checks (1+ face-extra--chain-checks))
@@ -1640,8 +1709,7 @@ to describe a mismatch.  The body of `face-extra--line-end-from'."
    (t
     (setq face-extra--chain-layouts (1+ face-extra--chain-layouts))
     (goto-char lbeg)
-    (let ((fontification-functions nil))
-      (vertical-motion 1)))))
+    (face-extra--vm1 known))))
 
 ;;;; ------ Typing narrowing from the visual-line cache (step 9) ------
 ;;
@@ -1656,7 +1724,8 @@ BEG is the line start and END the start of the next line, both from
     (let ((fontification-functions nil) beg)
       (vertical-motion 0)
       (setq beg (point))
-      (vertical-motion 1)
+      ;; Point is now at a visual line start.
+      (face-extra--vm1 t)
       (cons beg (point)))))
 
 (defun face-extra--narrow-validate-p ()
@@ -1688,11 +1757,11 @@ wrap had been predicted or found, and what the prediction saw."
 
 (defun face-extra--narrow-end (beg)
   "Return the start of the visual line after the one starting at BEG.
-One `vertical-motion'; leaves point alone."
+One layout call (`face-extra--vm1'; BEG must be a visual line start, as
+the cache and the layout give it); leaves point alone."
   (save-excursion
     (goto-char beg)
-    (let ((fontification-functions nil))
-      (vertical-motion 1))
+    (face-extra--vm1 t)
     (point)))
 
 (defun face-extra--narrow-line (pt)

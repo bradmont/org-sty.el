@@ -1660,6 +1660,59 @@ and after an overflow; =NARROW-END= lines after line entry with =wrap=nil=
 should be gone, =note= should read =rebuilt= (or a reason), and the first
 keystroke on a line should no longer show the full reflow in a profile.
 
+*** Step 12 specifics — one scan per layout call, not two (CUR-COL)
+
+*Measured motivation (profile, thesis buffer, typing near the start of a
+complex paragraph, about 35,600 samples).*  Layout through =vertical-motion=
+was about 19% of all samples: the walk's =face-extra--line-end-from= (reflow
+2,971, forced jit-lock 576, redisplay jit-lock 979) and the typing narrowing
+=face-extra--narrow-line= (redisplay 1,441, forced jit-lock 818).  Another
+9.6% was =text-align--stamp=, mostly =window-text-pixel-size= per changed
+line.  Half of the narrowing cost was the cache-miss path (two calls).  See
+AGENTS.md for the whole profile.
+
+*Where a layout call spends its time (read from Emacs 30.2 =indent.c= and
+=xdisp.c=, not timed).*  =vertical-motion= from a position that is not at a
+logical line start does two scans from the logical line start to point:
+=start_display= scans once to learn the continuation width (when wrapping is
+on), and =Fvertical_motion= then does =reseat_at_previous_visible_line_start=
+plus =move_it_to PT= a second time, unless CUR-COL is given
+(=start_x_given=), in which case the iterator is used as =start_display= left
+it, with =hpos= and =current_x= set from CUR-COL.  A call from visual line k
+therefore costs about 2k+1 line layouts and a walk of N lines about N^2.
+(=window-text-pixel-size= has only the first scan, so it is not affected.)
+
+*Design.*
+1. =face-extra--next-visual-start= (called with point at a KNOWN visual line
+   start) moves to the start of the next visual line with
+   =(vertical-motion 1 nil 0)=: CUR-COL 0 is the true column of a visual line
+   start, so the result is the same as =(vertical-motion 1)= and the second
+   scan is skipped.  It is NOT valid from a position inside a row (the
+   column would be wrong), so it is used only where the caller knows the
+   start: the walk's layout when CHAIN-P holds, the crossing settle, the
+   narrowing's end from a cached or just-computed start.  Everything else
+   (=vertical-motion 0=, calls from arbitrary positions) is unchanged.
+2. Switch: =face-extra-cur-col-motion= (defcustom, default t); nil uses the
+   plain call everywhere, to compare timings or if the result is ever wrong.
+3. Validation: every Nth call (=face-extra-chain-sample=, its own tick) is
+   also made the plain way from the same start and compared; on disagreement
+   the plain result wins, =face-extra--curcol-mismatches= is counted and a
+   =CURCOL-MISMATCH= line is logged with the context.  Checks are counted in
+   =face-extra--curcol-checks=; both are in the counter summary.
+4. Not changed: =vertical-motion 0= (needs the real column of point), the
+   walk's hops, the stamp's =window-text-pixel-size=.
+
+*Check.*  Batch: with a stubbed =vertical-motion=, the known-start sites pass
+CUR-COL 0 and others do not; the switch off gives the plain call; a sampled
+disagreement counts, logs and keeps the plain end.  Not testable in batch
+(it uses a different =vertical-motion=): whether the two ends agree and the
+saving.  Live: =CURCOL-MISMATCH= should never appear in the log; the
+profile's =line-end-from= and =narrow-end= should drop by up to half (the
+expected saving is about 8% of all samples; a hypothesis until measured).
+The one-shot comparison, with point in a long paragraph:
+=(vertical-motion 1 nil nil)= against =(vertical-motion 1 nil 0)= over every
+visual line, comparing the end positions and timing both.
+
 *** Implementation order
 
 1. Two-marker cache, after-change coherence, =face-extra-vline-invalidate=,
@@ -1706,8 +1759,8 @@ keystroke on a line should no longer show the full reflow in a profile.
    cases).  Live behaviour, in particular deletion after the step-1
    regression, is not yet confirmed.
 3. (Chunks 3a, 3b, 3c — see "Step 3 specifics"; DONE, committed as
-   =2942a3b=.  3d, safe deletions keeping the visual-line cache, is the
-   remaining chunk.)
+   =2942a3b=; 3d, safe deletions keeping the visual-line cache, DONE as
+   =2ef4e76=.)
    Move the char-width cache and point-line natural-width tracking from
    =text-align= to =face-extra= (§7.3); =:reserve= moved to step 4.  The word-width
    inputs to the wrap predictions use the exactness rule (see "Per-line BOL
@@ -1717,8 +1770,10 @@ keystroke on a line should no longer show the full reflow in a profile.
    the shared natural width; =:reserve= for =avail=.  =natural= keeps the
    trailing break space (see 3d); check whether centre/right then look
    visibly off by a space before adding any correction.  Design and chunks
-   4a–4d: see "Step 4 specifics" (design only, nothing implemented).
-5. Natural width for final lines.  Design: "Step 5 specifics".
+   4a–4d: see "Step 4 specifics".  4a–4c DONE (=ee0f903=, =190cbb8=); 4d
+   (right margin) not started, not promised.
+5. Natural width for final lines.  Design: "Step 5 specifics".  DONE
+   (=5cd3ebf=).
 6. Typing gate between commands.  Design: "Step 6 specifics".  DONE.
 7. Typing must not process the chunks ahead.  Design: "Step 7 specifics".
    DONE (committed =b2e87e9=).
@@ -1729,13 +1784,25 @@ keystroke on a line should no longer show the full reflow in a profile.
    except the =window-end= experiment; 8d (predicted ends) optional,
    deferred.
 9. Typing narrowing from the visual-line cache.  Design: "Step 9
-   specifics".  Implemented (start from the cache, end by one layout), batch-tested;
-   live check pending.
+   specifics".  DONE (committed =398d12a=), checked live.
 10. A typed space ring-walks its width before the reflow.  Design: "Step 10
-   specifics".  Implemented, batch-tested; live check pending.
-11. A cold space ring is rebuilt from the line's stamps before an insertion.
-   Design: "Step 11 specifics".  Implemented (inserts only), batch-tested;
-   live check pending.  Deletions next.
+   specifics".  DONE (committed =398d12a=), checked live.
+11. A cold space ring is rebuilt from the line's stamps before an insertion
+   or deletion.  Design: "Step 11 specifics".  DONE (=ec0d333= inserts,
+   =f4e0284= deletes incl. deleted spaces), checked live.
+    8c item 4 (lines crossing the walk's end): DONE (=66af998=), counter
+    =crossings= live-checked so far (3 settled, 0 hop mismatches).
+12. One scan per layout call: =vertical-motion 1= with CUR-COL 0 from a
+   known visual line start.  Design: "Step 12 specifics".  Implemented and
+   live-checked: 643 sampled checks, 0 mismatches.  MEASURED with
+   =test/typing-bench.el= (identical simulated typing, mid-paragraph, settings
+   alternated, 6 rounds): median 439 ms per keystroke plain vs 338 ms with
+   CUR-COL (about 23%), per-round ranges 423–457 vs 331–340 (no overlap).
+   Profiles of typing near a paragraph's start showed no change (expected:
+   the saved rescan grows with the visual line's index in its paragraph).
+   The bench costs several times what real typing does (inferred from the
+   profile sample counts; cause not yet found), so read it as a relative
+   comparison only.
 
 *** Ideas to investigate later (not planned work)
 
@@ -1833,6 +1900,24 @@ keystroke on a line should no longer show the full reflow in a profile.
   at the bottom.  Not yet checked: row heights of an /unspaced/ paragraph
   (expected the natural body height, below 30), and rows containing
   overlays or citations.
+- *Discerning kerning (refinement; explicitly NOT for branch
+  =vline-markers=).* Only relevant if a predictor of natural line widths
+  from per-character advances exists (step 8d, predicted line ends, or the
+  ripple's natural-width estimate).  Kerning, ligatures and shaping make a
+  real run no wider than the sum of its character advances (inferred, not
+  measured), so such a predictor errs towards short lines, the safe side.
+  The idea: at idle, read the rendered row widths with
+  =window-lines-pixel-dimensions= (see the measured result above) and
+  compare them with the predicted natural widths for the same rows (rows
+  mapped through our own line records from =window-start=).  A consistent
+  shortfall per face and font is the kerning/ligature bias; learn it per
+  =(face . font)= and feed it back as a correction to the predictor, instead
+  of re-measuring every line with =window-text-pixel-size=.  Cheap (no
+  layout) but only meaningful for lines with no overlays, raised spans or
+  invisible text.  Open question, unmeasured: whether the fonts in use
+  (Times New Roman body, Iosevka Aile floor) kern at all in this Emacs
+  build; the first step would be a one-shot comparison of a plain row's
+  rendered width against the sum of its cached character widths.
 - *Dispatcher-owned cascade reflow.* The dispatcher could detect cascade
   reflows and run the re-render itself: split =face-extra--dispatch-pass3=
   into the jit-lock entry policy and a policy-free walk, let handlers

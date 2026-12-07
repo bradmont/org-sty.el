@@ -1165,7 +1165,26 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
   under a `display`-keyed cache entry (the stamped width), so the handler
   overwrites the context's `edit-px` with the natural width, otherwise
   `face-extra--update-natural` stores a natural width too small by the extra.
-- **Crossing-`rend` fix (8c item 4; implemented, not yet live-checked):**
+- **Step 12 (implemented; live-checked, 0 mismatches in 643 checks;
+  measured 23% faster mid-paragraph in `test/typing-bench.el`, no change
+  typing near a paragraph's start): `CUR-COL` 0 from a known
+  visual line start.**  Profile (typing near the start of a complex
+  paragraph, about 35,600 samples): `vertical-motion` layout about 19%
+  (walk `line-end-from` 8.3% in the reflow, `narrow-line` 6.3%), stamp
+  measurement 9.6%, passes 0–2 under font-lock 14.4% (`body-face--org-add-face`
+  5.2%), reflow total 40% of which 18% is the forced jit-lock (work redisplay
+  would do anyway), Org's own keywords about 20% and unfontify 5%.  Reading
+  `indent.c`/`xdisp.c`: `vertical-motion` from mid-logical-line scans from the
+  logical line start twice, and once when CUR-COL is given.  New
+  `face-extra--vm1 (known)` is used by the walk's layout (`chain-p`), the
+  crossing settle and the narrowing; `face-extra-cur-col-motion` (default t)
+  switches it; every Nth call (`face-extra-chain-sample`) is also made the
+  plain way, the plain end wins, `curcol-checks=`/`curcol-mismatches=` in the
+  log summary and `CURCOL-MISMATCH` lines.  Design: ARCHITECTURE.org "Step 12
+  specifics".  Check live: no `CURCOL-MISMATCH` (none so far).  The
+  typing-bench file is an untracked personal helper (not committed).
+- **Crossing-`rend` fix (8c item 4; committed `66af998`, live-checked so
+  far: 3 settled, 0 hop mismatches):**
   `face-extra--line-end-from` (now given `rend` for this) refuses a record
   end past `rend` and, when a layout ends past `rend`, calls
   `face-extra--settle-crossing-line`: clear the stamps in [`rend`, end)

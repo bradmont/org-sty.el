@@ -1636,6 +1636,87 @@ Each call goes to the next end in ENDS (the last one repeats) and returns
       (face-extra--run-before-walk 3 9)
       (should (equal '((a 3 9)) seen)))))
 
+;;; One scan per layout call: CUR-COL 0 from a known start (step 12)
+
+(defmacro fe-chain--with-motion (end-fast end-plain &rest body)
+  "Run BODY with `vertical-motion' stubbed, recording its arguments.
+A call given CUR-COL goes to END-FAST, any other to END-PLAIN.  The calls
+are in `vm-calls' (newest first), each as (LINES WINDOW CUR-COL)."
+  (declare (indent 2))
+  `(let ((vm-calls nil))
+     (cl-letf (((symbol-function 'vertical-motion)
+                (lambda (lines &optional win col)
+                  (push (list lines win col) vm-calls)
+                  (goto-char (if col ,end-fast ,end-plain))
+                  1)))
+       ,@body)))
+
+(ert-deftest fe-chain/vm1-passes-cur-col-only-from-a-known-start ()
+  (fe-chain--with-providers '()
+    (fe-chain--with-motion 15 15
+      (goto-char 5)
+      (face-extra--vm1 t)
+      (face-extra--vm1 nil)
+      (should (equal '((1 nil nil) (1 nil 0)) vm-calls)))))
+
+(ert-deftest fe-chain/vm1-switch-off-is-the-plain-call ()
+  (fe-chain--with-providers '()
+    (fe-chain--with-motion 15 15
+      (setq face-extra-cur-col-motion nil)
+      (goto-char 5)
+      (face-extra--vm1 t)
+      (should (equal '((1 nil nil)) vm-calls)))))
+
+(ert-deftest fe-chain/vm1-sample-agrees-or-the-plain-end-wins ()
+  ;; Agreement: both calls made, nothing counted as a mismatch.
+  (fe-chain--with-providers '()
+    (fe-chain--with-motion 15 15
+      (face-extra-chain-stats-reset)
+      (setq face-extra-chain-sample 1)
+      (goto-char 5)
+      (face-extra--vm1 t)
+      (should (= 15 (point)))
+      (should (= 2 (length vm-calls)))
+      (should (= 1 face-extra--curcol-checks))
+      (should (= 0 face-extra--curcol-mismatches))))
+  ;; Disagreement: the plain end wins and is counted.
+  (fe-chain--with-providers '()
+    (fe-chain--with-motion 15 12
+      (face-extra-chain-stats-reset)
+      (setq face-extra-chain-sample 1)
+      (goto-char 5)
+      (cl-letf (((symbol-function 'message) #'ignore))
+        (face-extra--vm1 t))
+      (should (= 12 (point)))
+      (should (= 1 face-extra--curcol-checks))
+      (should (= 1 face-extra--curcol-mismatches))))
+  ;; Sampling off: a single call, no check.
+  (fe-chain--with-providers '()
+    (fe-chain--with-motion 15 12
+      (face-extra-chain-stats-reset)
+      (setq face-extra-chain-sample nil)
+      (goto-char 5)
+      (face-extra--vm1 t)
+      (should (= 15 (point)))
+      (should (= 1 (length vm-calls)))
+      (should (= 0 face-extra--curcol-checks)))))
+
+(ert-deftest fe-chain/walk-layout-uses-cur-col-only-from-a-known-start ()
+  (fe-chain--with-providers '()
+    (fe-chain--with-motion 15 15
+      (face-extra--line-end-from 5 t)
+      (should (equal '((1 nil 0)) vm-calls))))
+  (fe-chain--with-providers '()
+    (fe-chain--with-motion 15 15
+      (face-extra--line-end-from 5 nil)
+      (should (equal '((1 nil nil)) vm-calls)))))
+
+(ert-deftest fe-chain/narrow-end-uses-cur-col ()
+  (fe-chain--with-providers '()
+    (fe-chain--with-motion 15 15
+      (should (= 15 (face-extra--narrow-end 5)))
+      (should (equal '((1 nil 0)) vm-calls)))))
+
 (ert-deftest fe-chain/mismatch-message-says-where-the-line-stands ()
   (fe-chain--with-providers '()
     (let ((s (face-extra--chain-describe 5 30 20 25)))
@@ -1668,7 +1749,9 @@ Each call goes to the next end in ENDS (the last one repeats) and returns
   (fe-chain--with-providers '((a fe-chain-mode-a (lambda (p) (+ p 10))))
     (fe-chain--with-layout-counter n
       (face-extra-chain-stats-reset)
-      (setq face-extra-chain-sample 3)
+      (setq face-extra-chain-sample 3
+            ;; The CUR-COL check has its own tick and would add layouts.
+            face-extra-cur-col-motion nil)
       (dotimes (_ 9) (face-extra--line-end-from 5 t))
       (should (= 9 face-extra--chain-hops))
       (should (= 3 face-extra--chain-checks))
@@ -1848,7 +1931,9 @@ Each call goes to the next end in ENDS (the last one repeats) and returns
 (ert-deftest fe-narrow/sample-agrees-with-the-layout ()
   (fe-narrow--with-grid n
     (face-extra--vline-set 11 21)
-    (setq face-extra-chain-sample 2)
+    ;; The CUR-COL check has its own tick and would add layouts.
+    (setq face-extra-chain-sample 2
+          face-extra-cur-col-motion nil)
     (dotimes (_ 4) (face-extra--narrow-line 15))
     (should (= 4 face-extra--narrow-hits))
     (should (= 2 face-extra--narrow-checks))
