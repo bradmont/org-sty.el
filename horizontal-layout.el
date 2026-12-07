@@ -836,7 +836,8 @@ a warm ring; consumed by `text-align--post-command-reverse-ring-walk'.")
 
 (defvar-local text-align--pending-action nil
   "Post-change action chosen by `text-align--pre-change', or nil.
-One of `reflow', `ring-walk', `reverse-ring-walk', `delete-restamp'.
+One of `reflow', `space-reflow', `ring-walk', `reverse-ring-walk',
+`delete-restamp'.
 Consumed (and cleared) by `text-align--post-change', which face-extra
 calls once after the edit, before redisplay.  Replaces the four
 one-shot `post-command-hook' functions this state machine used to
@@ -2099,6 +2100,16 @@ Clears the action."
      (t
       (pcase action
         ('reflow            (text-align--post-command-reflow ctx))
+        ;; A typed space on a warm ring: take its width back from the ring
+        ;; first, so the reflow's forced jit-lock sees a line of the zone's
+        ;; width, not one a space too wide (which wraps its last word down).
+        ;; The ring lacks the new gap, so it is dropped before the reflow
+        ;; rebuilds it.
+        ('space-reflow
+         (text-align--post-command-ring-walk ctx)
+         (setq text-align--space-ring      nil
+               text-align--ring-cursor-idx nil)
+         (text-align--post-command-reflow ctx))
         ('ring-walk         (text-align--post-command-ring-walk ctx))
         ('reverse-ring-walk (text-align--post-command-reverse-ring-walk ctx))
         ('delete-restamp    (text-align--post-command-delete-restamp ctx)))))))
@@ -2119,8 +2130,8 @@ When the ring is stale, clears stamps as a fallback.
 For self-inserting commands:
 - predicted overflow: clear the next line's stamps (clean geometry) and
   reflow after the edit;
-- ring valid for this line: `ring-walk' (a space invalidates the ring and
-  reflows);
+- ring valid for this line: `ring-walk'; a space `space-reflow' (reclaim
+  its width from the ring, then discard the ring and reflow);
 - otherwise reflow, first clearing the next line's stamps when the line's
   natural width is unknown (no data: be conservative)."
   (setq text-align--pending-action nil)
@@ -2148,10 +2159,12 @@ For self-inserting commands:
         (if (eq last-command-event ?\s)
             (progn
               (when text-align--debug
-                (message "jd pre: SPACE warm — invalidating, scheduling reflow"))
-              (setq text-align--space-ring       nil
-                    text-align--ring-cursor-idx  nil)
-              (setq text-align--pending-action 'reflow))
+                (message "jd pre: SPACE warm — ring-walk, then reflow"))
+              ;; The ring stays: post-change reclaims the space's width from
+              ;; it before the reflow, so the line the reflow's forced
+              ;; jit-lock lays out is not too wide (ARCHITECTURE.org, step
+              ;; 10).  The reflow then discards it (it lacks the new gap).
+              (setq text-align--pending-action 'space-reflow))
           (when text-align--debug
             (message "jd pre: ring-walk scheduled (warm)"))
           (setq text-align--pending-action 'ring-walk)))

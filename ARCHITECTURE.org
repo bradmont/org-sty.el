@@ -1393,6 +1393,139 @@ the stored records for the line's end before it lays the line out.
 *Not changed.*  Typing still never walks chunks ahead of the edit (step 7).
 Right-margin and justify-overflow bugs are separate.
 
+*** Step 9 specifics — typing narrowing from the visual-line cache
+
+*Where the cost is (read; the share is inferred, not measured).*  The
+pass-3 typing branch of =face-extra--dispatch-pass3= narrows the range to
+the edited visual line with =vertical-motion 0= then =vertical-motion 1=
+from =pt= (=face-extra--typing-edit-pos=, normally the pre-edit BOL).  The
+walk's first line then calls =face-extra--line-end-from=, which lays the
+edited line out again (its record is stale, so no hop).  Each
+=vertical-motion= lays the logical line out from its start (cost linear in
+the position reached), so one jit-lock call during typing costs about
+three layouts, on every call, and the narrowing is the only one of them
+that already has the answer: =face-extra--pre-command= put the edited
+line's two BOLs in the visual-line cache and the cache follows the edit.
+
+*First version, and why it was dropped (measured).*  The first version
+took both ends from the cache (=beg= = vb, =end= = vn).  A live session
+with the sampled check logged 28 mismatches in 97 checks while typing
+across line ends, and every one had the same shape: the cached start was
+right, the cached end was LATER than the layout's, by one word (4 to 14
+characters).  A word had wrapped down, which the cache cannot see (nothing
+refreshes it unless a reflow runs, and a wrap that was not predicted
+does not run one).  The too-long end made the walk cover part of the next
+line, which then crossed =rend= (the 8c item 4 case): six new
+=crosses-rend= hop mismatches appeared in the same session, each at one of
+these keystrokes.  The cached start was never wrong in the 28.  Profile
+(same session): the SELF time of =face-extra--dispatch-pass3= under
+redisplay went from about 12% to nothing, so the narrowing pair was the
+cost; keeping part of that gain without trusting vn is the design below.
+
+*Design (as built).*
+1. In the narrowing, when =face-extra-vline-beg= (vb) and
+   =face-extra-vline-next-beg= (vn) are both valid and =vb <= pt < vn=,
+   set =beg= to vb and compute =end= with ONE =vertical-motion 1= from vb
+   (=face-extra--narrow-end=).  vn is used only to decide that the cache
+   holds the line at =pt=, never as the end.  The result is the same pair
+   the two =vertical-motion= calls returned, so the paragraph-final test on
+   =(char-after (1- end))= is unchanged.  Otherwise (cache dropped by a
+   newline, a deletion, a width change; =pt= outside the cached line, as in
+   a backflow edit whose =start-beg= is the previous line) fall back to the
+   =vertical-motion= pair.  A chunk that starts mid-line is fine: =beg= may
+   then be before the chunk, as the =vertical-motion 0= result was.
+2. The walk's own layout of the first line stays.  It runs after the
+   =:before-pass3-walk= pre-clear, so it sees natural widths, while the
+   narrowing's end was laid out with the justify stamps on; the two can
+   differ by the known one-pixel overflow.  Saving: three layouts to two
+   per call (about a third of the narrowing's cost, not all of it).
+3. The cache is a hint, not an authority (§2.5a): its end is not used
+   here for the reason above; its start is, and is checked.
+4. *Validation.*  =face-extra-chain-sample= (the same N as the hop check,
+   its own tick) lays the line out with =vertical-motion 0/1= for every Nth
+   cache-based narrowing.  A wrong START is counted, messaged and logged as
+   =NARROW-MISMATCH=, and the layout wins.  With the start right, the
+   cached END is compared too: a difference is counted in
+   =face-extra--narrow-end-mismatches= and logged to the file only (it is
+   frequent) as =NARROW-END=, with what the wrap prediction saw (=wrap=
+   as the handlers received it, =predicted=, =natural=, =avail=,
+   =edit-px=, =bound=, =final=).  Always-on integer counters:
+   =face-extra--narrow-hits=, =-misses=, =-checks=, =-mismatches= (start),
+   =-end-mismatches=, reset by =face-extra-chain-stats-reset= and part of
+   every counter summary in the log.
+5. *Wrap events drop the cache at once.*  =face-extra--post-command= calls
+   =face-extra-vline-invalidate= whenever the wrap is non-nil (predicted
+   before the edit, or found by =face-extra--update-natural=), before the
+   handlers run.  A wrap moves a line end the cache still holds, and the
+   reflow's =face-extra-vline-refresh= comes only after its forced
+   jit-lock (=window-end=), which reaches the typing narrowing first.  The
+   handlers read the line context, not the cache, so they are unaffected
+   (the ring-live tests use the context while typing); the next typing
+   command recomputes the cache (a miss: two layouts).  The pre-command
+   does NOT drop it on a prediction: the pre-change handlers run with the
+   edit not yet made.
+6. *What the end log is for.*  After 5, a stale cached end with a wrap
+   recorded cannot occur through this path; a =NARROW-END= with =wrap=nil=
+   is a wrap nothing predicted or found (an unknown input, the one-word
+   overflow of the stamps, a face or display change).  When those are
+   rare, the cached end can be trusted on keystrokes without a wrap and
+   the narrowing needs no layout at all there; until then it is only
+   measured.  Using it also needs the crossing-=rend= fix (8c item 4).
+   The same stale end is reused by =face-extra--pre-command='s "hit" path
+   on the next keystroke; step 5 removes the predicted cases of that too.
+
+*Not changed.*  Passes 1-2 narrowing (logical line, no layout), the walk,
+the pre-clear, the reflow.  =face-extra--pre-command='s own use of the
+cache.
+
+*** Step 10 specifics — a typed space reclaims its width before the reflow
+
+*The gap (read; the effect measured through the sampled narrowing check).*
+Every self-inserted character other than a space is handled on a warm
+ring by =text-align--post-command-ring-walk=, in the post-change phase:
+the typed character's width is taken back from the ring's stamped spaces,
+so the stamped line is again exactly the zone wide before anything lays it
+out.  Nothing needs a pre-clear because nothing lays the window out between
+the insertion and the post-command hook (redisplay comes after it).  A
+space took the other road: =text-align--pre-change= discarded the ring and
+chose =reflow=, because the new gap is not in the ring.  But the reflow's
+first act is =(window-end win t)=, which forces jit-lock, so a layout of
+the line ran while it held its old stamps plus the new space (about the
+space's width too wide) and wrapped its last word down.  The typing
+narrowing, run inside that forced jit-lock, then took a range end from the
+transient wrap (the =NARROW-END= lines in the log: =wrap=nil=, natural plus
+width well under =avail=, key =SPC=), and the walk's natural layout of the
+first line ended past that range (the crossing-=rend= class).
+
+*Design.*
+1. =text-align--pre-change=: a space typed on a warm ring with no predicted
+   overflow keeps the ring and sets =pending-action= to =space-reflow=.  A
+   predicted overflow is unchanged (it clears the next line and reflows).
+2. =text-align--post-change=, action =space-reflow=: run
+   =text-align--post-command-ring-walk= (reclaims the space's width from
+   the ring; a no-op if the ring or the space's width is not usable), then
+   discard the ring (it lacks the new gap) and call
+   =text-align--post-command-reflow= as before.  The reflow's forced
+   jit-lock now lays out a line that is not too wide; the reflow's
+   restamp then puts the new gap into the distribution.
+3. A wrap found or predicted still overrides any action: ring discarded, plain
+   reflow.  So a space that really overflows the natural line behaves as
+   before.
+4. For an instant the new space is natural width and the others are
+   narrower by its width; the reflow follows in the same post-command, so
+   it is never redisplayed.
+5. Not covered: the cold-ring branch, which has no ring to walk and keeps
+   the old stamps until its restamp, so the same transient is possible there
+   on any character when the line has no slack.  And the general crossing-
+   =rend= problem (8c item 4): a narrowing end from a layout with stamps on
+   is only a lower bound on the natural line.
+
+*Check.*  Batch: the pre-change/post-change tests (a warm-ring space gives
+=space-reflow=, keeps the ring, and the post-change ring-walks and then
+reflows; a predicted overflow does neither).  Live: after a typed =SPC= the
+log has no =NARROW-END= lines with =wrap=nil=, and the =crosses-rend=
+hop mismatches that follow a space disappear.
+
 *** Implementation order
 
 1. Two-marker cache, after-change coherence, =face-extra-vline-invalidate=,
@@ -1461,6 +1594,11 @@ Right-margin and justify-overflow bugs are separate.
    live (layout share about 49% to about 10%); 8c (cheap items) done
    except the =window-end= experiment; 8d (predicted ends) optional,
    deferred.
+9. Typing narrowing from the visual-line cache.  Design: "Step 9
+   specifics".  Implemented (start from the cache, end by one layout), batch-tested;
+   live check pending.
+10. A typed space ring-walks its width before the reflow.  Design: "Step 10
+   specifics".  Implemented, batch-tested; live check pending.
 
 *** Ideas to investigate later (not planned work)
 

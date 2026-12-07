@@ -1059,6 +1059,36 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
   `face-extra-vline-next-beg`) and fall back to `vertical-motion` only when
   the cache is invalid.  Check first by reading the walk: the narrowing is
   the only `vertical-motion` pair outside `face-extra--line-end-from`.
+  **Step 9:** the narrowing now asks `face-extra--narrow-line`.  First
+  version (both ends from the cache): MEASURED live, the self time of
+  `face-extra--dispatch-pass3` under redisplay went from about 12% to
+  nothing, but 28 of 97 sampled checks disagreed, always with the right
+  start and a cached END too long by a word (a word wrapped down, which the
+  cache does not see), and six new `crosses-rend` hop mismatches came with
+  them.  So the end is no longer taken from the cache: the start is, the
+  end is one `vertical-motion 1` from it (three layouts per call become
+  two).  Not live-checked in this form.  Sampled like the hops
+  (`face-extra-chain-sample`; `NARROW-MISMATCH` in `test/chain-log.txt`
+  now means a wrong cached START); counters `face-extra--narrow-hits`,
+  `-misses`, `-checks`, `-mismatches`, `-end-mismatches`.  Added after the
+  first live test: a wrap event (predicted or found) drops the cache in
+  `face-extra--post-command` before the handlers run, and the sampled check
+  also compares the cached END and logs `NARROW-END` lines (file only) with
+  what the prediction saw (`wrap=`, `predicted=`, `natural=`, `avail=`).
+  Read them: `NARROW-END` with `wrap=nil` is a wrap nothing predicted.  Open:
+  the rest of the 12% needs those to be rare, plus the crossing-`rend` fix
+  (ARCHITECTURE.org Step 9, point 6).  First sampled data (53 checks, 0
+  start mismatches, 5 end mismatches, all `wrap=nil` and all after `SPC`):
+  the layout, not the cache, was the transient one — a typed space
+  discarded the ring and the reflow's forced jit-lock laid the line out with
+  its old stamps plus the space.
+- **Step 10 (implemented, not yet live-checked):** a space typed on a warm
+  ring (no predicted overflow) now ring-walks its width first and then
+  reflows (`space-reflow` in `text-align--pre-change` / `-post-change`;
+  ARCHITECTURE.org "Step 10 specifics").  Check: no `NARROW-END` with
+  `wrap=nil` after `SPC`, and the `crosses-rend` hop mismatches that
+  followed a space gone.  Still open: the cold-ring branch (same transient,
+  no ring) and the crossing-`rend` fix.
   Not ours: `projectile-update-mode-line-on-window-change` 4.5% (it runs
   `all-completions` through orderless), M-x completion 6.6% (profiling
   artefact, see the checklist).

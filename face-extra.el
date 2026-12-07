@@ -1358,14 +1358,48 @@ Counted in debug mode too, where each is also a check.")
 (defvar-local face-extra--chain-sample-tick 0
   "Hops seen since the counters were reset, for `face-extra-chain-sample'.")
 
+;; Typing narrowing from the visual-line cache (step 9; see below).
+
+(defvar-local face-extra--narrow-hits 0
+  "Number of typing narrowings answered by the visual-line cache.")
+
+(defvar-local face-extra--narrow-misses 0
+  "Number of typing narrowings that fell back to `vertical-motion'.")
+
+(defvar-local face-extra--narrow-checks 0
+  "Cache narrowings validated against `vertical-motion'.")
+
+(defvar-local face-extra--narrow-mismatches 0
+  "Validated cache narrowings that disagreed with `vertical-motion'.")
+
+(defvar-local face-extra--narrow-end-mismatches 0
+  "Validated cache narrowings whose cached END was not the layout's.
+Counted only when the start agreed.  The end is not used (see
+`face-extra--narrow-line'); this says how often it could have been.")
+
+(defvar-local face-extra--narrow-sample-tick 0
+  "Cache narrowings seen since the counters were reset, for the sampling.")
+
+(defvar-local face-extra--last-wrap nil
+  "Wrap event of the last typing command, as its handlers received it.
+One of `overflow', `underflow', `backflow' or nil.  For the logs.")
+
+(defvar face-extra--line-ctx)           ; defined with the line context
+
 (defun face-extra-chain-stats-reset ()
-  "Zero the line-record counters in the current buffer."
+  "Zero the line-record and typing-narrowing counters in this buffer."
   (interactive)
   (setq face-extra--chain-hops 0
         face-extra--chain-layouts 0
         face-extra--chain-checks 0
         face-extra--chain-mismatches 0
-        face-extra--chain-sample-tick 0))
+        face-extra--chain-sample-tick 0
+        face-extra--narrow-hits 0
+        face-extra--narrow-misses 0
+        face-extra--narrow-checks 0
+        face-extra--narrow-mismatches 0
+        face-extra--narrow-end-mismatches 0
+        face-extra--narrow-sample-tick 0))
 
 ;; Sampled validation (cheap enough to leave on): every Nth hop is also laid
 ;; out and compared, so the layout cost is about 1/N of the debug mode's.
@@ -1407,21 +1441,45 @@ is a positive integer N."
 
 (defun face-extra--chain-counters ()
   "Return the line-record counters of this buffer as a string."
-  (format "hops=%d layouts=%d checks=%d mismatches=%d sample=%s debug=%s"
+  (format (concat "hops=%d layouts=%d checks=%d mismatches=%d sample=%s "
+                  "debug=%s narrow-hits=%d narrow-misses=%d narrow-checks=%d "
+                  "narrow-start-mismatches=%d narrow-end-mismatches=%d")
           face-extra--chain-hops face-extra--chain-layouts
           face-extra--chain-checks face-extra--chain-mismatches
-          face-extra-chain-sample (and face-extra-chain-debug t)))
+          face-extra-chain-sample (and face-extra-chain-debug t)
+          face-extra--narrow-hits face-extra--narrow-misses
+          face-extra--narrow-checks face-extra--narrow-mismatches
+          face-extra--narrow-end-mismatches))
+
+(defvar face-extra--chain-log-session nil
+  "Log file to which this Emacs session has already written its marker.
+Not buffer-local: one marker per session and file, written lazily by the
+first `face-extra--chain-log' call, so loading the library does nothing.")
+
+(defun face-extra--chain-log-write (text)
+  "Append TEXT as one line, with a time stamp and the buffer name, to the log."
+  (write-region (format "%s [%s] %s\n"
+                        (format-time-string "%F %T")
+                        (buffer-name) text)
+                nil face-extra-chain-log-file 'append 'silent))
 
 (defun face-extra--chain-log (text)
   "Append TEXT, with a time stamp and the buffer name, to the log file.
-Does nothing when `face-extra-chain-log-file' is nil.  Errors are
-swallowed: logging must never break a walk."
+Does nothing when `face-extra-chain-log-file' is nil.  The first line a
+session writes to a file is preceded by a \"=== new Emacs session\" marker
+\(pid and start time), so the entries of different runs can be told apart.
+Errors are swallowed: logging must never break a walk."
   (when face-extra-chain-log-file
     (condition-case nil
-        (write-region (format "%s [%s] %s\n"
-                              (format-time-string "%F %T")
-                              (buffer-name) text)
-                      nil face-extra-chain-log-file 'append 'silent)
+        (progn
+          (unless (equal face-extra--chain-log-session
+                         face-extra-chain-log-file)
+            (setq face-extra--chain-log-session face-extra-chain-log-file)
+            (face-extra--chain-log-write
+             (format "=== new Emacs session (pid %d, started %s)"
+                     (emacs-pid)
+                     (format-time-string "%F %T" before-init-time))))
+          (face-extra--chain-log-write text))
       (error nil))))
 
 (defun face-extra--chain-log-summary ()
@@ -1528,6 +1586,102 @@ mismatch.  `face-extra-chain-enabled' nil disables hopping; see also
       (goto-char lbeg)
       (let ((fontification-functions nil))
         (vertical-motion 1))))))
+
+;;;; ------ Typing narrowing from the visual-line cache (step 9) ------
+;;
+;; ARCHITECTURE.org §2.5a, "Step 9 specifics".
+
+(defun face-extra--narrow-layout (pt)
+  "Return (BEG . END) of the visual line containing PT, from the display.
+BEG is the line start and END the start of the next line, both from
+`vertical-motion'; two layouts of the logical line."
+  (save-excursion
+    (goto-char pt)
+    (let ((fontification-functions nil) beg)
+      (vertical-motion 0)
+      (setq beg (point))
+      (vertical-motion 1)
+      (cons beg (point)))))
+
+(defun face-extra--narrow-validate-p ()
+  "Return non-nil if this cache narrowing is to be checked against a layout.
+True in `face-extra-chain-debug', and for every Nth narrowing when
+`face-extra-chain-sample' is a positive integer N."
+  (or face-extra-chain-debug
+      (and (natnump face-extra-chain-sample)
+           (> face-extra-chain-sample 0)
+           (zerop (mod (setq face-extra--narrow-sample-tick
+                             (1+ face-extra--narrow-sample-tick))
+                       face-extra-chain-sample)))))
+
+(defun face-extra--narrow-detail ()
+  "Return a string with the wrap prediction inputs of the current command.
+For the end-mismatch log: whether the cached end was stale although no
+wrap had been predicted or found, and what the prediction saw."
+  (let ((ctx face-extra--line-ctx))
+    (format (concat "wrap=%s predicted=%s natural=%s avail=%s edit-px=%s "
+                    "bound=%s final=%s")
+            face-extra--last-wrap
+            (and ctx (face-extra-line-predicted ctx))
+            (and ctx (face-extra-line-natural ctx))
+            (and ctx (face-extra-line-avail ctx))
+            (and ctx (face-extra-line-edit-px ctx))
+            (and ctx (face-extra-line-edit-px-bound ctx))
+            (and ctx (face-extra-line-final-p ctx)))))
+
+(defun face-extra--narrow-end (beg)
+  "Return the start of the visual line after the one starting at BEG.
+One `vertical-motion'; leaves point alone."
+  (save-excursion
+    (goto-char beg)
+    (let ((fontification-functions nil))
+      (vertical-motion 1))
+    (point)))
+
+(defun face-extra--narrow-line (pt)
+  "Return (BEG . END) of the visual line containing PT, END exclusive.
+BEG comes from the visual-line cache when it is valid and holds PT, with
+no layout; END always from one `vertical-motion' from BEG: the cache's
+next BOL is not used, because it does not see a word that wrapped down
+\(measured: every one of 28 sampled disagreements had the right BEG and a
+cached END too long).  Without a usable cache both come from
+`vertical-motion' (`face-extra--narrow-layout').  Every Nth cache BEG (see
+`face-extra--narrow-validate-p') is compared with the layout, which wins;
+a disagreement is counted, messaged and logged as NARROW-MISMATCH."
+  (let ((vb (face-extra-vline-beg))
+        (vn (face-extra-vline-next-beg)))
+    (if (and vb vn (<= vb pt) (< pt vn))
+        (progn
+          (setq face-extra--narrow-hits (1+ face-extra--narrow-hits))
+          (if (face-extra--narrow-validate-p)
+              (let ((true (face-extra--narrow-layout pt)))
+                (setq face-extra--narrow-checks (1+ face-extra--narrow-checks))
+                (cond
+                 ((/= (car true) vb)
+                  (setq face-extra--narrow-mismatches
+                        (1+ face-extra--narrow-mismatches))
+                  (let ((report
+                         (format "pt=%d cache-beg=%d true-beg=%d %s"
+                                 pt vb (car true)
+                                 (face-extra--chain-context
+                                  (car true) (cdr true)))))
+                    (message "face-extra narrowing MISMATCH %s" report)
+                    (face-extra--chain-log (concat "NARROW-MISMATCH " report))))
+                 ;; The start is right: how often would the cached end have
+                 ;; been too?  Logged to the file only (it is frequent), with
+                 ;; what the wrap prediction saw.
+                 ((/= (cdr true) vn)
+                  (setq face-extra--narrow-end-mismatches
+                        (1+ face-extra--narrow-end-mismatches))
+                  (face-extra--chain-log
+                   (format "NARROW-END pt=%d cache-end=%d true-end=%d %s %s"
+                           pt vn (cdr true) (face-extra--narrow-detail)
+                           (face-extra--chain-context
+                            (car true) (max vn (cdr true)))))))
+                true)
+            (cons vb (face-extra--narrow-end vb))))
+      (setq face-extra--narrow-misses (1+ face-extra--narrow-misses))
+      (face-extra--narrow-layout pt))))
 
 (defun face-extra--record-flushed (b e)
   "Record that [B, E) was flushed, for `face-extra--window-scroll'.
@@ -1851,15 +2005,13 @@ inside the :after advice where `face-extra--dispatch' (passes 1-2) runs."
           (setq beg end))
          ;; Non-final line: narrow to point's visual line.
          (t
-          (save-excursion
-            (goto-char pt)
-            (let ((fontification-functions nil))
-              (vertical-motion 0)
-              (setq beg (point))
-              (vertical-motion 1))
-            ;; Do NOT clip by outer end: paragraph-final guard in
-            ;; text-align--apply needs to see the trailing \\n.
-            (setq end (point)))
+          ;; The visual-line cache supplies the line start when it holds PT
+          ;; (one `vertical-motion' for the end); otherwise two (step 9).
+          ;; Do NOT clip by outer end: paragraph-final guard in
+          ;; text-align--apply needs to see the trailing \\n.
+          (let ((line (face-extra--narrow-line pt)))
+            (setq beg (car line)
+                  end (cdr line)))
           (when text-align--debug
             (message "jd narrow t-branch: beg=%d end=%d char-before-end=%s"
                      beg end (and (> end 0) (char-to-string (char-after (1- end))))))
@@ -2463,6 +2615,14 @@ stored width of the edited line current."
                                         err)
                                nil)))
                (wrap  (or (face-extra-line-predicted ctx) found)))
+          (setq face-extra--last-wrap wrap)
+          ;; A wrap moves a line end that the cache still holds: drop it NOW,
+          ;; not at the end of the reflow (`face-extra-vline-refresh'), whose
+          ;; forced jit-lock reaches the typing narrowing before that.  The
+          ;; handlers read CTX, not the cache; the next typing command
+          ;; recomputes it.
+          (when wrap
+            (face-extra-vline-invalidate 'wrap-event))
           (face-extra--run-change-handlers :post-change ctx wrap))))))
 
 (defun face-extra--vline-validate (why)
@@ -2754,9 +2914,19 @@ with (message \"%S\" face-extra--vline-stats)."
            (fboundp 'text-align-debug-warm-paragraph)))
 
 (defun face-extra-debug-mark (label)
-  "TEMPORARY: put a \"=== LABEL (pt=N)\" separator line in *Messages*."
+  "TEMPORARY: put a \"=== LABEL (pt=N)\" separator in *Messages* and the log.
+The log is `face-extra-chain-log-file', when set.  Also makes sure the
+sampled checks are on in this buffer: if `face-extra-chain-sample' is not a
+positive integer (nil, or `t' by mistake) it is set to 5 here.  The line
+says which value the checks run with."
   (interactive "sLabel: ")
-  (message "=== %s (pt=%d)" label (point)))
+  (unless (and (natnump face-extra-chain-sample)
+               (> face-extra-chain-sample 0))
+    (setq-local face-extra-chain-sample 5))
+  (let ((line (format "=== %s (pt=%d, sample=%d)"
+                      label (point) face-extra-chain-sample)))
+    (message "%s" line)
+    (face-extra--chain-log line)))
 
 (defun face-extra-debug-unit-check ()
   "TEMPORARY: measure what `(space :width 4)' is worth for three faces.

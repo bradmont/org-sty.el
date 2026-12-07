@@ -680,6 +680,75 @@ WRAP is the predicted wrap event."
     (should (eq 'reflow (car r)))
     (should (= 1 (length (cadr r))))))
 
+;; A typed space on a warm ring: ring-walk first, then reflow (step 10).
+
+(defun hl-test--warm-pre-change (event wrap)
+  "Run the insert pre-change on a warm-ring line typing EVENT; return the state.
+Returns (ACTION RING-KEPT CLEARED)."
+  (with-temp-buffer
+    (insert "aa bb cc dd\nee ff\n")
+    (let ((ctx (face-extra--make-line))
+          (cleared nil)
+          (this-command 'self-insert-command)
+          (last-command-event event))
+      (setf (face-extra-line-beg ctx) 1
+            (face-extra-line-next-beg ctx) 13
+            (face-extra-line-final-p ctx) nil
+            (face-extra-line-natural ctx) 700.0
+            (face-extra-line-avail ctx) 800)
+      (setq text-align--pending-action nil
+            text-align--space-ring (list (cons (copy-marker 3) 2))
+            text-align--ring-lbeg 1)
+      (cl-letf (((symbol-function 'text-align--justify-clear)
+                 (lambda (&rest a) (push a cleared)))
+                ((symbol-function 'vertical-motion)
+                 (lambda (&rest _) (goto-char (point-max)) 1)))
+        (text-align--pre-change ctx wrap))
+      (prog1 (list text-align--pending-action
+                   (and text-align--space-ring t)
+                   (length cleared))
+        (setq text-align--pending-action nil
+              text-align--space-ring nil
+              text-align--ring-lbeg nil)))))
+
+(ert-deftest hl/space/warm-ring-space-keeps-the-ring-for-the-ring-walk ()
+  (should (equal '(space-reflow t 0) (hl-test--warm-pre-change ?\s nil))))
+
+(ert-deftest hl/space/warm-ring-letter-is-still-a-plain-ring-walk ()
+  (should (equal '(ring-walk t 0) (hl-test--warm-pre-change ?a nil))))
+
+(ert-deftest hl/space/predicted-overflow-still-reflows-and-clears-next-line ()
+  (should (equal '(reflow t 1) (hl-test--warm-pre-change ?\s 'overflow))))
+
+(defun hl-test--post-change (action wrap)
+  "Run `text-align--post-change' for ACTION and WRAP; return the call order.
+Each element is (CALL RING-PRESENT-AT-THE-CALL)."
+  (with-temp-buffer
+    (let ((calls nil)
+          (ctx (face-extra--make-line)))
+      (setq text-align--pending-action action
+            text-align--space-ring (list (cons (point-marker) 1))
+            text-align--ring-cursor-idx 0)
+      (cl-letf (((symbol-function 'text-align--post-command-ring-walk)
+                 (lambda (_c)
+                   (push (list 'ring-walk (and text-align--space-ring t))
+                         calls)))
+                ((symbol-function 'text-align--post-command-reflow)
+                 (lambda (_c)
+                   (push (list 'reflow (and text-align--space-ring t))
+                         calls))))
+        (text-align--post-change ctx wrap))
+      (nreverse calls))))
+
+(ert-deftest hl/space/post-change-ring-walks-then-reflows-without-the-ring ()
+  ;; The ring-walk sees the ring; the reflow runs after it is dropped.
+  (should (equal '((ring-walk t) (reflow nil))
+                 (hl-test--post-change 'space-reflow nil))))
+
+(ert-deftest hl/space/post-change-overflow-skips-the-ring-walk ()
+  (should (equal '((reflow nil))
+                 (hl-test--post-change 'space-reflow 'overflow))))
+
 (ert-deftest hl/justify-clear/keeps-previous-slack-at-beg ()
   ;; The slack at BEG describes the line before the range; a copy inside
   ;; the range describes a cleared line.

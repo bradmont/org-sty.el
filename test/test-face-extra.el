@@ -809,6 +809,41 @@ The registry is rebound so the real one is untouched."
     ;; The post handler gets the predicted wrap.
     (should (eq 'overflow (nth 1 (car fe-test--post-calls))))))
 
+(ert-deftest fe-wrap/wrap-drops-the-cache-before-the-handlers-run ()
+  (let (seen)
+    (fe-test--with-handlers #'fe-test--pre-handler
+                            (lambda (_ctx _wrap)
+                              (setq seen (list (face-extra-vline-beg)
+                                               (face-extra-vline-next-beg))))
+      (face-extra--vline-set 1 12)
+      (goto-char 5)
+      (cl-letf (((symbol-function 'face-extra--predict-wrap)
+                 (lambda (_ctx) 'overflow)))
+        (let ((this-command 'self-insert-command))
+          (face-extra--pre-command)))
+      ;; Predicting does not drop it (the pre-change handlers read CTX), ...
+      (should (= 1 (face-extra-vline-beg)))
+      (face-extra--post-command)
+      ;; ... the post-command does, before the handlers run (a reflow's
+      ;; forced jit-lock would otherwise narrow with the stale end).
+      (should (equal '(nil nil) seen))
+      (should (eq 'overflow face-extra--last-wrap)))))
+
+(ert-deftest fe-wrap/no-wrap-keeps-the-cache ()
+  (let (seen)
+    (fe-test--with-handlers #'fe-test--pre-handler
+                            (lambda (_ctx _wrap)
+                              (setq seen (face-extra-vline-beg)))
+      (face-extra--vline-set 1 12)
+      (goto-char 5)
+      (cl-letf (((symbol-function 'face-extra--predict-wrap)
+                 (lambda (_ctx) nil)))
+        (let ((this-command 'self-insert-command))
+          (face-extra--pre-command)))
+      (face-extra--post-command)
+      (should (= 1 seen))
+      (should-not face-extra--last-wrap))))
+
 (defmacro fe-test--with-fake-prev-line (prev calls &rest body)
   "Run BODY with `vertical-motion' -1 stubbed to land on PREV.
 CALLS is a symbol counting the calls."
@@ -1558,7 +1593,8 @@ callback.  Tables are copies, so the global registry is untouched."
             (setq face-extra--chain-summary-time
                   (- (float-time) face-extra--chain-summary-interval 1))
             (face-extra--chain-log-summary)
-            (should (= 2 (with-temp-buffer
+            ;; Two summaries, after the session marker.
+            (should (= 3 (with-temp-buffer
                            (insert-file-contents file)
                            (count-lines (point-min) (point-max)))))))
       (delete-file file)))
@@ -1567,6 +1603,58 @@ callback.  Tables are copies, so the global registry is untouched."
     (let ((face-extra-chain-log-file nil))
       (face-extra--chain-log-summary)
       (should-not face-extra--chain-summary-time))))
+
+(ert-deftest fe-chain/log-marks-the-session-once-per-file ()
+  (let ((file  (make-temp-file "fe-chain-log"))
+        (file2 (make-temp-file "fe-chain-log")))
+    (unwind-protect
+        (with-temp-buffer
+          (let ((face-extra--chain-log-session nil)
+                (face-extra-chain-log-file file))
+            (face-extra--chain-log "one")
+            (face-extra--chain-log "two")
+            (let ((log (with-temp-buffer (insert-file-contents file)
+                                         (buffer-string))))
+              (should (string-match-p
+                       (rx bos (* nonl) "=== new Emacs session (pid "
+                           (+ digit) ", started " (+ nonl) "\n"
+                           (* nonl) "one\n" (* nonl) "two\n" eos)
+                       log)))
+            ;; Another file is a new log: it gets its own marker.
+            (setq face-extra-chain-log-file file2)
+            (face-extra--chain-log "three")
+            (should (string-match-p
+                     "=== new Emacs session"
+                     (with-temp-buffer (insert-file-contents file2)
+                                       (buffer-string))))))
+      (delete-file file)
+      (delete-file file2))))
+
+(ert-deftest fe-chain/debug-mark-goes-to-messages-and-log ()
+  (let ((file (make-temp-file "fe-chain-log")) (msg nil))
+    (unwind-protect
+        (with-temp-buffer
+          (insert "abc")
+          (let ((face-extra--chain-log-session nil)
+                (face-extra-chain-log-file file))
+            (cl-letf (((symbol-function 'message)
+                       (lambda (fmt &rest args)
+                         (setq msg (apply #'format fmt args)))))
+              (face-extra-debug-mark "typing at end"))
+            (should (equal "=== typing at end (pt=4, sample=5)" msg))
+            (should (string-match-p
+                     "=== typing at end (pt=4, sample=5)\n"
+                     (with-temp-buffer (insert-file-contents file)
+                                       (buffer-string))))))
+      (delete-file file))))
+
+(ert-deftest fe-chain/debug-mark-turns-sampling-on-only-when-it-is-off ()
+  (cl-letf (((symbol-function 'message) #'ignore))
+    (dolist (case '((nil . 5) (t . 5) (0 . 5) (-3 . 5) (1 . 1) (7 . 7)))
+      (with-temp-buffer
+        (setq face-extra-chain-sample (car case))
+        (face-extra-debug-mark "x")
+        (should (equal (cdr case) face-extra-chain-sample))))))
 
 (ert-deftest fe-chain/log-failure-never-breaks-the-walk ()
   (with-temp-buffer
@@ -1581,6 +1669,127 @@ callback.  Tables are copies, so the global registry is untouched."
       (setq g face-extra--layout-gen)
       (face-extra-bump-layout-gen)
       (should (/= g face-extra--layout-gen)))))
+
+;;; Typing narrowing from the visual-line cache (step 9)
+
+(defmacro fe-narrow--with-grid (var &rest body)
+  "Run BODY in a 100-char buffer whose visual lines are 10 chars: 1-11, 11-21...
+`vertical-motion' is stubbed accordingly and its calls counted in VAR."
+  (declare (indent 1))
+  `(with-temp-buffer
+     (insert (make-string 100 ?x))
+     (let ((,var 0))
+       (face-extra-chain-stats-reset)
+       (face-extra-vline-invalidate)
+       (cl-letf (((symbol-function 'vertical-motion)
+                  (lambda (lines &rest _)
+                    (setq ,var (1+ ,var))
+                    (let ((bol (1+ (* 10 (/ (1- (point)) 10)))))
+                      (goto-char (min (point-max) (+ bol (* 10 lines)))))
+                    lines)))
+         ,@body))))
+
+(ert-deftest fe-narrow/cache-hit-lays-out-the-end-only ()
+  (fe-narrow--with-grid n
+    (face-extra--vline-set 11 21)
+    (should (equal '(11 . 21) (face-extra--narrow-line 15)))
+    (should (equal '(11 . 21) (face-extra--narrow-line 11)))
+    (should (= 2 n))                    ; one layout per call, not two
+    (should (= 2 face-extra--narrow-hits))
+    (should (= 0 face-extra--narrow-misses))))
+
+(ert-deftest fe-narrow/stale-cached-end-is-not-used ()
+  ;; A word wrapped down: the line is really 11-21, the cache says 11-25.
+  (fe-narrow--with-grid n
+    (face-extra--vline-set 11 25)
+    (should (equal '(11 . 21) (face-extra--narrow-line 15)))
+    (should (= 0 face-extra--narrow-mismatches))))
+
+(ert-deftest fe-narrow/no-cache-or-pt-outside-lays-out ()
+  (fe-narrow--with-grid n
+    ;; No cache.
+    (should (equal '(11 . 21) (face-extra--narrow-line 15)))
+    (should (= 2 n))
+    (should (= 1 face-extra--narrow-misses))
+    ;; Cache holds another line: PT at the next BOL (exclusive end) and
+    ;; before the line (a backflow edit starts on the previous line).
+    (face-extra--vline-set 11 21)
+    (should (equal '(21 . 31) (face-extra--narrow-line 21)))
+    (should (equal '(1 . 11) (face-extra--narrow-line 5)))
+    (should (= 6 n))
+    (should (= 3 face-extra--narrow-misses))
+    (should (= 0 face-extra--narrow-hits))))
+
+(ert-deftest fe-narrow/sample-agrees-with-the-layout ()
+  (fe-narrow--with-grid n
+    (face-extra--vline-set 11 21)
+    (setq face-extra-chain-sample 2)
+    (dotimes (_ 4) (face-extra--narrow-line 15))
+    (should (= 4 face-extra--narrow-hits))
+    (should (= 2 face-extra--narrow-checks))
+    (should (= 0 face-extra--narrow-mismatches))
+    ;; Two checked calls lay out twice each; the other two once each.
+    (should (= 6 n))))
+
+(ert-deftest fe-narrow/sample-mismatch-uses-the-layout-and-is-logged ()
+  (let ((file (make-temp-file "fe-narrow-log")))
+    (unwind-protect
+        (fe-narrow--with-grid n
+          (let ((face-extra-chain-log-file file))
+            ;; The cached line start is wrong (a word moved up).
+            (face-extra--vline-set 13 21)
+            (setq face-extra-chain-sample 1)
+            (should (equal '(11 . 21)
+                           (cl-letf (((symbol-function 'message) #'ignore))
+                             (face-extra--narrow-line 15))))
+            (should (= 1 face-extra--narrow-mismatches))
+            (let ((log (with-temp-buffer
+                         (insert-file-contents file)
+                         (buffer-string))))
+              (should (string-match-p
+                       "NARROW-MISMATCH pt=15 cache-beg=13 true-beg=11"
+                       log)))))
+      (delete-file file))))
+
+(ert-deftest fe-narrow/sample-logs-a-stale-end-with-what-prediction-saw ()
+  (let ((file (make-temp-file "fe-narrow-log")))
+    (unwind-protect
+        (fe-narrow--with-grid n
+          (let ((face-extra-chain-log-file file)
+                (face-extra--last-wrap nil)
+                (face-extra--line-ctx (face-extra--make-line)))
+            (setf (face-extra-line-natural face-extra--line-ctx) 750.0
+                  (face-extra-line-avail face-extra--line-ctx) 764)
+            ;; Right start, cached end one word too long, no wrap predicted.
+            (face-extra--vline-set 11 25)
+            (setq face-extra-chain-sample 1)
+            (should (equal '(11 . 21)
+                           (cl-letf (((symbol-function 'message) #'ignore))
+                             (face-extra--narrow-line 15))))
+            ;; Not a start mismatch; counted separately; logged to the file.
+            (should (= 0 face-extra--narrow-mismatches))
+            (should (= 1 face-extra--narrow-end-mismatches))
+            (let ((log (with-temp-buffer
+                         (insert-file-contents file)
+                         (buffer-string))))
+              (should (string-match-p
+                       "NARROW-END pt=15 cache-end=25 true-end=21 wrap=nil predicted=nil natural=750.0 avail=764"
+                       log))
+              (should (string-match-p "narrow-end-mismatches=1" log)))
+            ;; A cached end that is right is not logged.
+            (face-extra--vline-set 11 21)
+            (face-extra--narrow-line 15)
+            (should (= 1 face-extra--narrow-end-mismatches))))
+      (delete-file file))))
+
+(ert-deftest fe-narrow/sampling-off-never-validates ()
+  (fe-narrow--with-grid n
+    (face-extra--vline-set 11 21)
+    (dolist (s '(nil 0))
+      (setq face-extra-chain-sample s)
+      (dotimes (_ 3) (face-extra--narrow-line 15)))
+    (should (= 6 n))                    ; the end only, once per call
+    (should (= 0 face-extra--narrow-checks))))
 
 (provide 'test-face-extra)
 ;;; test-face-extra.el ends here
