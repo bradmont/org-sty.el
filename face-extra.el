@@ -1172,14 +1172,24 @@ Steps:
           ;; inline.  Suppressor-wins: if any face at a position has an
           ;; explicit local 0-value for a property, that property is
           ;; skipped for all faces at that position.
-          (let ((pos passes-beg))
+          (let ((pos passes-beg)
+                ;; Next `font-lock-face' change, searched again only when
+                ;; POS reaches it: Org seldom sets that property, so a
+                ;; search from every `face' run scans the rest of the
+                ;; range each time (quadratic in the run count).  The
+                ;; :apply functions do not touch `font-lock-face'.
+                (fl-end nil))
             (while (< pos passes-end)
               (let* ((next-face    (next-single-property-change
                                     pos 'face nil passes-end))
-                     (next-fl-face (next-single-property-change
-                                    pos 'font-lock-face nil passes-end))
-                     (span-end     (min (or next-face passes-end)
-                                        (or next-fl-face passes-end)))
+                     (span-end     (progn
+                                     (unless (and fl-end (< pos fl-end))
+                                       (setq fl-end
+                                             (or (next-single-property-change
+                                                  pos 'font-lock-face nil
+                                                  passes-end)
+                                                 passes-end)))
+                                     (min (or next-face passes-end) fl-end)))
                      (f            (or (get-text-property pos 'font-lock-face)
                                        (get-text-property pos 'face)))
                      (faces        (cond

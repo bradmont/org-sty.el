@@ -396,6 +396,60 @@ variable is on, outside any typing command."
       (face-extra--dispatch 1 (point-max))
       (should (null fe-test--apply-calls)))))
 
+(ert-deftest fe-dispatch/spans-split-at-face-and-font-lock-face-changes ()
+  "The walk ends a span at the nearer of the next `face' or
+`font-lock-face' change, with the `font-lock-face' change searched for
+only when the walk reaches it (no scan from every `face' run)."
+  (with-clean-registry
+    (fe-test--register-prop 'mix-prop 1 #'fe-test--apply-span)
+    (unwind-protect
+        (progn
+          (put 'fe-test-face-a 'mix-prop 1)
+          (put 'fe-test-face-b 'mix-prop 2)
+          (fe-test--with-dispatch
+            (insert "0123456789ABCDEFGHIJ")
+            (put-text-property 1 6 'font-lock-face 'fe-test-face-a)
+            (put-text-property 6 9 'face 'fe-test-face-b)
+            (put-text-property 12 15 'face 'fe-test-face-a)
+            (put-text-property 15 18 'font-lock-face 'fe-test-face-b)
+            (face-extra--dispatch 1 (point-max))
+            (should (equal '((15 18 2) (12 15 1) (6 9 2) (1 6 1))
+                           fe-test--apply-calls))))
+      (setplist 'fe-test-face-a
+                (cl-loop for (k v) on (symbol-plist 'fe-test-face-a) by #'cddr
+                         unless (eq k 'mix-prop) append (list k v)))
+      (setplist 'fe-test-face-b
+                (cl-loop for (k v) on (symbol-plist 'fe-test-face-b) by #'cddr
+                         unless (eq k 'mix-prop) append (list k v))))))
+
+(ert-deftest fe-body/pass-0-stamps-only-bare-runs ()
+  "`body-face--org-add-face' stamps `body' on runs with no `face' and no
+`font-lock-face', and on runs whose face is not an Org content or
+metadata face, across interleaved `face' and `font-lock-face' runs."
+  (require 'body-face)
+  (with-test-buffer
+    (insert "0123456789ABCDEFGHIJ")
+    (put-text-property 6 9 'font-lock-face 'fe-test-face-a)
+    (put-text-property 12 15 'face 'org-level-1)
+    (put-text-property 15 18 'face 'bold)
+    (body-face--org-add-face 1 (point-max))
+    (should (eq 'body (get-text-property 1 'face)))
+    (should (eq 'body (get-text-property 5 'face)))
+    (should (null (get-text-property 6 'face)))      ; font-lock-face run
+    (should (null (get-text-property 8 'face)))
+    (should (eq 'body (get-text-property 9 'face)))
+    (should (eq 'body (get-text-property 11 'face)))
+    (should (eq 'org-level-1 (get-text-property 12 'face)))  ; content face
+    (should (eq 'org-level-1 (get-text-property 14 'face)))
+    (should (equal '(bold body) (get-text-property 15 'face))) ; other face
+    (should (equal '(bold body) (get-text-property 17 'face)))
+    (should (eq 'body (get-text-property 18 'face)))
+    (should (eq 'body (get-text-property 20 'face)))
+    ;; Idempotent: a second pass leaves the same stamps.
+    (body-face--org-add-face 1 (point-max))
+    (should (equal '(bold body) (get-text-property 16 'face)))
+    (should (eq 'body (get-text-property 3 'face)))))
+
 ;;; -----------------------------------------------------------------------
 ;;; Dispatch guard
 ;;; -----------------------------------------------------------------------

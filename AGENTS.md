@@ -1183,6 +1183,24 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
   log summary and `CURCOL-MISMATCH` lines.  Design: ARCHITECTURE.org "Step 12
   specifics".  Check live: no `CURCOL-MISMATCH` (none so far).  The
   typing-bench file is an untracked personal helper (not committed).
+- **Passes 0–2: `font-lock-face` search was quadratic in the run count
+  (fixed; batch-measured, not yet live-checked).**  Both walks over a
+  fontified chunk (`body-face--org-add-face`, pass 0, and the passes 1–2 walk
+  in `face-extra--dispatch`) called `next-single-property-change` for
+  `font-lock-face` from every `face` run.  Org seldom sets that property, so
+  each call scanned the rest of the chunk's text-property intervals:
+  quadratic in the number of runs.  Now the position is cached and searched
+  again only when the walk reaches it (neither walk changes `font-lock-face`).
+  Measured in batch on compiled code, synthetic Org paragraph (bold, links,
+  code), chunk of 5,700 characters and 290 face runs: pass 0 10.1 → 2.2 ms,
+  passes 0–2 together 13.7 → 5.7 ms per call; at 1,400 characters and 74 runs
+  0.9 → 0.5 ms and 1.8 → 1.3 ms.  Each chunk runs both walks on every
+  keystroke (and twice on reflow keystrokes), and in a soft-wrapped buffer the
+  chunk is the whole paragraph.  Tests `fe-dispatch/spans-split-at-face-and-
+  font-lock-face-changes` and `fe-body/pass-0-stamps-only-bare-runs` pass on
+  the old and the new code.  Remaining cost of the passes 1–2 walk: per span
+  list building and `cl-some`/`cl-find` over the cache entry; a per-walk memo
+  keyed on the span's face value is the next candidate.
 - **Crossing-`rend` fix (8c item 4; committed `66af998`, live-checked so
   far: 3 settled, 0 hop mismatches):**
   `face-extra--line-end-from` (now given `rend` for this) refuses a record

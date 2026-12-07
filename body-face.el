@@ -257,12 +257,21 @@ Called during pass 0 of each dispatch cycle for `org-mode' buffers.
 Mode guard enforced by dispatcher via :mode \\='body-face-mode."
   (with-silent-modifications
     (body-face-remove-body-face beg end)
-    (let ((pos beg))
+    (let ((pos beg)
+          ;; The next `font-lock-face' change.  Org seldom sets that
+          ;; property, so a fresh search from every `face' run scans the
+          ;; rest of the region each time (quadratic in the run count);
+          ;; search again only once POS has reached the cached change.  This
+          ;; loop only adds `face', so the cached position stays valid.
+          (fl-end nil))
       (while (< pos end)
-        (let* ((next-face    (next-single-property-change pos 'face nil end))
-               (next-fl-face (next-single-property-change
-                              pos 'font-lock-face nil end))
-               (next         (min (or next-face end) (or next-fl-face end))))
+        (let* ((next-face (next-single-property-change pos 'face nil end))
+               (next (progn
+                       (unless (and fl-end (< pos fl-end))
+                         (setq fl-end (or (next-single-property-change
+                                           pos 'font-lock-face nil end)
+                                          end)))
+                       (min (or next-face end) fl-end))))
           (when (and (null (get-text-property pos 'font-lock-face))
                      (not (body-face--org-explicit-face-p
                            (get-text-property pos 'face))))
