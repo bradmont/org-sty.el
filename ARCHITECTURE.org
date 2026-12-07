@@ -1526,6 +1526,75 @@ reflows; a predicted overflow does neither).  Live: after a typed =SPC= the
 log has no =NARROW-END= lines with =wrap=nil=, and the =crosses-rend=
 hop mismatches that follow a space disappear.
 
+*** Step 11 specifics — a cold ring is rebuilt from the line's stamps
+
+*The gap (read; the effect inferred from key histories in the log).*  The
+space ring (=text-align--space-ring=) is built only by =text-align--stamp=,
+and only for the line the edit started on.  So the first keystroke on a line
+the ring was not built for (after moving to another line, after an overflow
+moved point to the next line, after backspace at the start of a line) found
+a cold ring and took the cold branch of =text-align--pre-change=: =reflow=,
+a full re-layout and restamp, the costliest path in the typing profile.  The
+line also kept its old stamps until the restamp, so the transient of step 10
+(old stamps plus the new character, too wide, wrapping early) was possible
+there on any character.  After step 10 every remaining =NARROW-END= in the
+log followed such a line entry.
+
+*Why the ring can be rebuilt.*  The ring is only a list of the line's
+interword spaces with the pixels each was widened by; the line's stamps hold
+exactly that, and the line's record holds what else the ring needs.  Nothing
+has to be measured.
+
+*Design.*
+1. When: in =text-align--pre-change=, before the insertion, for an insert
+   command whose ring is not valid for the line.  Not on point movement
+   (motion would pay for lines the user never edits).  Not when an overflow
+   is predicted (that reflows whatever the ring says), and not when the line
+   carries no justify sentinel (nothing to read; the final-line branch
+   applies as before).
+2. =text-align--rebuild-ring (ctx)= reads the line's spaces with
+   =text-align--justify-spaces= (the same scan and trim the stamp uses, so
+   the two cannot disagree on which spaces take part; our own stamps count,
+   a space someone else owns, e.g. a footnote gap, does not).  A space's
+   extra is its stamped width minus the natural space width; an unstamped
+   space is extra 0.  The cursor is the last space with the larger extra
+   (index 0 when all are equal), as the stamp leaves it.
+3. The stamps are trusted only when all of these hold; any failure refuses
+   the rebuild, and the caller takes the old =reflow= path:
+   - the line has the justified sentinel;
+   - its stored length (=text-align--line-length-prop=) is =lend - lbeg=;
+   - its stored hash equals =text-align--line-hash= now (the text, the next
+     word, face, invisible/display runs, layout generation and window width
+     are as when it was stamped);
+   - the extras add up to =avail - natural= (the zone the stamp used, less
+     the stored natural width) to within 1 px.
+   Reasons are =not-justified=, =length=, =hash=, =sum=, =bad-stamp=
+   (a justify-marked space whose display is not =(space :width (N))= with N
+   at least the space width), =no-spaces=, =no-space-width=, =no-width=,
+   =no-line=.
+4. After a rebuild the existing machinery applies unchanged: a letter is a
+   =ring-walk= (post-change, before any layout), a space is =space-reflow=
+   (step 10).
+5. Inserts only.  Deletions (a reverse ring-walk, and the backflow that
+   touches the previous line) are a second step, after the insert path has
+   been checked live.
+
+*Logging.*  =face-extra-line= has a free-form =note= slot a handler may set
+(face-extra never reads it; handlers do not decide anything from it).
+=text-align--pre-change= leaves =warm=, =rebuilt= or =refused:REASON= there,
+and =face-extra--narrow-detail= appends it as =note=...= to =NARROW-END=
+lines.  Counters: =text-align--ring-rebuilds=, =text-align--ring-refusals=
+(buffer-local).
+
+*Check.*  Batch: rebuild reads extras, cursor, unstamped spaces; each
+refusal reason; footnote gap excluded; cold pre-change gives =ring-walk=,
+=space-reflow= or, when refused, =reflow=.  Not testable in batch: whether
+=avail - natural= really equals the stamp's slack on a live line (if not, the
+log shows =refused:sum= every time).  Live: type after moving between lines
+and after an overflow; =NARROW-END= lines after line entry with =wrap=nil=
+should be gone, =note= should read =rebuilt= (or a reason), and the first
+keystroke on a line should no longer show the full reflow in a profile.
+
 *** Implementation order
 
 1. Two-marker cache, after-change coherence, =face-extra-vline-invalidate=,
@@ -1599,6 +1668,9 @@ hop mismatches that follow a space disappear.
    live check pending.
 10. A typed space ring-walks its width before the reflow.  Design: "Step 10
    specifics".  Implemented, batch-tested; live check pending.
+11. A cold space ring is rebuilt from the line's stamps before an insertion.
+   Design: "Step 11 specifics".  Implemented (inserts only), batch-tested;
+   live check pending.  Deletions next.
 
 *** Ideas to investigate later (not planned work)
 

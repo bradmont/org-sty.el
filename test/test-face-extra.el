@@ -1759,7 +1759,9 @@ callback.  Tables are copies, so the global registry is untouched."
                 (face-extra--last-wrap nil)
                 (face-extra--line-ctx (face-extra--make-line)))
             (setf (face-extra-line-natural face-extra--line-ctx) 750.0
-                  (face-extra-line-avail face-extra--line-ctx) 764)
+                  (face-extra-line-avail face-extra--line-ctx) 764
+                  ;; What a handler noted about the line (the justify ring).
+                  (face-extra-line-note face-extra--line-ctx) "refused:sum")
             ;; Right start, cached end one word too long, no wrap predicted.
             (face-extra--vline-set 11 25)
             (setq face-extra-chain-sample 1)
@@ -1775,6 +1777,7 @@ callback.  Tables are copies, so the global registry is untouched."
               (should (string-match-p
                        "NARROW-END pt=15 cache-end=25 true-end=21 wrap=nil predicted=nil natural=750.0 avail=764"
                        log))
+              (should (string-match-p "note=refused:sum" log))
               (should (string-match-p "narrow-end-mismatches=1" log)))
             ;; A cached end that is right is not logged.
             (face-extra--vline-set 11 21)

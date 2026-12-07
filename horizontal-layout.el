@@ -1094,6 +1094,42 @@ counts 0."
               pos (1- pos)))
       px)))
 
+(defun text-align--justify-spaces (lbeg lend &optional stamped)
+  "Return the positions of the spaces in [LBEG, LEND) that justify may widen.
+The interword spaces of the visual line, in order: visible, not under an
+overlay that replaces them with a `display' string, not the wrap
+character at (1- LEND), and without the gaps after the last word (those
+are not widened).  A space with a `display' property is left out, since
+something else owns it (a footnote gap), unless STAMPED is non-nil and the
+property is our own justify stamp.  Shared by `text-align--stamp' and
+`text-align--rebuild-ring', so the ring cannot list other spaces than the
+stamp widened."
+  (let ((spaces nil)
+        (pos    lbeg))
+    (while (< pos (1- lend))
+      (unless (get-text-property pos 'invisible)
+        (when (and (= (char-after pos) ?\s)
+                   (or (not (get-text-property pos 'display))
+                       (and stamped
+                            (get-text-property pos text-align--justify-prop)))
+                   (not (cl-some
+                         (lambda (ov) (overlay-get ov 'display))
+                         (overlays-at pos))))
+          (push pos spaces)))
+      (setq pos (1+ pos)))
+    ;; Trim any trailing spaces that are not followed by a non-space
+    ;; character before (1- lend).  These are gaps after the last word on the
+    ;; line and should not be widened.
+    (let ((ordered (nreverse spaces)))
+      (while (and ordered
+                  (let ((p (1+ (car (last ordered)))))
+                    (while (and (< p (1- lend))
+                                (eq (char-syntax (char-after p)) ?\ ))
+                      (setq p (1+ p)))
+                    (>= p (1- lend))))
+        (setq ordered (butlast ordered)))
+      ordered)))
+
 (defun text-align--stamp (lbeg lend value &optional precomputed-natural-px)
   "Stamp a margin-aware alignment prefix for the visual line LBEG..LEND.
 
@@ -1340,29 +1376,10 @@ given, is such a stored value and is used as is."
                 ;; overlays).  Those spaces are not rendered; stamping
                 ;; extra width on them consumes slack without widening
                 ;; anything visible, leaving the line short of the margin.
-                (let ((spaces nil)
-                      (pos    lbeg))
-                  (while (< pos (1- lend))
-                    (unless (get-text-property pos 'invisible)
-                      (when (and (= (char-after pos) ?\s)
-                                 (not (get-text-property pos 'display))
-                                 (not (cl-some
-                                       (lambda (ov) (overlay-get ov 'display))
-                                       (overlays-at pos))))
-                        (push pos spaces)))
-                    (setq pos (1+ pos)))
-                  ;; Trim any trailing spaces that are not followed by a
-                  ;; non-space character before (1- lend).  These are
-                  ;; gaps after the last word on the line and should not
-                  ;; be widened.
-                  (let ((ordered (nreverse spaces)))
-                    (while (and ordered
-                                (let ((p (1+ (car (last ordered)))))
-                                  (while (and (< p (1- lend))
-                                              (eq (char-syntax (char-after p)) ?\ ))
-                                    (setq p (1+ p)))
-                                  (>= p (1- lend))))
-                      (setq ordered (butlast ordered)))
+                ;; (`text-align--justify-spaces' does the scan and the trim;
+                ;; the ring rebuild shares it.)
+                (progn
+                  (let ((ordered (text-align--justify-spaces lbeg lend)))
                     (let ((n (length ordered)))
                       (when (> n 0)
                         ;; Measure natural space width from an actual space
@@ -1879,6 +1896,97 @@ reverse order so the distribution converges back toward Bresenham."
        text-align--ring-lbeg
        (= text-align--ring-lbeg lbeg)))
 
+(defvar-local text-align--ring-rebuilds 0
+  "Number of space rings rebuilt from a line's stamps in this buffer.")
+
+(defvar-local text-align--ring-refusals 0
+  "Number of times a rebuild of the space ring was refused in this buffer.
+The reason is left in the `note' of the line context (and so in the log).")
+
+(defun text-align--rebuild-ring (ctx)
+  "Build the space ring of CTX's line from the stamps the line carries.
+Return non-nil and store the ring (`text-align--space-ring', `-ring-lbeg',
+`-ring-cursor-idx') when the line's stamps can be trusted; else return nil
+and leave the ring alone.  Leaves \"rebuilt\" or \"refused:REASON\" in the
+`note' of CTX.  No layout and no measurement beyond the cached width of a
+space: the line's extra pixels are read off its `display' stamps.
+
+The stamps are trusted only if the line is marked justified, its stored
+length and hash still match the text (nothing edited it since it was
+stamped), and the extras add up to the slack the line was stamped with,
+`avail' minus the stored natural width, to within a pixel.  A refusal
+means the caller takes the reflow path, as it did before the ring could be
+rebuilt.  Called before the insertion, from `text-align--pre-change'
+\(ARCHITECTURE.org, step 11)."
+  (let* ((lbeg  (face-extra-line-beg ctx))
+         (lend  (face-extra-line-next-beg ctx))
+         (nat   (face-extra-line-natural ctx))
+         (avail (face-extra-line-avail ctx))
+         (win   (get-buffer-window (current-buffer)))
+         (why
+          (cond
+           ((not (and lbeg lend win)) 'no-line)
+           ((not (and nat avail)) 'no-width)
+           ((not (get-text-property lbeg text-align--line-justified-prop))
+            'not-justified)
+           ((not (eql (get-text-property lbeg text-align--line-length-prop)
+                      (- lend lbeg)))
+            'length)
+           ((not (eql (get-text-property lbeg text-align--line-hash-prop)
+                      (text-align--line-hash lbeg lend)))
+            'hash)))
+         (entries nil) (cursor 0))
+    (unless why
+      (let* ((spaces     (text-align--justify-spaces lbeg lend t))
+             ;; The natural width of a space, looked up as `ring-walk' does:
+             ;; the cache key includes the `display' property, so asking
+             ;; `text-align--natural-space-px' about a stamped space would
+             ;; measure the stamp itself (live: every rebuild refused).  The
+             ;; stamp cached the natural width under the display-less key.
+             (natural-px (and spaces text-align--char-width-cache
+                              (let ((f (or (get-text-property
+                                            (car spaces) 'font-lock-face)
+                                           (get-text-property
+                                            (car spaces) 'face))))
+                                (and f (gethash (cons (cons f ?\s) nil)
+                                                text-align--char-width-cache)))))
+             (sum 0) (best -1) (least nil) (i 0))
+        (cond
+         ((null spaces) (setq why 'no-spaces))
+         ((not (and natural-px (> natural-px 0))) (setq why 'no-space-width))
+         (t
+          (dolist (sp spaces)
+            (let* ((disp  (get-text-property sp 'display))
+                   ;; A stamp is `(space :width (N))': the plist value is
+                   ;; the list (N), the width its car.
+                   (width (and (consp disp) (eq (car disp) 'space)
+                               (car-safe (plist-get (cdr disp) :width))))
+                   (extra (cond ((null disp) 0)
+                                ((and (numberp width) (>= width natural-px))
+                                 (- width natural-px)))))
+              (if (null extra)
+                  (setq why 'bad-stamp)
+                (setq sum (+ sum extra))
+                (when (>= extra best) (setq best extra cursor i))
+                (when (or (null least) (< extra least)) (setq least extra))
+                (push (cons (copy-marker sp t) extra) entries)))
+            (setq i (1+ i)))
+          ;; The stamp's cursor is the last space with the extra pixel
+          ;; (remainder - 1); with every extra equal that is index 0.
+          (when (eql best least) (setq cursor 0))
+          (when (and (null why)
+                     (> (abs (- sum (- avail nat))) 1))
+            (setq why 'sum))))))
+    (setf (face-extra-line-note ctx)
+          (if why (format "refused:%s" why) "rebuilt"))
+    (if why
+        (progn (cl-incf text-align--ring-refusals) nil)
+      (cl-incf text-align--ring-rebuilds)
+      (setq text-align--space-ring      (nreverse entries)
+            text-align--ring-lbeg       lbeg
+            text-align--ring-cursor-idx cursor)
+      t)))
+
 (defun text-align--post-command-reverse-ring-walk (ctx)
   "Restore justify stamps after a deletion.
 Called from `text-align--post-change'.  CTX is the `face-extra-line'
@@ -2130,15 +2238,30 @@ When the ring is stale, clears stamps as a fallback.
 For self-inserting commands:
 - predicted overflow: clear the next line's stamps (clean geometry) and
   reflow after the edit;
-- ring valid for this line: `ring-walk'; a space `space-reflow' (reclaim
-  its width from the ring, then discard the ring and reflow);
+- ring valid for this line, or rebuilt from the line's stamps by
+  `text-align--rebuild-ring' (cold ring, justified line, no overflow
+  predicted): `ring-walk'; a space `space-reflow' (reclaim its width from
+  the ring, then discard the ring and reflow);
 - otherwise reflow, first clearing the next line's stamps when the line's
   natural width is unknown (no data: be conservative)."
   (setq text-align--pending-action nil)
   (let ((vbeg (face-extra-line-beg ctx))
         (vend (face-extra-line-next-beg ctx)))
   (when (memq this-command face-extra--insert-commands)
-    (let ((ring-warm (text-align--ring-valid-p vbeg)))
+    (let ((ring-warm
+           (cond
+            ((text-align--ring-valid-p vbeg)
+             (setf (face-extra-line-note ctx) "warm")
+             t)
+            ;; An overflow reflows whatever the ring says; and a line that
+            ;; carries no justify stamps has nothing to rebuild from.
+            ((or (eq wrap 'overflow)
+                 (not vbeg)
+                 (not (get-text-property vbeg text-align--line-justified-prop)))
+             nil)
+            ;; Cold ring, stamped line: read the ring off the stamps
+            ;; before the insertion (ARCHITECTURE.org, step 11).
+            (t (text-align--rebuild-ring ctx)))))
       (cond
        ((eq wrap 'overflow)
         (when text-align--debug

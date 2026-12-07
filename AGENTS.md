@@ -615,6 +615,57 @@ Distinguish from the "initial open" bug below by checking whether the
 affected paragraph had stamps before the edit and lost them, vs never
 receiving stamps at all.  Needs reproduction steps before diagnosis.
 
+*Live observation, step 11 session (measured by the user; the mechanism
+below is read from the code, the trigger is NOT found):* typing "and then a
+thing" at the end of the final line of a mid-screen paragraph (insert state,
+evil; two paragraphs visible above and below).  On the LAST letter, `g`,
+every visible paragraph except the one being typed in lost its spacing at
+once; `<escape>` and `M-x` came after the user noticed (so the minibuffer /
+focus change is not the trigger; `face-extra--window-selected` only
+reschedules the pass-3 flush).  Snapshot at point in an affected paragraph:
+`line-prefix` nil, `face` `body`, `font-lock-face` nil, `fontified` t — pass
+0 ran, passes 1–2 did not (or their stamps were stripped).  The key history
+(`M-x view-lossage`) showed nothing else unusual.  The chain log had
+nothing: it records mismatches and marks, not stamp loss.  Not a step 11
+regression as far as can be told (the bug predates it; the rebuild only
+reads stamps), and not caused by the cold-ring / narrowing-end work.
+
+*Why only the edited paragraph survives (read, `face-extra--dispatch`):*
+while a typing command runs (`(null (current-idle-time))` and
+`face-extra--current-typing-command-p`), passes 1–2 are narrowed to the
+logical line holding the edit (`face-extra--typing-edit-pos`).  A jit-lock
+chunk with no edit in it gets `passes-beg = passes-end` and is skipped
+outright.  That is only safe if the other chunks still carry valid stamps.
+So if anything strips or invalidates stamps window-wide, or marks the whole
+window unfontified, during a typing command, the edited paragraph is
+restamped and every other chunk is refontified (pass 0 stamps `body`) but
+never restamped — exactly the observed picture.  Nothing repairs them
+afterwards: pass 3 has a deferred idle flush, passes 1–2 have none, so the
+loss lasts until the next full refontification.  This is the same hole as
+"initial open" below, reached from a different side.
+
+*What was ruled out by reading:* `variable-spacing-clear` is only called by
+the text-scale and `body`-face-refresh advices, by `variable-spacing--apply-ratio`
+(on its own span) and by `variable-spacing-mode` disable; none of them runs
+on a plain self-insert.  The bundled Org does not add `line-prefix` to
+`font-lock-extra-managed-props` (`org-indent` does not set it), and this
+repo no longer does either, so an ordinary refontification does not strip
+it.  `horizontal-layout-clear` runs per span from `--apply-margin-left`,
+i.e. only on the narrowed line.  What did strip or invalidate window-wide on
+that keystroke is unknown.
+
+*Candidate fixes (neither implemented):* (1) a deferred repair — when the
+typing narrowing skips a chunk, record the region (as for the pass-3
+pending region) and run passes 1–2 over it from an idle timer; cheap when
+stamps are intact (`variable-spacing--stamped-p` skips them), and it makes
+the loss self-healing whatever the trigger.  (2) a trap — an idle check that
+logs, once, the first moment a visible `body` paragraph has no
+`line-prefix`, with `(recent-keys)` and the paragraph bounds, to name the
+trigger.  Next time the symptom is seen: first try
+`M-x face-extra-reset-paragraph` on an affected paragraph to see whether
+re-stamping repairs it, and note whether the affected paragraphs are above or
+below the edit.
+
 **Repeated pass-3 cycles on one line after an underflow; a stale natural width is stored** (OBSERVED, UNFIXED, ⚑ IMPORTANT — part of the "wasted pass-3 work"):
 Labels: *measured* = from a live trace; *inferred* = reasoning, not
 instrumented.
@@ -1089,6 +1140,18 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
   `wrap=nil` after `SPC`, and the `crosses-rend` hop mismatches that
   followed a space gone.  Still open: the cold-ring branch (same transient,
   no ring) and the crossing-`rend` fix.
+- **Step 11 (implemented for inserts, not yet live-checked):** the cold-ring
+  branch now tries `text-align--rebuild-ring` in `text-align--pre-change`:
+  the ring is read off the line's stamps (guards: justified sentinel, stored
+  length, stored hash, extras summing to `avail - natural` within 1 px;
+  otherwise refused and the old reflow path runs).  The first keystroke on a
+  line is then a `ring-walk`/`space-reflow` instead of a full reflow.
+  `face-extra-line` has a free-form `note` slot (`warm`, `rebuilt`,
+  `refused:REASON`) that `NARROW-END` log lines show as `note=`; counters
+  `text-align--ring-rebuilds`/`-refusals`.  Check live: `NARROW-END` with
+  `wrap=nil` after moving to a line should be gone; if `note=refused:sum`
+  appears every time, `avail - natural` is not the stamp's slack.  Next:
+  deletions (reverse ring-walk), then the crossing-`rend` fix.
   Not ours: `projectile-update-mode-line-on-window-change` 4.5% (it runs
   `all-completions` through orderless), M-x completion 6.6% (profiling
   artefact, see the checklist).

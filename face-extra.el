@@ -1620,14 +1620,15 @@ For the end-mismatch log: whether the cached end was stale although no
 wrap had been predicted or found, and what the prediction saw."
   (let ((ctx face-extra--line-ctx))
     (format (concat "wrap=%s predicted=%s natural=%s avail=%s edit-px=%s "
-                    "bound=%s final=%s")
+                    "bound=%s final=%s note=%s")
             face-extra--last-wrap
             (and ctx (face-extra-line-predicted ctx))
             (and ctx (face-extra-line-natural ctx))
             (and ctx (face-extra-line-avail ctx))
             (and ctx (face-extra-line-edit-px ctx))
             (and ctx (face-extra-line-edit-px-bound ctx))
-            (and ctx (face-extra-line-final-p ctx)))))
+            (and ctx (face-extra-line-final-p ctx))
+            (and ctx (face-extra-line-note ctx)))))
 
 (defun face-extra--narrow-end (beg)
   "Return the start of the visual line after the one starting at BEG.
@@ -2203,6 +2204,9 @@ that fills them (ARCHITECTURE.org §2.5a)."
   (prev-slack nil)  ; stored unused pixels on the previous line, or nil
   (predicted nil)   ; the WRAP predicted pre-edit (`overflow'/`underflow'/
                     ; `backflow'/nil)
+  (note nil)        ; free-form: a handler may leave a symbol or string here
+                    ; for the logs (e.g. the state of its ring); never read
+                    ; for decisions
   (phase nil))      ; `pre' or `post'
 
 (defun face-extra-line-prev-beg (ctx)
@@ -2290,6 +2294,7 @@ so non-typing commands cost the post hook one variable test.")
         (face-extra-line-boundary-safe ctx) nil
         (face-extra-line-prev-slack ctx) nil
         (face-extra-line-predicted ctx) nil
+        (face-extra-line-note ctx)      nil
         (face-extra-line-phase ctx)     'pre)
   ;; The edit belongs to the previous visual line (a backward delete with
   ;; point at BEG removes that line's last character, normally its trailing

@@ -866,5 +866,237 @@ Each element is (CALL RING-PRESENT-AT-THE-CALL)."
               (plist-get (gethash '(text-align . 3) face-extra--registry)
                          :intact-end))))
 
+;;; Rebuilding the space ring from a line's stamps (step 11)
+
+(defmacro hl-test--with-window-buffer (&rest body)
+  "Run BODY in a temp buffer that has a fake 800 px window and 5 px spaces.
+The stubs cover the setup too: the line hash includes the window width.
+The character-width cache holds the 5 px space of face `default' under the
+display-less key, as the stamp leaves it; asking `text-align--natural-space-px'
+about a stamped space is an error (it would measure the stamp: live bug)."
+  (declare (indent 0))
+  `(with-temp-buffer
+     (setq face-extra--char-width-cache (make-hash-table :test #'equal))
+     (puthash (cons (cons 'default ?\s) nil) 5 face-extra--char-width-cache)
+     (cl-letf (((symbol-function 'get-buffer-window)
+                (lambda (&rest _) 'fake-win))
+               ((symbol-function 'window-body-width) (lambda (&rest _) 800))
+               ((symbol-function 'text-align--natural-space-px)
+                (lambda (&rest _) (error "must not be asked"))))
+       ,@body)))
+
+(defvar hl-test--last-counters nil
+  "The (REBUILDS REFUSALS) counters of the temp buffer `hl-test--rebuild' used.")
+
+(defun hl-test--rebuild (widths &optional mutate nat)
+  "Rebuild the ring of the line \"aa bb cc dd \" stamped with WIDTHS.
+WIDTHS is the list of stamped widths for the spaces at 3, 6 and 9 (nil =
+unstamped).  The line is [1,13), natural width NAT (default 700) in a zone
+of 800 px, a space is 5 px.  MUTATE, if given, is called in the buffer after
+the record is stored.  Return (RESULT NOTE RING CURSOR) where RING is the
+list of (POSITION . EXTRA)."
+  (hl-test--with-window-buffer
+    (insert "aa bb cc dd ee ff\n")
+    (put-text-property 1 (point-max) 'face 'default)
+    (let ((ctx (face-extra--make-line))
+          (nat (or nat 700)))
+      (setf (face-extra-line-beg ctx) 1
+            (face-extra-line-next-beg ctx) 13
+            (face-extra-line-natural ctx) nat
+            (face-extra-line-avail ctx) 800)
+      (put-text-property 1 2 text-align--line-justified-prop t)
+      (hl-test--chain-record 1 13)
+      (cl-mapc (lambda (sp w)
+                 (when w
+                   (put-text-property sp (1+ sp) 'display
+                                      `(space :width (,w)))
+                   (put-text-property sp (1+ sp) text-align--justify-prop t)))
+               '(3 6 9) widths)
+      (when mutate (funcall mutate))
+      (setq text-align--space-ring nil
+            text-align--ring-lbeg nil
+            text-align--ring-cursor-idx nil)
+      (progn
+        (let ((res (text-align--rebuild-ring ctx)))
+          (setq hl-test--last-counters (list text-align--ring-rebuilds
+                                             text-align--ring-refusals))
+          (prog1 (list res (face-extra-line-note ctx)
+                       (mapcar (lambda (e) (cons (marker-position (car e))
+                                                 (cdr e)))
+                               text-align--space-ring)
+                       text-align--ring-cursor-idx)
+            (when (eq res t)
+              (should (= 1 text-align--ring-lbeg)))
+            (setq text-align--space-ring nil
+                  text-align--ring-lbeg nil
+                  text-align--ring-cursor-idx nil)))))))
+
+(ert-deftest hl/ring/rebuild-reads-the-extras-off-the-stamps ()
+  ;; 100 px of slack: 34 + 33 + 33, the first long.  The cursor is the last
+  ;; space that has the extra pixel, as the stamp leaves it.
+  (should (equal '(t "rebuilt" ((3 . 34) (6 . 33) (9 . 33)) 0)
+                 (hl-test--rebuild '(39 38 38)))))
+
+(ert-deftest hl/ring/rebuild-cursor-is-the-last-long-space ()
+  ;; 101 px: 34 + 34 + 33; remainder 2, so the cursor is index 1.
+  (should (equal '(t "rebuilt" ((3 . 34) (6 . 34) (9 . 33)) 1)
+                 (hl-test--rebuild '(39 39 38) nil 699))))
+
+(ert-deftest hl/ring/rebuild-equal-extras-puts-the-cursor-at-zero ()
+  (should (equal '(t "rebuilt" ((3 . 20) (6 . 20) (9 . 20)) 0)
+                 (hl-test--rebuild '(25 25 25) nil 740))))
+
+(ert-deftest hl/ring/rebuild-counts-an-unstamped-space-as-extra-zero ()
+  ;; Slack 2 over three spaces: one space gets nothing and has no stamp,
+  ;; but it is in the ring so the sum stays the slack.
+  (should (equal '(t "rebuilt" ((3 . 1) (6 . 1) (9 . 0)) 1)
+                 (hl-test--rebuild '(6 6 nil) nil 798))))
+
+(ert-deftest hl/ring/rebuild-refuses-a-line-that-is-not-marked-justified ()
+  (should (equal '(nil "refused:not-justified" nil nil)
+                 (hl-test--rebuild
+                  '(39 38 38)
+                  (lambda ()
+                    (remove-text-properties
+                     1 2 (list text-align--line-justified-prop nil)))))))
+
+(ert-deftest hl/ring/rebuild-refuses-a-wrong-stored-length ()
+  (should (equal '(nil "refused:length" nil nil)
+                 (hl-test--rebuild
+                  '(39 38 38)
+                  (lambda ()
+                    (put-text-property 1 2 text-align--line-length-prop 9))))))
+
+(ert-deftest hl/ring/rebuild-refuses-text-changed-since-the-stamp ()
+  (should (equal '(nil "refused:hash" nil nil)
+                 (hl-test--rebuild
+                  '(39 38 38)
+                  (lambda () (save-excursion (goto-char 2) (delete-char 1)
+                                             (insert "x")))))))
+
+(ert-deftest hl/ring/rebuild-refuses-extras-that-do-not-add-up ()
+  ;; The stamps hold 90 px but the stored width says 100 are due.
+  (should (equal '(nil "refused:sum" nil nil)
+                 (hl-test--rebuild '(39 38 28)))))
+
+(ert-deftest hl/ring/rebuild-refuses-a-stamp-narrower-than-a-space ()
+  (should (equal '(nil "refused:bad-stamp" nil nil)
+                 (hl-test--rebuild '(39 38 3)))))
+
+(ert-deftest hl/ring/rebuild-refuses-without-a-stored-width ()
+  (should (equal '(nil "refused:no-width" nil nil)
+                 (let ((r (with-temp-buffer
+                            (insert "aa bb cc dd ee ff\n")
+                            (let ((ctx (face-extra--make-line)))
+                              (setf (face-extra-line-beg ctx) 1
+                                    (face-extra-line-next-beg ctx) 13)
+                              (cl-letf (((symbol-function 'get-buffer-window)
+                                         (lambda (&rest _) 'fake-win)))
+                                (list (text-align--rebuild-ring ctx)
+                                      (face-extra-line-note ctx)
+                                      nil nil))))))
+                   r))))
+
+(ert-deftest hl/ring/rebuild-refuses-when-the-space-width-is-not-cached ()
+  ;; Cleared since the stamp (scale change): the reflow re-warms it.
+  (should (equal '(nil "refused:no-space-width" nil nil)
+                 (hl-test--rebuild
+                  '(39 38 38)
+                  (lambda () (clrhash face-extra--char-width-cache))))))
+
+(ert-deftest hl/ring/rebuild-counts-rebuilds-and-refusals ()
+  ;; The counters are buffer-local; each helper call has its own buffer.
+  (hl-test--rebuild '(39 38 38))
+  (should (equal '(1 0) hl-test--last-counters))
+  (hl-test--rebuild '(39 38 28))
+  (should (equal '(0 1) hl-test--last-counters)))
+
+(ert-deftest hl/ring/justify-spaces-leaves-out-a-footnote-gap-and-the-wrap-space ()
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff\n")
+    ;; A gap that something else owns, not our stamp.
+    (put-text-property 6 7 'display '(space :width (30)))
+    (should (equal '(3 9) (text-align--justify-spaces 1 13)))
+    (should (equal '(3 9) (text-align--justify-spaces 1 13 t)))
+    ;; Our own stamp counts only when asked for.
+    (put-text-property 3 4 'display '(space :width (9)))
+    (put-text-property 3 4 text-align--justify-prop t)
+    (should (equal '(9) (text-align--justify-spaces 1 13)))
+    (should (equal '(3 9) (text-align--justify-spaces 1 13 t)))))
+
+;; `text-align--pre-change' with a cold ring: rebuild, else reflow.
+
+(defun hl-test--cold-pre-change (event widths &optional wrap)
+  "Run the insert pre-change with a COLD ring on the stamped line of WIDTHS.
+EVENT is the key typed; WRAP the predicted wrap event.  Returns (ACTION
+RING NOTE) where RING is whether a ring exists afterwards."
+  (hl-test--with-window-buffer
+    (insert "aa bb cc dd ee ff\n")
+    (put-text-property 1 (point-max) 'face 'default)
+    (let ((ctx (face-extra--make-line))
+          (this-command 'self-insert-command)
+          (last-command-event event))
+      (setf (face-extra-line-beg ctx) 1
+            (face-extra-line-next-beg ctx) 13
+            (face-extra-line-final-p ctx) nil
+            (face-extra-line-natural ctx) 700
+            (face-extra-line-avail ctx) 800)
+      (put-text-property 1 2 text-align--line-justified-prop t)
+      (hl-test--chain-record 1 13)
+      (cl-mapc (lambda (sp w)
+                 (when w
+                   (put-text-property sp (1+ sp) 'display
+                                      `(space :width (,w)))
+                   (put-text-property sp (1+ sp) text-align--justify-prop t)))
+               '(3 6 9) widths)
+      (setq text-align--pending-action nil
+            text-align--space-ring nil
+            text-align--ring-lbeg nil)
+      (cl-letf (((symbol-function 'text-align--justify-clear) #'ignore)
+                ((symbol-function 'vertical-motion)
+                 (lambda (&rest _) (goto-char (point-max)) 1)))
+        (text-align--pre-change ctx wrap))
+      (prog1 (list text-align--pending-action
+                   (and text-align--space-ring t)
+                   (face-extra-line-note ctx))
+        (setq text-align--pending-action nil
+              text-align--space-ring nil
+              text-align--ring-lbeg nil)))))
+
+(ert-deftest hl/ring/cold-letter-on-a-stamped-line-becomes-a-ring-walk ()
+  (should (equal '(ring-walk t "rebuilt")
+                 (hl-test--cold-pre-change ?a '(39 38 38)))))
+
+(ert-deftest hl/ring/cold-space-on-a-stamped-line-becomes-space-reflow ()
+  (should (equal '(space-reflow t "rebuilt")
+                 (hl-test--cold-pre-change ?\s '(39 38 38)))))
+
+(ert-deftest hl/ring/cold-line-that-fails-the-checks-still-reflows ()
+  (should (equal '(reflow nil "refused:sum")
+                 (hl-test--cold-pre-change ?a '(39 38 28)))))
+
+(ert-deftest hl/ring/predicted-overflow-does-not-rebuild ()
+  (let ((r (hl-test--cold-pre-change ?a '(39 38 38) 'overflow)))
+    (should (equal '(reflow nil nil) r))))
+
+(ert-deftest hl/ring/unstamped-line-is-not-asked-to-rebuild ()
+  ;; No justified sentinel: nothing to read, and no refusal counted.
+  (with-temp-buffer
+    (insert "aa bb cc dd ee ff\n")
+    (let ((ctx (face-extra--make-line))
+          (this-command 'self-insert-command)
+          (last-command-event ?a))
+      (setf (face-extra-line-beg ctx) 1
+            (face-extra-line-next-beg ctx) 13
+            (face-extra-line-final-p ctx) t
+            (face-extra-line-natural ctx) 300)
+      (setq text-align--pending-action nil
+            text-align--space-ring nil
+            text-align--ring-lbeg nil)
+      (text-align--pre-change ctx nil)
+      (should-not text-align--pending-action)
+      (should-not (face-extra-line-note ctx))
+      (should (= 0 text-align--ring-refusals)))))
+
 (provide 'test-horizontal-layout)
 ;;; test-horizontal-layout.el ends here
