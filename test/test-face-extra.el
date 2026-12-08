@@ -2058,5 +2058,29 @@ are in `vm-calls' (newest first), each as (LINES WINDOW CUR-COL)."
     (should (= 6 n))                    ; the end only, once per call
     (should (= 0 face-extra--narrow-checks))))
 
+;;; No pass 3 inside the reflow's forced fontification (step 14)
+
+(ert-deftest fe-pass3-skip/bound-drops-the-pending-region-and-walks-nothing ()
+  (let ((walked nil))
+    (cl-letf (((symbol-function 'face-extra--dispatch-pass3-walk)
+               (lambda (&rest args) (push args walked))))
+      (with-temp-buffer
+        (setq face-extra--pass3-pending (cons 3 9))
+        (let ((face-extra--pass3-skip t))
+          (face-extra--dispatch-pass3 1 5))
+        (should (null walked))
+        (should (null face-extra--pass3-pending))))))
+
+(ert-deftest fe-pass3-skip/unbound-walks-as-before ()
+  (let ((walked nil))
+    (cl-letf (((symbol-function 'face-extra--dispatch-pass3-walk)
+               (lambda (&rest args) (push args walked))))
+      (with-temp-buffer
+        (setq face-extra--pass3-pending (cons 3 9))
+        (face-extra--dispatch-pass3 1 5)
+        (should (equal '((1 5)) walked))
+        ;; The walk, not the wrapper, consumes the pending region.
+        (should (equal '(3 . 9) face-extra--pass3-pending))))))
+
 (provide 'test-face-extra)
 ;;; test-face-extra.el ends here

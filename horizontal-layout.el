@@ -2147,7 +2147,12 @@ lines that did not change."
          ;; walking them wastes cycles.  jit-lock handles them lazily when
          ;; they scroll into view; the content-hash check makes those passes
          ;; O(1) per already-correct line.
-         (wend  (and win (window-end win t)))
+         ;; `t' forces fontification of the edited chunk through jit-lock;
+         ;; the walk below does pass 3 itself, so none runs inside it.
+         (wend  (and win
+                     (let ((face-extra--pass3-skip
+                            face-extra-skip-forced-pass3))
+                       (window-end win t))))
          (end   (if (and wend (< wend (cdr para))) wend (cdr para))))
     ;; Nil the ring before the walk so pre-clear and apply treat point's
     ;; line as a normal (non-ring-managed) line and re-measure it.

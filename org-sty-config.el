@@ -259,11 +259,12 @@ quote font-lock keyword) are recalculated with the new theme."
                    (text-align-mode 1)
                    ;(face-extra-add-relative 'body 'text-align 'right)
                    (face-extra-add-relative 'body 'text-align 'justify)
-                   ;; TEMPORARY: validate every 5th line-record hop against
-                   ;; a real layout and log mismatches (with context) and
+                   ;; TEMPORARY: validate every 20th line-record hop,
+                   ;; typing narrowing and CUR-COL call against a real
+                   ;; layout and log mismatches (with context) and
                    ;; counter summaries to test/chain-log.txt.
                    (setq face-extra-chain-log-file org-sty-config--chain-log)
-                   (setq-local face-extra-chain-sample 5)
+                   (setq-local face-extra-chain-sample 20)
                    ;; Stop-gap: wipe and refontify the paragraph(s) around
                    ;; point after RET, to clear stale display artefacts.
                    (face-extra-reset-on-return-mode 1)

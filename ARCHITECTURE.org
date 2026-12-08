@@ -1713,6 +1713,69 @@ The one-shot comparison, with point in a long paragraph:
 =(vertical-motion 1 nil nil)= against =(vertical-motion 1 nil 0)= over every
 visual line, comparing the end positions and timing both.
 
+*** Step 14 specifics — no pass 3 inside the reflow's forced fontification
+
+(Numbered 14 because step 13, predicted line ends, is parked on the branch
+=step13-shadow=.)
+
+*What happens now (read).*  =text-align--post-command-reflow= begins with
+=(window-end win t)=; the =t= makes Emacs compute the window end now, which
+fontifies the unfontified text of the window through jit-lock, i.e. the
+edited paragraph's chunk, before the reflow's own walk.  That forced
+=jit-lock-function= runs Org's keywords, passes 0--2 and
+=face-extra--dispatch-pass3=, which under a typing command narrows to the
+edit line (=face-extra--narrow-line=, up to two layouts), walks that one
+line (a layout for its end, a stamp) and schedules the idle flush.  The
+reflow then calls =face-extra--dispatch-pass3= itself, with
+=face-extra--pass3-force-full= set, over the paragraph from its first line
+(or the edited line) to the window end.  So the edit line is narrowed,
+laid out and stamped once under the forced fontification and again by the
+reflow's walk.
+
+*Why the first one is not wanted (measured and read).*
+- Measured share (profile of typing near a paragraph's start, about 35,600
+  samples, taken before step 12): =narrow-line= nested in the forced
+  jit-lock 818 and =line-end-from= nested there 576, together 1,394 samples,
+  3.9%.  This is a ceiling for the saving: the stamp's measurement and the
+  line's layout for its stamp are not removed, they move to the reflow's walk
+  (inferred; the walk restamps every line it reaches).
+- It runs while the edit line still holds the stamps of the text before the
+  edit; the log's =NARROW-END= lines with =wrap=nil= and the crossing-=rend=
+  class were both layouts made in that transient state (step 10).  Its
+  result is then overwritten by the reflow's walk.
+
+*Design.*
+1. A dynamic variable =face-extra--pass3-skip=, bound non-nil by the caller
+   only around the forcing call.  While it is non-nil
+   =face-extra--dispatch-pass3= does nothing except clear
+   =face-extra--pass3-pending= (what the narrowing discards today, so that
+   the reflow's own call does not inherit the chunk and walk all of it).
+   Fontification (Org's keywords, passes 0--2) is unchanged.
+2. =text-align--post-command-reflow= binds it around =(window-end win t)=.
+   Nothing else sets it, so every other jit-lock cycle, scroll, idle flush
+   and the render-ahead are unchanged.
+3. The idle flush of the edited paragraph is still scheduled: the reflow's
+   own =face-extra--dispatch-pass3= call runs under the same typing
+   command.  The walk's range, =start= to =end=, already includes the edit
+   line, so no line loses its pass 3.
+4. Switch: =face-extra-skip-forced-pass3= (defcustom, default t); nil gives
+   the old behaviour, for comparing.
+
+*Risks.*  A chunk of the forced fontification other than the edit's, which
+pass 3 would have walked, is not walked: with a typing command those were
+skipped anyway (=pt= nil narrows to nothing).  A forced fontification
+whose edit line is outside the reflow's range would leave it unstamped
+until the flush: the range starts at the paragraph's first line or the
+edit's, so this should not happen.
+
+*Check.*  Batch: with the variable bound, the dispatch clears the pending
+region and walks nothing; unbound it behaves as before; the reflow binds it
+around =window-end= and not around its own walk.  Not testable in batch:
+the saving and that no stamp is lost.  Live: =NARROW-END= and
+=narrow-checks= should fall (fewer narrowings per keystroke), no new
+=mismatches=; the profile's =face-extra--dispatch-pass3= under
+=jit-lock-function= under =window-end= should disappear.
+
 *** Implementation order
 
 1. Two-marker cache, after-change coherence, =face-extra-vline-invalidate=,
@@ -1803,6 +1866,9 @@ visual line, comparing the end positions and timing both.
    The bench costs several times what real typing does (inferred from the
    profile sample counts; cause not yet found), so read it as a relative
    comparison only.
+14. No pass 3 inside the reflow's forced fontification (candidate B).
+   Design: "Step 14 specifics".  Ceiling about 3.9% of samples (measured
+   share of the nested narrowing and layout; a hypothesis for the saving).
 
 *** Ideas to investigate later (not planned work)
 

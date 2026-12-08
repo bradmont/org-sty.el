@@ -749,6 +749,30 @@ Each element is (CALL RING-PRESENT-AT-THE-CALL)."
   (should (equal '((reflow nil))
                  (hl-test--post-change 'space-reflow 'overflow))))
 
+(defun hl-test--reflow-skip-flags (switch)
+  "Run `text-align--post-command-reflow' with SWITCH for the skip option.
+Return (SKIP-AT-WINDOW-END SKIP-AT-WALK): the value of
+`face-extra--pass3-skip' while `window-end' and the walk ran."
+  (with-temp-buffer
+    (insert "aa bb cc\n")
+    (goto-char 3)
+    (let ((at-window-end 'unset) (at-walk 'unset)
+          (face-extra-skip-forced-pass3 switch))
+      (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'win))
+                ((symbol-function 'window-end)
+                 (lambda (&rest _)
+                   (setq at-window-end face-extra--pass3-skip)
+                   (point-max)))
+                ((symbol-function 'face-extra--dispatch-pass3)
+                 (lambda (&rest _) (setq at-walk face-extra--pass3-skip)))
+                ((symbol-function 'face-extra-vline-refresh) #'ignore))
+        (text-align--post-command-reflow (face-extra--make-line)))
+      (list at-window-end at-walk))))
+
+(ert-deftest hl/reflow/forced-fontification-skips-pass-3-but-the-walk-does-not ()
+  (should (equal '(t nil) (hl-test--reflow-skip-flags t)))
+  (should (equal '(nil nil) (hl-test--reflow-skip-flags nil))))
+
 (ert-deftest hl/justify-clear/keeps-previous-slack-at-beg ()
   ;; The slack at BEG describes the line before the range; a copy inside
   ;; the range describes a cleared line.

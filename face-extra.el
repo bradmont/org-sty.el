@@ -344,6 +344,21 @@ to exactly one jit-lock cycle.  Set by callers such as
 `text-align--pre-change' when overflow is detected and the full
 logical-line walk is needed on the very next redisplay cycle.")
 
+(defcustom face-extra-skip-forced-pass3 t
+  "When non-nil, run no pass 3 inside the reflow's forced fontification.
+`text-align--post-command-reflow' forces jit-lock with
+`(window-end win t)' and then walks pass 3 itself, so the narrowed walk
+the forced fontification would run is redundant (ARCHITECTURE.org, step
+14).  Nil restores it, to compare timings."
+  :type 'boolean
+  :group 'face-extra)
+
+(defvar face-extra--pass3-skip nil
+  "Non-nil while a caller forces fontification and walks pass 3 itself.
+Bound by the caller around the forcing call, never set globally.
+`face-extra--dispatch-pass3' then runs no walk.  See
+`face-extra-skip-forced-pass3'.")
+
 (defvar-local face-extra--pass3-last-flushed-beg nil
   "Buffer position BEG of the most recently completed pass-3 flush region.
 Updated by `face-extra--pass3-flush-callback' after dispatch completes.
@@ -1980,6 +1995,16 @@ of the paragraph that contains the original END."
                 (point-max)))))))
 
 (defun face-extra--dispatch-pass3 (beg end)
+  "jit-lock-register pass-3 dispatch for BEG..END (see the walk).
+Does nothing but drop the pending pass-2 region while
+`face-extra--pass3-skip' is non-nil, i.e. while the reflow forces
+fontification and walks pass 3 itself; otherwise
+`face-extra--dispatch-pass3-walk'."
+  (if face-extra--pass3-skip
+      (setq face-extra--pass3-pending nil)
+    (face-extra--dispatch-pass3-walk beg end)))
+
+(defun face-extra--dispatch-pass3-walk (beg end)
   "jit-lock-register pass-3 dispatch: one visual-line walk, not spanwise.
 
 Registered via `face-extra--enable-dispatch-pass3'; fires after

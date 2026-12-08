@@ -161,6 +161,20 @@ This work is superseded and significantly expanded by the package refactor plan.
   currently treated as unpredictable (deletes included) it should say which
   rule rejected the incremental path, so the cases worth handling can be
   chosen from real use.
+  *Observed live (2026-12-07, evil `u`, granular undo, after a long edit):*
+  the lines below the undone text were left ragged/unjustified (stale
+  stamps or none, not told apart) until point was moved a moment later.
+  Sampled hop and CUR-COL checks around it showed 0 mismatches, and the
+  reflow (step 14) is not on this path, so it is probably the stamping side
+  of the whole-paragraph jit-lock walk: non-typing changes schedule no idle
+  flush (only typing does), and undo reinserts deleted text with the stamps
+  and line hashes it had when deleted (inferred, not confirmed).  Cheap
+  hardening if it recurs: schedule the idle flush for the changed paragraph
+  after any non-typing change.  Probe to run at the moment it shows, before
+  moving point: `(list face-extra--pass3-flush-timer
+  face-extra--pass3-flush-beg face-extra--pass3-flush-end (current-idle-time)
+  (cl-loop for i from (point) below (min (point-max) (+ (point) 800))
+  count (get-text-property i 'text-align--justify-space)))`.
 - **Document portability / style snapshots:** For a genuine WP workflow,
   a document should be viewable identically by another user who does not
   have the same `org-sty-alist` configuration.  A function to export or
@@ -1201,6 +1215,23 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
   the old and the new code.  Remaining cost of the passes 1–2 walk: per span
   list building and `cl-some`/`cl-find` over the cache entry; a per-walk memo
   keyed on the span's face value is the next candidate.
+- **Step 14 (candidate B; implemented, batch-tested, NOT live-checked): no
+  pass 3 inside the reflow's forced fontification.**  Design:
+  ARCHITECTURE.org "Step 14 specifics".  `text-align--post-command-reflow`
+  forces jit-lock with `(window-end win t)` and then walks pass 3 itself, so
+  the narrowed pass-3 walk inside the forced fontification (narrowing, a
+  layout and a stamp of the edit line, on text still carrying the stamps of
+  the pre-edit line) was redundant.  The reflow now binds
+  `face-extra--pass3-skip` around that call; `face-extra--dispatch-pass3`
+  (now a wrapper of `face-extra--dispatch-pass3-walk`) then only drops
+  `face-extra--pass3-pending`.  Switch: `face-extra-skip-forced-pass3`
+  (default t; set it to nil with `setq-local` to compare).  Ceiling about
+  3.9% of samples (measured share of the nested narrowing and layout in an
+  earlier profile); the stamp's measurement moves to the reflow's walk, so
+  the real saving is smaller.  Check live: fewer `narrow-checks` per
+  keystroke, no new `mismatches`/`NARROW-MISMATCH`, no lost justify stamps
+  (watch the lines below an edit after an overflow), and the profile's
+  `face-extra--dispatch-pass3` under `window-end` gone.
 - **Crossing-`rend` fix (8c item 4; committed `66af998`, live-checked so
   far: 3 settled, 0 hop mismatches):**
   `face-extra--line-end-from` (now given `rend` for this) refuses a record
