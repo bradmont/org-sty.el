@@ -85,6 +85,21 @@ This work is superseded and significantly expanded by the package refactor plan.
   `defalias`.  Disable body tracks and reverses face remaps and `:eval`-
   activated modes via `org-sty--eval-activated-modes`.
 - **Git tag `v1.0-beta`:** Tag the rename commit as `v1.0-beta`.
+- **⚑ BEFORE MERGING `vline-markers` TO `master` — full code review by the
+  owner (TODO, required).**  The branch is ~21 commits of mostly
+  agent-written code (steps 5–14 in `ARCHITECTURE.org` §2.5a: line records
+  and hops, typing narrowing, CUR-COL, ring rebuild, pass-3 skip in the
+  forced fontification, the passes 0–2 fix; plus tests) which the owner has
+  not followed line by line.  Review all of it (`git diff master...HEAD`),
+  not just the diffs of the latest commits: correctness of the invariants
+  stated in `ARCHITECTURE.org`, the sampled verification paths and their
+  debug/log code (`face-extra-chain-*`), dead or temporary code, docstring
+  accuracy, and test coverage.  Do this before the cleanup pass and before
+  the merge; do not merge on the strength of the batch tests and live use
+  alone.  Related pre-merge items: fix the stale test suites
+  (`test-horizontal-layout.el`, `test-variable-spacing.el`), formalise or
+  drop the narrow-fontify probe, remove the TEMPORARY items listed in
+  "Performance status and outstanding work".
 
 ### ~~`face-extra` branch~~ — DONE (see Package refactor plan)
 
@@ -1414,10 +1429,11 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
   pass-1/2 dispatch creates a spans hash table. Reuse the same buffer-local
   table pattern applied to `line-spans`.
 
-- **Org font-lock cost (~18%).** This is Org's own jit-lock keyword work
-  (link activation, emphasis, citar activation). The only lever is reducing
-  how often the paragraph-level extension fires, or deferring specific
-  expensive keywords (e.g. `org-activate-links`) to idle.
+- **~~Org font-lock cost (~18%).~~** SUPERSEDED (2026-12-08).  The cost was
+  not Org's per-keyword work but how much text was refontified: the whole
+  paragraph per keystroke.  See "Performance status and outstanding work"
+  below (emojify's extender + Emacs's whole-line widening; the
+  `test/fontify-narrow-probe.el` stand-in removes ~37% of samples).
 
 - **~~Cite-block visual replacement (`org-cite-appear-mode`).~~** DONE —
   `org-cite-appear.el` is implemented as a standalone minor mode.  See that
@@ -1427,6 +1443,171 @@ spacing bug — be deleted.  See also "Mid-paragraph spacing goes crazy".
 - **~~Live justify — zero-measurement keystroke path.~~** DONE — see
   "Pre-command hook infrastructure" and "Live justify" in the Optimisations
   implemented section above, and "Known limits" for remaining gaps.
+
+## Performance status and outstanding work (2026-12-08)
+
+Where typing performance stands after steps 8–14, the passes 0–2 fix and
+the narrow-fontify probe, and what is left.  Labels: *measured* = live
+profile or log in the real buffer; *read* = from code; *inferred* =
+unverified.
+
+### Why the whole paragraph was refontified per keystroke (found, *measured*)
+
+Every typed character left the whole logical line (= the whole paragraph in
+soft-wrapped prose, ~2,000 characters in the test buffer) marked
+unfontified, and font-lock refontified all of it, in ~13 consecutive
+`font-lock-fontify-region` calls, ~170 ms of wall-clock time per keystroke
+(call-start timestamps, includes the passes run as jit-lock functions).
+Two independent causes, both required to remove it:
+
+1. **emojify.**  `emojify-after-change-extend-region-function` is on
+   `jit-lock-after-change-extend-region-functions` and widens the after-change
+   region to the whole line.  *Measured* with an `after-change-functions`
+   logger recording the `fontified`-nil run around each edit: a one-character
+   edit left 82847..84816 (the paragraph) unfontified with emojify on.
+   **emojify must stay off in WP buffers**; `org-sty-config.el` disables it in
+   `wp-eval` (guarded by `fboundp`).  It is also the first thing to turn off
+   when profiling.
+2. **Emacs's whole-line widening.**  With emojify off and the probe off, the
+   run was still the whole paragraph.  `font-lock-extend-jit-lock-region-after-change`
+   pre-enlarges to whole lines when `font-lock-extend-region-wholelines` is in
+   `font-lock-extend-region-functions` (*read*), and
+   `font-lock-default-fontify-region` extends to whole lines again at
+   fontify time.
+
+Ruled out on the way (so nobody chases them again): the idle
+`jit-lock-context-fontify` (setting `jit-lock-context-unfontify-pos` to nil
+changed nothing); Org's `org-fontify-extend-region` (returns a small
+region); `font-lock-multiline` runs (the run around point was 800
+characters, not the paragraph); our own `font-lock-flush`/`font-lock-ensure`
+callers (the stacks were plain redisplay → `jit-lock-function`).  flyspell
+only appears in the stacks because its `sit-for` forces a redisplay.
+
+### The probe (`test/fontify-narrow-probe.el`, untracked, loaded by the config)
+
+`fontify-narrow-probe-mode` replaces `font-lock-extend-region-wholelines`
+in `font-lock-extend-region-functions`, buffer-locally, with
+`fnp--extend-region`.  When the font-lock region is tiny, inside one logical
+line, during a face-extra typing command (not idle), and the characters
+within `fnp-margin` (1) of it are plain text (`face` nil or `body`, no
+markup characters, not invisible), it extends only to the enclosing
+whitespace-delimited word.  Otherwise it calls the stock function.  Every
+`fnp-sample`-th (10) narrowed edit schedules an idle full refontify of the
+paragraph and logs any `face` difference to `*fnp-log*`
+(`(fnp-stats)` → `(NARROWED FALLBACK CHECKS DIFFS)`; NARROWED is inflated,
+font-lock calls the extender more than once per fontify).
+
+Evidence:
+- *Batch* (real Org 9.7.11, temp buffer with emphasis, links, footnotes,
+  cites, dates, lists, quote block, `word*star`, `a_b_c`, `5 * 3 * 2`,
+  bare `~`, URL): 1,628 narrowed insertions/deletions at margin 1 (15
+  inserted characters including `* _ / [ ] = ~ + : <`), 0 differences from a
+  full refontify.  Typed newlines found a real bug (a split line) and now
+  fall back (`(<= e eol)` rule).  Batch has no window, so it says nothing
+  about passes 1–3.
+- *Live profile*, same memorised text typed both times (typing not
+  perfectly controlled, but close), emojify and flyspell off, sampling off;
+  ≈45,200 samples probe off vs ≈32,700 probe on:
+
+  | | probe off | probe on |
+  |---|---|---|
+  | `font-lock-fontify-region` (both paths) | 17,838 (39%) | ≈640 (2%) |
+  | – Org keywords | 10,535 (23%) | <1% |
+  | – `org-unfontify-region` | 2,902 (6.4%) | ≈0 |
+  | – `face-extra--dispatch` (passes 0–2) | 4,262 (9.4%) | 268 (0.8%) |
+  | pass 3, both paths | 10,610 | 7,446 |
+  | probe overhead (`fnp--extend-region` + `fnp--check`) | – | ≈0.25% |
+
+  Passes 1–2 shrank too: they walk the (now small) fontified chunk, not the
+  whole logical line as feared.  Live sampled checks so far are few
+  (`(42 2 1 0)`); a long writing session is needed before trusting it.
+- Writing "feels snappy" with emojify off even without the probe; the
+  probe-off profile still showed the 39% (not explained).
+
+**Formalisation (TODO, user is living with the probe first):**
+design section in `ARCHITECTURE.org` first (extender contract, eligibility
+rules, interaction with `face-extra--typing-edit-pos`, the after-change
+anticipation that the swap disables, emojify), then a real
+`face-extra` implementation (a defcustom, not a throwaway; keep the
+fallback-to-stock rule and the sampled idle validation), a batch property
+test against real Org like the one used above (kept in `test/`), then remove
+the probe, its `org-sty-config.el` lines, and its entry in
+`org-sty--known-eval-modes`.  Known gaps: eligibility rules are
+conservative (first line of a paragraph — edit < 3 chars from BOL —, list/
+heading/`#`/`:`/`|` lines, any markup within 1 character fall back; fallbacks
+were ~1 in 20 in the short live run, *measured* only on a tiny sample);
+undo falls back (not a typing command); multi-character edits fall back.
+
+### What the profile with the probe on shows is left (*measured*, ≈32,700 samples)
+
+In decreasing size; percentages of the whole profile.
+
+1. **`text-align--stamp` — 15% (5,097 samples), the largest remaining
+   item.**  Called from `text-align--apply` in the reflow's pass-3 walk
+   (`text-align--post-command-reflow` is 27% in total; the walk is 21%).
+   Its children listed in the profile (`justify-spaces`, `line-reserve`,
+   `word-pixel-width`, `natural-space-px`) add up to only ~250, so the
+   cost is the stamp's own measurement, almost certainly
+   `window-text-pixel-size` (*inferred*: it is native code and is not shown
+   as a child).  Ideas, none designed or measured:
+   - The existing "`window-text-pixel-size` cache for text-px" item above
+     (key: line content hash + face-remapping state + stamps present).
+   - Predict line widths from the char-width cache (the live ring already
+     does this for the typed character) instead of measuring each
+     rippled line.  Risk: kerning/ligature drift, see "Cascade detection
+     drifts with a warm cache".
+   - Step 13's predicted line ends (parked on branch `step13-shadow`;
+     accuracy was fine on settled lines, estimated gain 5–9% *inferred*,
+     rejected as too much code).  Revisit only if the stamp measurement
+     itself can be skipped by the same prediction.
+   - Restamp fewer lines per keystroke: find out how many lines a typing
+     reflow actually walks vs how many change (add a counter before
+     designing anything).
+2. **`face-extra--line-end-from` / `vm1` / `narrow-line` — ≈4% in the reflow
+   path** (1,391), plus `narrow-line` ≈1,700 in the probe-off redisplay
+   path.  *Read*, not profiled: the edit line is laid out more than once per
+   redisplay pass-3 walk (the narrowing's `face-extra--narrow-end` on
+   stale-stamp geometry, then the walk's `line-end-from` after the
+   `:before-pass3-walk` pre-clear), and reflow keystrokes add a layout in
+   the walk, `face-extra-vline-refresh` and the stamp's measurement.  Idea:
+   pre-clear the edit line before the narrowing so its end is clean and the
+   walk can hop over a stored record.  ~2–5% guess; medium chunk, regression
+   risk around lines crossing the walk's end.  Count `vertical-motion` and
+   `window-text-pixel-size` calls per keystroke first.
+3. **Org's own self-insert work, ≈5%:** `org-fold-core--fix-folded-region`
+   2%, `org-element--cache-after-change` 1.4%, `org-num--verify` 1%
+   (`org-num-mode` is in `org-sty--known-eval-modes`; turning it off for
+   prose would save the 1%).  Not ours; levers are config only.
+4. **User completion config, ≈5% (not in this repo):**
+   `corfu-auto--complete-deferred` → `yasnippet-capf` →
+   `thing-at-point-looking-at` ≈4%, `orderless` filtering ≈1.5%.  It runs
+   synchronously in a timer and can cause latency spikes in prose.
+5. **`face-extra--pre-command` 1.8%** (`vertical-motion` 1.2%): the cached
+   visual BOL/EOL recompute when point leaves the cached range.
+6. **GC ≈2.7%**; `org-appear--post-cmd` 0.7%; `read--expression` 3% is the
+   profiler session's own `M-:` evals.
+
+### Profiling recipe (so the next session is comparable)
+
+Turn off `flyspell-mode`, `emojify-mode` (and check it stays off) and
+`(setq-local face-extra-chain-sample nil)`; no `M-x`/`M-:` while the
+profiler runs (use ` FNP` in the mode line to confirm the probe state);
+`(profiler-start 'cpu)`, `(run-with-timer 90 nil #'profiler-stop)`; type
+the same memorised text each run; expand with `test/profiler-expand.el`.
+To see what region font-lock is handed per keystroke, advise
+`font-lock-fontify-region` `:before` to log `(beg end size idle this-command)`
+and add an `after-change-functions` logger (depth 95) recording
+`previous-/next-single-property-change` of `fontified` around the edit; the
+`jit-lock-after-change-extend-region-functions` value says who widens it.
+
+### Outstanding elsewhere (not performance; details in their own sections)
+
+Multi-character edits and undo (above, under Known planned work), the
+mid-paragraph spacing bug, spacing loss, initial-open passes 1–2 gaps,
+one-word overflow, right-margin double-subtract, footnote gap with
+org-cite-appear, stale `test/test-horizontal-layout.el` (21 failures) and
+`test/test-variable-spacing.el` (15), release prep, and
+`face-extra-reset-on-return-mode` (to be deleted once its causes are fixed).
 
 ## Architecture notes — `body` face model
 
