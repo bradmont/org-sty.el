@@ -52,6 +52,105 @@
            (file-exists-p org-sty-config--fnp-file))
   (load org-sty-config--fnp-file nil t))
 
+;; TEMPORARY (narrow-measure probe): `test/narrow-measure-probe.el' narrows
+;; the buffer to the row being measured for the pixel measurements in
+;; `text-align--stamp' and `text-align--store-final-natural', so
+;; `window-text-pixel-size' no longer scans back to the paragraph start
+;; (measured: `text-align--stamp' ~15% -> ~2% of profile samples; ~0.25 ms
+;; vs ~15 ms per call).  Loaded and enabled like the fontify probe above;
+;; every `nmp-sample'th call is also measured plain and compared (set it
+;; to 0 when profiling).  Replace by a real implementation in `face-extra'
+;; (AGENTS.md), then remove this, the `wp-eval' lines, and its entry in
+;; `org-sty--known-eval-modes'.
+(defconst org-sty-config--nmp-file
+  (expand-file-name
+   "test/narrow-measure-probe.el"
+   (file-name-directory (or load-file-name buffer-file-name
+                            default-directory))))
+(when (and (not (featurep 'narrow-measure-probe))
+           (file-exists-p org-sty-config--nmp-file))
+  (load org-sty-config--nmp-file nil t))
+
+;; TEMPORARY (narrow-vm probe): `test/narrow-vm-probe.el' runs
+;; `face-extra--vm1' from a narrowed row start, so `start_display' does not
+;; scan back to the paragraph start (sampled: ~0.4 ms vs ~3.5 ms per call).
+;; Same lifecycle as the two probes above.
+(defconst org-sty-config--vmp-file
+  (expand-file-name
+   "test/narrow-vm-probe.el"
+   (file-name-directory (or load-file-name buffer-file-name
+                            default-directory))))
+(when (and (not (featurep 'narrow-vm-probe))
+           (file-exists-p org-sty-config--vmp-file))
+  (load org-sty-config--vmp-file nil t))
+
+;; Forward declarations for the throwaway probes and debug switches that
+;; `org-sty-config-profile-setup' touches (all guarded with `boundp').
+(defvar fnp-sample)
+(defvar nmp-sample)
+(defvar vmp-sample)
+(defvar text-align--debug)
+(defvar text-align--debug-delete)
+(defvar face-extra-chain-sample)
+(defvar face-extra-chain-log-file)
+(defvar face-extra-chain-debug)
+(defvar face-extra-vline-debug)
+(defvar corfu-auto)
+
+(defun org-sty-config-profile-setup ()
+  "Put this buffer in a known state for a profiler run, then say what it did.
+Run it in the Org buffer you are going to type in, before
+`profiler-start'.  It:
+- turns the three throwaway probes (fontify, measure, vertical-motion)
+  ON if they are off, without re-enabling one that is on (the fontify
+  probe turns itself off if enabled twice);
+- turns their sampled plain-vs-narrowed checks OFF (`fnp-sample',
+  `nmp-sample' and `vmp-sample' = 0), which are slow by design;
+- turns the face-extra chain sampling, chain log file and debug switches
+  OFF in this buffer;
+- turns flyspell, emojify, corfu (and its auto timer) and similar
+  background noise OFF in this buffer;
+- zeroes the probe and chain counters and runs a garbage collection.
+It leaves `face-extra-reset-on-return-mode' as the style set it.  The
+sample variables are global: to go back to checking, set them again
+\(e.g. `(setq fnp-sample 10 nmp-sample 25 vmp-sample 25)') or restart."
+  (interactive)
+  (let (on missing off)
+    ;; Probes on (never re-enable one that is already on).
+    (dolist (m '(fontify-narrow-probe-mode narrow-measure-probe-mode
+                 narrow-vm-probe-mode))
+      (cond ((not (fboundp m)) (push m missing))
+            ((and (boundp m) (symbol-value m)) (push m on))
+            (t (funcall m 1) (push m on))))
+    ;; Their slow checks off.
+    (dolist (v '(fnp-sample nmp-sample vmp-sample))
+      (when (boundp v) (set v 0)))
+    ;; face-extra sampling, logging, debug off.
+    (dolist (v '(face-extra-chain-sample face-extra-chain-log-file
+                 face-extra-chain-debug face-extra-vline-debug))
+      (when (boundp v) (set (make-local-variable v) nil)))
+    (dolist (v '(text-align--debug text-align--debug-delete))
+      (when (boundp v) (set v nil)))
+    (when (and (boundp 'text-align-justify-debug-mode)
+               text-align-justify-debug-mode)
+      (text-align-justify-debug-mode -1))
+    ;; Background noise off.
+    (dolist (m '(flyspell-mode emojify-mode corfu-mode spell-fu-mode
+                 jinx-mode))
+      (when (and (fboundp m) (boundp m) (symbol-value m))
+        (funcall m -1)
+        (push m off)))
+    (when (boundp 'corfu-auto)
+      (setq-local corfu-auto nil))
+    ;; Fresh counters, quiet heap.
+    (dolist (f '(fnp-stats-reset nmp-stats-reset vmp-stats-reset
+                 face-extra-chain-stats-reset))
+      (when (fboundp f) (funcall f)))
+    (garbage-collect)
+    (message "profile setup: probes on %S; checks off; sampling/logs/debug off; turned off %S%s"
+             (nreverse on) (nreverse off)
+             (if missing (format "; NOT LOADED %S" missing) ""))))
+
 ;; Tracks the currently installed inline-quote font-lock keyword so that
 ;; re-applying the style (e.g. after a theme change) can remove the old
 ;; keyword before installing a fresh one with the updated background colour.
@@ -302,6 +401,14 @@ quote font-lock keyword) are recalculated with the new theme."
                    ;; off, or its extender re-widens the region.
                    (when (fboundp 'fontify-narrow-probe-mode)
                      (fontify-narrow-probe-mode 1))
+                   ;; TEMPORARY: narrowed pixel measurements (see
+                   ;; `org-sty-config--nmp-file' above).
+                   (when (fboundp 'narrow-measure-probe-mode)
+                     (narrow-measure-probe-mode 1))
+                   ;; TEMPORARY: `face-extra--vm1' from a narrowed row start
+                   ;; (see `org-sty-config--vmp-file' above).
+                   (when (fboundp 'narrow-vm-probe-mode)
+                     (narrow-vm-probe-mode 1))
                    (org-sty-config-typography)
                    ;; org-document-title centering is declared in :faces below
                    ;; so it runs in the :faces phase (after :eval) and wins

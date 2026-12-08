@@ -35,7 +35,8 @@
   "Characters on each side of the edit that must be plain text.")
 
 (defvar fnp-sample 10
-  "Check every Nth narrowed edit against a full refontify, at idle.")
+  "Check every Nth narrowed edit against a full refontify, at idle.
+0 never checks (use that when profiling).")
 
 (defvar fnp-check-delay 0.3
   "Idle seconds before a check runs (before `jit-lock-context-time').")
@@ -212,7 +213,9 @@
 
 (defun fnp--maybe-check ()
   (setq fnp--tick (1+ fnp--tick))
-  (when (and (zerop (mod fnp--tick fnp-sample)) (null fnp--timer))
+  (when (and (> fnp-sample 0)
+             (zerop (mod fnp--tick fnp-sample))
+             (null fnp--timer))
     (setq fnp--timer
           (run-with-idle-timer fnp-check-delay nil #'fnp--check
                                (current-buffer)))))
