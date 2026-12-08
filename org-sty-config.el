@@ -35,6 +35,23 @@
    (file-name-directory (or load-file-name buffer-file-name
                             default-directory))))
 
+;; TEMPORARY (narrow-fontify probe): `test/fontify-narrow-probe.el' makes
+;; font-lock refontify only the word around plain typing instead of the
+;; whole paragraph (measured: font-lock 39% -> 2% of profile samples while
+;; typing in a long paragraph).  Loaded here if present (it is an untracked
+;; throwaway) and enabled in `wp-eval'.  Replace by a real implementation
+;; in `face-extra' (AGENTS.md, "Performance status and outstanding work"),
+;; then remove this, the `wp-eval' lines, and its entry in
+;; `org-sty--known-eval-modes'.
+(defconst org-sty-config--fnp-file
+  (expand-file-name
+   "test/fontify-narrow-probe.el"
+   (file-name-directory (or load-file-name buffer-file-name
+                            default-directory))))
+(when (and (not (featurep 'fontify-narrow-probe))
+           (file-exists-p org-sty-config--fnp-file))
+  (load org-sty-config--fnp-file nil t))
+
 ;; Tracks the currently installed inline-quote font-lock keyword so that
 ;; re-applying the style (e.g. after a theme change) can remove the old
 ;; keyword before installing a fresh one with the updated background colour.
@@ -268,6 +285,23 @@ quote font-lock keyword) are recalculated with the new theme."
                    ;; Stop-gap: wipe and refontify the paragraph(s) around
                    ;; point after RET, to clear stale display artefacts.
                    (face-extra-reset-on-return-mode 1)
+                   ;; emojify KILLS TYPING PERFORMANCE here.  Its
+                   ;; `emojify-after-change-extend-region-function' sits on
+                   ;; `jit-lock-after-change-extend-region-functions' and
+                   ;; widens the refontify after every edit to the whole
+                   ;; logical line, i.e. the whole paragraph in soft-wrapped
+                   ;; prose (measured with an after-change logger: a
+                   ;; one-character edit left 82847..84816 unfontified; with
+                   ;; emojify off and the probe on, 2 characters).  Keep it
+                   ;; off in WP buffers.  If a hook enables it after this
+                   ;; form runs, it will win; check `emojify-mode'.
+                   (when (fboundp 'emojify-mode)
+                     (emojify-mode -1))
+                   ;; TEMPORARY: refontify only the word around plain typing
+                   ;; (see `org-sty-config--fnp-file' above).  Needs emojify
+                   ;; off, or its extender re-widens the region.
+                   (when (fboundp 'fontify-narrow-probe-mode)
+                     (fontify-narrow-probe-mode 1))
                    (org-sty-config-typography)
                    ;; org-document-title centering is declared in :faces below
                    ;; so it runs in the :faces phase (after :eval) and wins

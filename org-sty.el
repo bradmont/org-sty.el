@@ -179,7 +179,9 @@ Cancelled and replaced on each new keystroke that triggers deferral.")
   '(variable-spacing-mode horizontal-layout-mode
     text-align-mode org-title-fold-mode org-block-appear-mode
     org-cite-appear-mode org-footnote-extra-mode org-num-mode
-    face-extra-reset-on-return-mode prettify-symbols-mode)
+    face-extra-reset-on-return-mode prettify-symbols-mode
+    ;; TEMPORARY: throwaway test/fontify-narrow-probe.el; drop with it.
+    fontify-narrow-probe-mode)
   "Minor modes that `:eval' commonly activates; tracked for teardown.")
 
 ;;; Apply helpers
