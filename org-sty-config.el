@@ -147,9 +147,16 @@ sample variables are global: to go back to checking, set them again
                  face-extra-chain-stats-reset))
       (when (fboundp f) (funcall f)))
     (garbage-collect)
-    (message "profile setup: probes on %S; checks off; sampling/logs/debug off; turned off %S%s"
+    (message "profile setup: probes on %S; checks off; sampling/logs/debug off; turned off %S%s%s"
              (nreverse on) (nreverse off)
-             (if missing (format "; NOT LOADED %S" missing) ""))))
+             (if missing (format "; NOT LOADED %S" missing) "")
+             ;; A profile taken inside a recursive edit (e.g. a debugger
+             ;; entered by accident) is not comparable: measured, the
+             ;; redisplay share rises from ~16,500 to ~24,000 samples.
+             (if (> (recursion-depth) 0)
+                 (format "; WARNING: recursive edit depth %d, exit it (C-]) before profiling"
+                         (recursion-depth))
+               ""))))
 
 ;; Tracks the currently installed inline-quote font-lock keyword so that
 ;; re-applying the style (e.g. after a theme change) can remove the old

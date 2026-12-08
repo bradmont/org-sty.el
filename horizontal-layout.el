@@ -2147,13 +2147,25 @@ lines that did not change."
          ;; walking them wastes cycles.  jit-lock handles them lazily when
          ;; they scroll into view; the content-hash check makes those passes
          ;; O(1) per already-correct line.
-         ;; `t' forces fontification of the edited chunk through jit-lock;
-         ;; the walk below does pass 3 itself, so none runs inside it.
-         (wend  (and win
-                     (let ((face-extra--pass3-skip
-                            face-extra-skip-forced-pass3))
-                       (window-end win t))))
+         ;; TEMPORARY EXPERIMENT: UPDATE nil.  `(window-end win t)' lays out
+         ;; the whole visible window after every edit (measured: ~1,000
+         ;; samples, 4% of a typing profile) and, as a side effect, forced
+         ;; the jit-lock fontification of the edited chunk with pass 3
+         ;; skipped (`face-extra--pass3-skip') so none runs inside it.
+         ;; Without UPDATE the value is BUF_Z - window_end_pos from the last
+         ;; redisplay, which tracks insertions.  The fontification is done
+         ;; explicitly below instead, over [START, END) only, before any
+         ;; measurement: left to the measurement in `text-align--stamp' it
+         ;; runs a pass-3 walk inside it (measured: `jit-lock-function'
+         ;; inside `window-text-pixel-size'), the failure described in
+         ;; `text-align--post-command-delete-restamp'.  Revert both this and the
+         ;; `jit-lock-fontify-now' call below to `(window-end win t)' if
+         ;; unjustified or unspaced lines appear.
+         (wend  (and win (window-end win)))
          (end   (if (and wend (< wend (cdr para))) wend (cdr para))))
+    (when win
+      (let ((face-extra--pass3-skip face-extra-skip-forced-pass3))
+        (jit-lock-fontify-now start end)))
     ;; Nil the ring before the walk so pre-clear and apply treat point's
     ;; line as a normal (non-ring-managed) line and re-measure it.
     (when text-align--debug-delete
