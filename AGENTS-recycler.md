@@ -341,3 +341,185 @@ file and logged to `/tmp`; it could not reproduce the scroll problem.
   needs the Olivetti refactor (or a pixel-precise fork of it) — test this
   then, together with leaving one space of room in `text-align--stamp`'s zone
   as the principled fix.
+
+## Pagination cost and incremental pagination (implemented; not run live in the owner's session)
+
+**Problem (measured in the owner's profile, 101-page document).**  `rvt-refresh`
+repaginated the whole document, synchronously, 0.5 s after every edit:
+about 22 s, 83 % of the samples (`window-text-pixel-size` about 62 %,
+`vertical-motion` about 19 %, GC about 8 %).  That was the "freeze after
+backspace": not a hang, a full repagination per pause in typing.
+
+**Step 1 -- narrowed layout (`rvt-narrow-measure`, default t).**
+`vertical-motion` and `window-text-pixel-size` begin their layout at the
+start of the logical line, so a row deep in a long paragraph costs the whole
+paragraph above it, and a page is quadratic in the rows of its paragraphs.
+`rvt--call-narrowed` narrows the buffer to start at the row (technique of
+`test/narrow-vm-probe.el`, including the `line-prefix`/`wrap-prefix` swap on
+a continuation row); `rvt--next-line` and `rvt--px` use it through
+`rvt--measure`, which repeats every `rvt-narrow-sample`th (25) call without
+narrowing and lets the plain result win on a difference
+(`rvt--narrow-calls/-checks/-diffs`, shown by `rvt-report`).
+Measured in a throw-away harness (`emacs -Q`, letter pages, 71 pages of
+14-sentence paragraphs, narrowing on in all runs except the plain one):
+full pagination 213 s plain vs 36 s narrowed (about 6x), identical page
+starts, heights and line counts; 0 differences in 16,291 sampled calls (and
+0 in 9,728 in a run with 23 pages of short paragraphs, where there is no
+speed-up to speak of: 2 s either way).  Later full paginations in the same
+session took 19 s (the 36 s included the first fontification).  Not
+measured: the owner's own document, with `narrow-measure-probe` loaded
+(`nmp--around-measure` passes through when `nmp--row-starts` is unbound, as
+it is here).
+
+**Steps 2-3 -- exact prefix, estimated or stale tail, background reflow.**
+- `rvt--valid` leading entries of `rvt--starts` are exact; the last is the
+  frontier (its page is not fitted yet).  The four page vectors always have
+  the same length; entries after the frontier are the tail.
+- Tail = estimates from the average page length (`rvt--extend-estimates`,
+  starts moved back to a logical line start), regenerated whenever the
+  frontier moves; or, after an edit in a fully paginated document
+  (`rvt--tail-exact`), the old exact starts shifted by the edit.
+- `rvt--after-change` shifts the tail, moves the frontier back to the page
+  holding the edit (the page before, if the edit is within
+  `rvt--backflow-chars` of its start), and asks for `p + 2 +
+  rvt-lookahead-pages` exact starts.  Idle `rvt-repaginate-delay` (1 s) later `rvt--work` fits one
+  page, updates the host and frames, and reschedules itself (idle 0.05 s)
+  while `rvt--wanted` says there is more, stopping when input is pending.
+- **Rejoin:** if a fitted page ends exactly at a shifted old start, beyond
+  everything edited (`rvt--dirty-hi`), every later page is as it was: the
+  old tail (starts, heights, counts) is spliced back and the pagination is
+  complete.  This is the common case (an edit that does not change a wrap).
+  An edit that adds or removes a row changes every later page start (a
+  ripple); the work then stops at the lookahead and the tail stays stale.
+- The viewport is chased only when it is within the lookahead of the
+  frontier (`rvt--vis-hi`, set by `rvt--update`, which also schedules the
+  work).  Further away, page starts are approximate and the footer reads
+  "Page X of ~N" until the pagination is complete.
+- `rvt-lookahead-pages`: 5 by default; 0 = only what is in view or edited
+  (battery); t = the whole document in the background (mains).
+  `rvt-initial-pages` (8) pages are fitted synchronously at start.
+  `M-x rvt-refresh` is now the manual, blocking, exact repagination.
+- Harness results (same documents): after an edit the exact prefix always
+  equalled a from-scratch pagination (A..F: a 3-character insert, an insert
+  at a page start, deletes, a 600-character insert, a new paragraph,
+  L = 0, 5, t); a no-ripple edit rejoined after 3 steps (page 5 start);
+  ripple edits stopped at the lookahead (7-8 steps for L = 5, 3 for L = 0),
+  and with L = t the whole document (65 steps) ended equal to the reference.
+  Not tested: GUI behaviour in the owner's session (scrolling into the
+  stale tail, host rebuild while scrolled, typing in a page window).
+- Known gaps: a stale tail after a ripple edit stays stale until the
+  viewport is near the frontier or `rvt-refresh`; estimated pages can show a
+  few lines too many or too few in their (fixed-height) sheet; the page count
+  in the host changes as estimates are replaced (the scroll position is
+  restored by pixels).
+
+**Step 4 (not started): wrap-event prediction.**  A keystroke that
+face-extra predicts will not change any wrap (`face-extra--predict-wrap`)
+cannot move a page end, so even the one-page fit could be skipped.  No hook
+point has been looked at yet.
+
+## Start at point; full pass on start (implemented; harness-checked only)
+
+- `rvt--start` remembers point (`rvt--start-pos`), paginates exactly up to
+  the page holding it (`rvt--paginate-to`, blocking, with a message), scrolls
+  the viewer to that page and sets that page window's point there
+  (`rvt--show-point`).  Harness (23 pages, point at 60 %): page 14 shown,
+  window point and buffer point both at the original position.
+- `rvt-paginate-all-on-start` (default t): a full background pass after
+  start, one page per idle tick (`rvt--full-pass`, overrides
+  `rvt-lookahead-pages`, cleared when the pagination is complete), so the
+  estimated page count ("~N", reported 8-10 % high; cause not examined, a
+  guess is that the first pages, with the title and headings, hold fewer
+  characters than the average) becomes exact.  nil for a battery.
+
+## Keyboard movement across pages (SKETCH, nothing implemented)
+
+Facts from the code: point is the doc buffer's point; the selected window
+is normally the placeholder (laid over by the viewer, same text width as a
+page window), page windows show the same buffer with their own window
+point; nothing but the wheel is bound (`rvt--make-doc-map`).  Since the
+document is one buffer, a motion command that only moves point already
+"flows across pages" as a position; what is missing is the view following
+point, and the commands that use the window's size.
+
+1. *Follow point* (the core): a buffer-local `post-command-hook` function
+   `rvt--follow`.  Page p = `rvt--page-at` point (if p is past the frontier,
+   `rvt--paginate-to` point first, blocking, as at start).  If p is not in
+   the viewport, or the cursor row is outside it, scroll the host by the
+   least amount (or snap to the page top, a user choice).  Then
+   `rvt--update`, and `set-window-point` of the slot showing p to point so
+   that page window draws the cursor (`cursor-in-non-selected-windows`
+   buffer-locally `box` to draw it solid), and the other slots back to their
+   page start.  Cursor row y: `pos-visible-in-window-p` with PARTIALLY t on
+   the page window gives (X Y) in pixels, so host y = top of page p + margin
+   + Y.  Cost per command: a binary search and one position query; skip when
+   point is still in the same row.
+2. *Row motion* (`next-line`, `previous-line`, evil `j k gj gk`, arrows):
+   works as is, since they use `vertical-motion` in the selected (placeholder)
+   window whose text width matches a page's (checked: same line ends).  The
+   goal column carries across a page boundary.  Risk: the hidden placeholder
+   scrolls itself at its own edge (`scroll-margin`, `scroll-conservatively`);
+   harmless but it redisplays text; keep both 0/high in the placeholder.
+3. *Screen scrolling* (`PgUp`/`PgDn`, `C-v`/`M-v`, evil `C-f C-b C-d C-u`):
+   these scroll by the selected window's height, which is meaningless here
+   (the placeholder is not what is seen).  Decision (owner): they move by
+   the SCREEN (the viewer's body height), not by a page, as in other
+   document viewers: when less than a page is on screen a page-sized step
+   would skip text.  Remap them (`[remap scroll-up-command]`,
+   `[remap scroll-down-command]`, `[remap evil-scroll-page-down]` ...) in
+   `rvt--make-doc-map` to scroll the host by the viewer body height less a
+   context overlap (`next-screen-context-lines` in pixels), and `C-d`/`C-u`
+   by half of it.  Point moves with the view, to the row at the same
+   viewer y as before (y -> page by the pitch; y in a gap between sheets
+   goes to the nearest page edge; y within the page -> position with
+   `posn-at-x-y` on the page window after `rvt--update`, which may need a
+   `redisplay`: to be tried).  Line scrolling and `zt zz zb`/`recenter`
+   (`C-e`, `C-y`) scroll the host and then move point into view.
+4. *`#G` goes to page number #* (owner decision, like DocView): remap
+   `evil-goto-line` and `evil-goto-first-line` (`G`, `gg`) with a count to
+   `rvt-goto-page`: point at the start of page N (clamped to the last page);
+   without a count `gg` and `G` still go to the start and the end of the
+   document.  Page N's start is exact once `rvt--valid` > N-1, so the
+   command advances the pagination (blocking, with the message) until then,
+   or is instant when the background pass has finished.  `goto-line`
+   (`M-g g`) stays a line command.  Plain `M-x rvt-goto-page` too.
+   *Other jumps* (`C-s`, `consult`, `imenu`, org-goto, mouse
+   click): point lands anywhere.  `rvt--follow` handles it, but the target
+   page may be far past the exact frontier: exact pagination up to it costs
+   about 0.2-0.5 s per page here (a 100-page document: tens of seconds).
+   Decision needed: (a) block up to the target, with progress, (b) show an
+   approximate page anchored at the row containing point (footer "~"), let
+   the background pass correct it and re-follow when it does (recommended
+   with `rvt-paginate-all-on-start`, where only the first minutes need it),
+   or (c) refuse until exact.  A point inside the exact range is free.
+5. *After pagination changes* (`rvt--work`, edits, the background pass):
+   call `rvt--follow` again, because page starts shift and the cursor row may
+   move to the next page (typing at a page end).
+6. *Selection*: clicking a page window selects it and keys then go through
+   that window (scroll commands scroll the page window, wrong).  Simplest:
+   a mouse-1 binding that sets point from the click and re-selects the
+   placeholder, so there is one input window.  Not examined: focus of child
+   frames on pgtk (TODO 12 in this file).
+7. *Other callers of window geometry*: `isearch` (`isearch-update-post-hook`),
+   `occur`, `pos-visible-in-window-p` users, `evil-scroll-*`,
+   `evil-window-top/middle/bottom` (`H M L`), `recenter-top-bottom`: each
+   either runs `rvt--follow` through the command hook or needs a remap;
+   test list: arrows, `j k`, `gj gk`, `C-f C-b`, `C-d C-u`, `H M L`, `zt zz zb`,
+   `10G`, `gg`, `G`, `/` search, PgUp/PgDn, click, undo (moves point).
+Suggested order: 1 (+5), then 3, then 4(b), then 6; 2 needs only a check.
+
+### Cursor in the page windows (fixed; screenshot-checked in the harness)
+
+After start, point was right but no cursor showed until a click.  Cause:
+the selected window is the placeholder, so a page window is a non-selected
+window, and Doom sets `cursor-in-non-selected-windows` to nil globally
+(`doom-start.el`).  `rvt--sync-cursor` (end of `rvt--update`) sets it
+buffer-locally to the buffer's `cursor-type` (restored by `rvt--stop`), and
+gives every page window but the one holding point a window cursor type of
+nil.  Harness (exported frame PNGs, compared byte for byte): with the
+global value nil no cursor is drawn; with `t` a hollow box; with `box` a
+solid one; a window cursor type of nil hides the cursor even when the
+buffer allows it, but a window type of `box` does not show one when the
+buffer value is nil (so the buffer value must be set).  Not checked live:
+evil state changes (bar in insert state) following `cursor-type`; it is
+copied on every update, so it should.
