@@ -19,6 +19,7 @@ SUITES=(
     test/test-variable-spacing.el
     test/test-org-sty.el
     test/test-horizontal-layout.el
+    test/test-pagination.el
 )
 
 FAILED=0

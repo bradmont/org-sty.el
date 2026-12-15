@@ -75,6 +75,7 @@
 
 (require 'cl-lib)
 (require 'pcase)
+(require 'pagination)
 
 (defgroup rvt nil "Recycler-view pagination experiment." :group 'tools)
 
@@ -203,8 +204,8 @@ each only as wide as its text."
 PAGE is the page shown or nil when free; START the window-start last
 set; X and Y the last frame position applied; HEIGHT the last frame
 text height applied.")
-(defvar rvt--heights nil
-  "Vector of measured pixel heights of each page (see `rvt-page-height-px').")
+(defvar rvt--table nil
+  "The page table of the document (see pagination.el), or nil when stopped.")
 (defvar rvt--page-px 900
   "Page text-area height in pixels, resolved at start.")
 (defvar rvt--olivetti-was nil
@@ -216,13 +217,9 @@ text height applied.")
 (defvar rvt--fg nil "Page foreground colour while building margin strings.")
 (defvar rvt--margin-top 64 "Top page margin in pixels, resolved at start.")
 (defvar rvt--margin-bottom 64 "Bottom page margin in pixels, resolved at start.")
-(defvar rvt--line-counts nil "Vector of visual lines on each page.")
-(defvar rvt--line-sums nil
-  "Vector of the per-line pixel heights summed for each page (diagnostic).")
 (defvar rvt--width 1000 "Page frame width in pixels, resolved at start.")
 (defvar rvt--header nil "Header strip: vector [FRAME X Y W H TEXT].")
 (defvar rvt--footer nil "Footer strip: vector [FRAME X Y W H TEXT].")
-(defvar rvt--starts nil "Vector of page start positions in the document.")
 (defvar rvt--timer nil
   "Idle timer for the background pagination (`rvt--work').")
 (defvar rvt--initial-secs 0.0 "Seconds the initial pagination took.")
@@ -336,7 +333,8 @@ margins, which `page-metrics' gives at scale 1, are scaled to match."
 
 (defun rvt--page-h (page)
   "Pixel height of the lines on PAGE (at most `rvt--page-px')."
-  (or (and rvt--heights (< page (length rvt--heights)) (aref rvt--heights page))
+  (or (and rvt--table (< page (pagination-count rvt--table))
+           (pagination-height rvt--table page))
       rvt--page-px))
 
 (defun rvt--k ()
@@ -346,6 +344,16 @@ margins, which `page-metrics' gives at scale 1, are scaled to match."
 (defun rvt--pitch ()
   "Pixel distance between the tops of consecutive pages."
   (* (rvt--k) rvt-host-line-px))
+
+(defun rvt--page-top (page)
+  "Pixel offset of the top of PAGE from the top of the pages."
+  (pagination-set-pitch rvt--table (rvt--pitch))
+  (pagination-top rvt--table page))
+
+(defun rvt--page-at-y (y)
+  "Last page whose top is at or above pixel offset Y, or -1 above them all."
+  (pagination-set-pitch rvt--table (rvt--pitch))
+  (pagination-page-at-top rvt--table y))
 
 (defun rvt--scroll-px (win)
   "Return the host scroll offset of WIN in pixels from the top of the host."
@@ -358,7 +366,7 @@ PX is clamped.  Host lines are two characters (a space and a newline),
 so line L starts at position 2L+1."
   ;; Scroll 0 puts page 0 just below the header; the maximum puts the
   ;; last page's bottom just above the footer.
-  (let* ((max-px (max 0 (- (+ (* (1- (length rvt--starts)) (rvt--pitch))
+  (let* ((max-px (max 0 (- (+ (rvt--page-top (1- (pagination-count rvt--table)))
                               (rvt--max-h) (rvt--hdr) (rvt--ftr))
                            (window-body-height win t))))
          (px (max 0 (min max-px px)))
@@ -812,7 +820,7 @@ have no background, and to a mid grey as a last resort."
       (erase-buffer)
       ;; Extra lines at the end so the host can scroll far enough for the
       ;; last page to clear the footer.
-      (dotimes (_ (+ (* (length rvt--starts) (rvt--k))
+      (dotimes (_ (+ (* (pagination-count rvt--table) (rvt--k))
                      (ceiling (+ (rvt--hdr) (rvt--ftr))
                               rvt-host-line-px)))
         (insert line))
@@ -1054,28 +1062,20 @@ Sizes the pool frames, their window margins and the placeholder (see
 ;; far too much to do after every edit.  So the pages are exact only as far
 ;; as they are needed:
 ;;
-;; - `rvt--valid' leading entries of `rvt--starts' are exact page starts.
+;; - The first `pagination-valid' starts of the page table are exact.
 ;;   The last of them (the frontier) starts a page that has not been
 ;;   fitted yet; the pages before it have their height and line count.
 ;; - What follows the frontier is a tail: estimates from the average page
 ;;   length, or, after an edit in a fully paginated document, the old exact
-;;   starts shifted by the edit (`rvt--tail-exact').
+;;   starts shifted by the edit (`pagination-tail-exact-p').
 ;; - An edit moves the frontier back to the page it touched and shifts the
 ;;   tail.  Background work (`rvt--work') then fits pages one at a time,
 ;;   when Emacs is idle.  If a page ends exactly where an old page started,
 ;;   beyond everything edited, every later page is as it was: done.
 ;;
-;; All four page vectors always have the same length.
+;; The table (pagination.el) keeps the state and the arithmetic; this file
+;; measures a page (`rvt--fit-page') and decides when to do so.
 
-(defvar rvt--valid 0 "Number of leading exact entries of `rvt--starts'.")
-(defvar rvt--complete nil
-  "Non-nil when every page is fitted and `rvt--starts' is exact throughout.")
-(defvar rvt--tail-exact nil
-  "Non-nil when the entries after the frontier are old exact starts, shifted.
-Otherwise they are estimates, made again whenever the frontier moves.")
-(defvar rvt--dirty-hi 0
-  "End of the edited text, while `rvt--tail-exact'.
-A page ending beyond it at an old page start rejoins the old pagination.")
 (defvar rvt--edit-target 0
   "Number of exact starts the pending edits ask for (see `rvt--wanted').")
 (defvar rvt--vis-hi 0 "Last page index in view, set by `rvt--update'.")
@@ -1083,12 +1083,6 @@ A page ending beyond it at an old page start rejoins the old pagination.")
   "Non-nil while a full background pagination is under way (see
 `rvt-paginate-all-on-start'); cleared when the pagination is complete.")
 (defvar rvt--start-pos 1 "Point in the document when the mode was started.")
-(defvar rvt--anchor nil
-  "Start of an estimated page moved to a row near point, or nil.
-A jump past the exact pages lands on an estimated page that may not
-contain point's row at all; `rvt--anchor-here' makes one that does, and
-`rvt--extend-estimates' keeps it among the estimates until the exact
-pagination passes it.")
 (defvar rvt--settle-timer nil
   "Idle timer that continues an unfinished pagination (`rvt-settle-delay').")
 (defvar rvt--need-pos nil
@@ -1101,165 +1095,51 @@ The background work paginates up to it, then follows point again.")
   "End of the document buffer, narrowed or not."
   (with-current-buffer rvt--doc (save-restriction (widen) (point-max))))
 
-(defun rvt--page-at (pos)
-  "Index of the last page whose start is at or before POS."
-  (let ((lo 0) (hi (1- (length rvt--starts))))
-    (while (< lo hi)
-      (let ((mid (/ (+ lo hi 1) 2)))
-        (if (<= (aref rvt--starts mid) pos)
-            (setq lo mid)
-          (setq hi (1- mid)))))
-    lo))
-
 (defun rvt--reset-pagination ()
   "Forget all pages but the first, which is not fitted yet."
-  (let ((s0 (with-current-buffer rvt--doc
-              (save-restriction (widen) (point-min)))))
-    (setq rvt--starts (vector s0)
-          rvt--heights (vector nil)
-          rvt--line-counts (vector 0)
-          rvt--line-sums (vector 0)
-          rvt--valid 1
-          rvt--complete nil
-          rvt--tail-exact nil
-          rvt--dirty-hi 0
-          rvt--anchor nil
-          rvt--edit-target 0)))
-
-(defun rvt--install (v lines h sum end tidx)
-  "Record the fit of page V-1 (index) and rebuild the page vectors.
-LINES, H and SUM are its line count, height and summed line heights.
-END, if non-nil, is the exact start of the next page.  The tail kept is
-the old entries from index TIDX on (none if nil)."
-  (let ((n (length rvt--starts)))
-    (cl-flet ((build (vec value next-value)
-                (vconcat (cl-subseq vec 0 (1- v))
-                         (vector value)
-                         (and end (vector next-value))
-                         (and tidx (< tidx n) (cl-subseq vec tidx)))))
-      (setq rvt--heights (build rvt--heights h nil)
-            rvt--line-counts (build rvt--line-counts lines 0)
-            rvt--line-sums (build rvt--line-sums sum 0)
-            rvt--starts (vconcat (cl-subseq rvt--starts 0 v)
-                                 (and end (vector end))
-                                 (and tidx (< tidx n)
-                                      (cl-subseq rvt--starts tidx)))))))
-
-(defun rvt--extend-estimates ()
-  "Replace everything after the frontier with estimated page starts.
-The estimate is the average length of the pages fitted so far, each
-start moved back to the start of its logical line."
-  (let* ((v rvt--valid)
-         (s0 (aref rvt--starts 0))
-         (frontier (aref rvt--starts (1- v)))
-         (pmax (rvt--doc-end))
-         (avg (max 1.0 (/ (float (- frontier s0)) (max 1 (1- v)))))
-         (k (max 0 (1- (ceiling (- pmax frontier) avg))))
-         (prev frontier)
-         (est nil))
-    (with-current-buffer rvt--doc
-      (save-excursion
-        (save-restriction
-          (widen)
-          (dotimes (i k)
-            (goto-char (min pmax (round (+ frontier (* (1+ i) avg)))))
-            (let ((b (line-beginning-position)))
-              (when (and (> b prev) (< b pmax))
-                (push b est)
-                (setq prev b)))))))
-    (setq est (nreverse est))
-    (when rvt--anchor
-      (if (and (> rvt--anchor frontier) (< rvt--anchor pmax))
-          (let ((a rvt--anchor))
-            (setq est (sort (cons a (cl-remove-if
-                                     (lambda (s) (< (abs (- s a)) (/ avg 2)))
-                                     est))
-                            #'<)))
-        (setq rvt--anchor nil)))
-    (let ((m (length est)))
-      (setq rvt--starts (vconcat (cl-subseq rvt--starts 0 v) est)
-            rvt--heights (vconcat (cl-subseq rvt--heights 0 v)
-                                  (make-vector m nil))
-            rvt--line-counts (vconcat (cl-subseq rvt--line-counts 0 v)
-                                      (make-vector m 0))
-            rvt--line-sums (vconcat (cl-subseq rvt--line-sums 0 v)
-                                    (make-vector m 0))))))
+  (pagination-reset rvt--table)
+  (setq rvt--edit-target 0))
 
 (defun rvt--advance ()
   "Fit the page that starts at the frontier and move the frontier on.
 Finishes the pagination when the page reaches the end of the document or
-rejoins the old pagination (see `rvt--tail-exact')."
+rejoins the old pagination (see `pagination-record-fit')."
   (let* ((win (frame-root-window (aref (car rvt--pool) 0)))
-         (v rvt--valid)
-         (n (length rvt--starts))
-         (from (aref rvt--starts (1- v)))
-         (pmax (rvt--doc-end))
+         (from (pagination-start rvt--table
+                                 (1- (pagination-valid rvt--table))))
          (r (with-current-buffer rvt--doc
               (save-excursion
                 (save-restriction
                   (widen)
-                  (rvt--fit-page win from rvt--page-px)))))
-         (lines (nth 0 r)) (end (nth 1 r)) (h (nth 2 r)) (sum (nth 3 r)))
-    (if (or (>= end pmax) (<= end from))
-        ;; The last page.
-        (progn (rvt--install v lines h sum nil nil)
-               (setq rvt--valid v
-                     rvt--full-pass nil
-                     rvt--complete t
-                     rvt--tail-exact nil
-                     rvt--dirty-hi 0
-                     rvt--edit-target 0))
-      ;; The old tail starts at index V.  A page that ends at one of its
-      ;; starts, beyond the edits, means the rest is unchanged.
-      (let ((join nil) (keep nil))
-        (when rvt--tail-exact
-          (cl-loop for i from v below n
-                   for s = (aref rvt--starts i)
-                   while (<= s end)
-                   when (= s end) do (setq join i))
-          (setq keep (cl-loop for i from v below n
-                              when (> (aref rvt--starts i) end) return i)))
-        (cond
-         ((and join (> end rvt--dirty-hi))
-          (rvt--install v lines h sum nil join)
-          (setq rvt--valid (length rvt--starts)
-                rvt--full-pass nil
-                rvt--complete t
-                rvt--tail-exact nil
-                rvt--dirty-hi 0
-                rvt--edit-target 0))
-         (keep
-          (rvt--install v lines h sum end keep)
-          (setq rvt--valid (1+ v)))
-         (t
-          (rvt--install v lines h sum end nil)
-          (setq rvt--valid (1+ v)
-                rvt--tail-exact nil)
-          (rvt--extend-estimates)))))))
+                  (rvt--fit-page win from rvt--page-px))))))
+    (pagination-record-fit rvt--table (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r))
+    (when (pagination-complete-p rvt--table)
+      (setq rvt--full-pass nil
+            rvt--edit-target 0))))
 
 (defun rvt--paginate-initial ()
   "Start the pagination over: fit `rvt-initial-pages' pages, estimate the rest."
   (rvt--prepare-geometry)
   (rvt--reset-pagination)
   (let ((i 0))
-    (while (and (not rvt--complete) (< i (max 1 rvt-initial-pages)))
+    (while (and (not (pagination-complete-p rvt--table)) (< i (max 1 rvt-initial-pages)))
       (rvt--advance)
       (cl-incf i))))
 
 (defun rvt--paginate-to (pos)
   "Fit pages, blocking, until the page holding POS is exact."
-  (when (and (not rvt--complete)
-             (<= (aref rvt--starts (1- rvt--valid)) pos))
+  (when (and (not (pagination-complete-p rvt--table))
+             (<= (pagination-frontier-start rvt--table) pos))
     (message "rvt: paginating up to point...")
-    (while (and (not rvt--complete)
-                (<= (aref rvt--starts (1- rvt--valid)) pos))
+    (while (and (not (pagination-complete-p rvt--table))
+                (<= (pagination-frontier-start rvt--table) pos))
       (rvt--advance))))
 
 (defun rvt--show-point (pos)
   "Scroll the viewer to the page holding POS and put that page's point there."
   (let* ((win (frame-root-window rvt--viewer))
-         (page (rvt--page-at pos)))
-    (rvt--set-scroll-px win (* page (rvt--pitch)))
+         (page (pagination-page-at rvt--table pos)))
+    (rvt--set-scroll-px win (rvt--page-top page))
     (rvt--update win)
     (let ((s (cl-find page rvt--pool :key (lambda (s) (aref s 1)))))
       (when s
@@ -1269,31 +1149,31 @@ rejoins the old pagination (see `rvt--tail-exact')."
   "Start the pagination over and fit every page (blocks for seconds)."
   (rvt--prepare-geometry)
   (rvt--reset-pagination)
-  (while (not rvt--complete)
+  (while (not (pagination-complete-p rvt--table))
     (rvt--advance)))
 
 (defun rvt--wanted ()
   "Number of exact page starts that should exist now, or nil if complete."
-  (unless rvt--complete
+  (unless (pagination-complete-p rvt--table)
     (let ((l rvt-lookahead-pages))
       (if (or (eq l t) rvt--full-pass)
           most-positive-fixnum
         (max rvt--edit-target
              (if (and rvt--need-pos
-                      (<= (aref rvt--starts (1- rvt--valid)) rvt--need-pos))
-                 (1+ rvt--valid)
+                      (<= (pagination-frontier-start rvt--table) rvt--need-pos))
+                 (1+ (pagination-valid rvt--table))
                0)
              ;; The viewport is chased only when it is near the frontier:
              ;; further on, the starts are approximations (the footer says
              ;; so), and `rvt-refresh' makes them exact.
-             (if (<= rvt--vis-hi (+ rvt--valid -1 l))
+             (if (<= rvt--vis-hi (+ (pagination-valid rvt--table) -1 l))
                  (+ rvt--vis-hi 2 l)
                0))))))
 
 (defun rvt--more-work-p ()
   "Non-nil if background pagination has something to do."
   (let ((w (rvt--wanted)))
-    (and w (< rvt--valid w))))
+    (and w (< (pagination-valid rvt--table) w))))
 
 (defun rvt--schedule (secs)
   "Run `rvt--work' after SECS of idle time unless it is already scheduled."
@@ -1304,7 +1184,7 @@ rejoins the old pagination (see `rvt--tail-exact')."
   "Rebuild the host if the page count or pitch changed from OLD-N and OLD-K.
 Keeps the viewer's scroll position, and places the page frames."
   (let ((win (frame-root-window rvt--viewer)))
-    (if (and (= old-n (length rvt--starts)) (= old-k (rvt--k)))
+    (if (and (= old-n (pagination-count rvt--table)) (= old-k (rvt--k)))
         (progn (dolist (s rvt--pool) (aset s 2 nil)) ; re-set window-start
                (rvt--update win))
       (let ((px (rvt--scroll-px win)))
@@ -1319,28 +1199,29 @@ Idle-timer function.  Does nothing while input is pending; the next
 edit or scroll schedules it again."
   (setq rvt--timer nil)
   (when (and rvt--doc (buffer-live-p rvt--doc) (frame-live-p rvt--viewer)
-             rvt--pool rvt--starts)
+             rvt--pool rvt--table)
     (cond
      ((input-pending-p) (rvt--schedule 0.5))
      ((rvt--more-work-p)
       (condition-case err
-          (let ((old-n (length rvt--starts)) (old-k (rvt--k)))
+          (let ((old-n (pagination-count rvt--table)) (old-k (rvt--k)))
             (setq rvt--title (rvt--find-title))
             (rvt--advance)
-            (when (>= rvt--valid rvt--edit-target) (setq rvt--edit-target 0))
+            (when (>= (pagination-valid rvt--table) rvt--edit-target) (setq rvt--edit-target 0))
             (rvt--sync-pages old-n old-k)
             ;; The anchored page's index moves as pages become exact: keep
             ;; the view on it while the cursor waits for the exact ones.
-            (when (and rvt--anchor rvt--need-pos)
+            (when (and (pagination-anchor rvt--table) rvt--need-pos)
               (with-current-buffer rvt--doc (rvt--follow t)))
             (when (rvt--more-work-p) (rvt--schedule 0.05)))
         (error (message "rvt: background pagination failed: %S" err)))))
     ;; The view was waiting for exact pages up to a position: now it has
     ;; them, so show point there.
     (when (and rvt--need-pos
-               (or rvt--complete
-                   (> (aref rvt--starts (1- rvt--valid)) rvt--need-pos)))
-      (setq rvt--need-pos nil rvt--anchor nil)
+               (or (pagination-complete-p rvt--table)
+                   (> (pagination-frontier-start rvt--table) rvt--need-pos)))
+      (setq rvt--need-pos nil)
+      (pagination-set-anchor rvt--table nil)
       (condition-case err
           (with-current-buffer rvt--doc (rvt--follow t))
         (error (message "rvt: follow failed: %S" err))))
@@ -1358,14 +1239,14 @@ this (for a battery)."
 (defun rvt--settle ()
   "Idle-timer function: carry the pagination on to the end."
   (setq rvt--settle-timer nil)
-  (when (and rvt--doc (buffer-live-p rvt--doc) (not rvt--complete)
+  (when (and rvt--doc (buffer-live-p rvt--doc) (not (pagination-complete-p rvt--table))
              (not (input-pending-p)))
     (setq rvt--full-pass t)
     (rvt--schedule 0.05)))
 
 (defun rvt--arm-settle ()
   "Start the `rvt-settle-delay' timer if pagination is unfinished and idle."
-  (when (and rvt-settle-delay (not rvt--complete) (not rvt--full-pass)
+  (when (and rvt-settle-delay (not (pagination-complete-p rvt--table)) (not rvt--full-pass)
              (not (timerp rvt--settle-timer))
              (not (rvt--more-work-p)))
     (setq rvt--settle-timer
@@ -1377,7 +1258,7 @@ this (for a battery)."
   "Show PAGE in SLOT with its frame's outer top-left at (X, Y) in the viewer."
   (let* ((f (aref slot 0))
          (win (frame-root-window f))
-         (start (aref rvt--starts page)))
+         (start (pagination-start rvt--table page)))
     ;; Margins first: they size the frame, which can disturb the window start.
     (rvt--set-margins win slot page)
     (unless (and (eql (aref slot 1) page) (eql (aref slot 2) start))
@@ -1387,8 +1268,8 @@ this (for a battery)."
       ;; Point must stay in view or redisplay scrolls back, but in the
       ;; window the user is typing in it is the cursor: move it only if it
       ;; is outside the page (starts shift when pagination is refined).
-      (let ((end (if (< (1+ page) (length rvt--starts))
-                     (aref rvt--starts (1+ page))
+      (let ((end (if (< (1+ page) (pagination-count rvt--table))
+                     (pagination-start rvt--table (1+ page))
                    (rvt--doc-end)))
             (pt (window-point win)))
         (unless (and (>= pt start) (< pt end))
@@ -1453,7 +1334,7 @@ buffer's).  A page window gets point set to the document's point."
   (when (buffer-live-p rvt--doc)
     (with-current-buffer rvt--doc
       (let* ((pt (point))
-             (page (rvt--page-at pt))
+             (page (pagination-page-at rvt--table pt))
              (sel (selected-window)))
         (setq-local cursor-in-non-selected-windows
                     (cond ((null cursor-type) nil)
@@ -1475,23 +1356,21 @@ Page P's top is at host-window y = P·pitch − V0, where V0 is the content
 coordinate of the window top: the scroll offset less the header height."
   (let ((win (or win (and (frame-live-p rvt--viewer)
                           (frame-root-window rvt--viewer)))))
-    (when (and win rvt--starts rvt--pool (window-live-p win)
+    (when (and win rvt--table rvt--pool (window-live-p win)
                ;; A hidden viewer (nested layout, document not shown in the
                ;; current tab) needs no placement work.
                (frame-visible-p rvt--viewer))
       (pcase-let* ((`(,l ,top ,r ,b) (window-body-pixel-edges win))
-                   (pitch (rvt--pitch))
                    (v0 (- (rvt--scroll-px win) (rvt--hdr)))
-                   (lo (max 0 (1+ (floor (- v0 (rvt--max-h)) pitch))))
-                   (hi (min (1- (length rvt--starts))
-                            (floor (+ v0 (- b top) -1) pitch)))
+                   (lo (max 0 (1+ (rvt--page-at-y (- v0 (rvt--max-h))))))
+                   (hi (rvt--page-at-y (+ v0 (- b top) -1)))
                    (x (+ l (max 0 (/ (- r l rvt--width) 2))))
                    (shown nil))
         (setq rvt--vis-hi hi)
         ;; Release frames whose page is neither in view nor prefetched.
         (let* ((n (max 0 rvt-prefetch-pages))
                (plo (max 0 (- lo n)))
-               (phi (min (1- (length rvt--starts)) (+ hi n))))
+               (phi (min (1- (pagination-count rvt--table)) (+ hi n))))
           (dolist (s rvt--pool)
             (let ((p (aref s 1)))
               (when (and p (or (< p plo) (> p phi)))
@@ -1503,7 +1382,7 @@ coordinate of the window top: the scroll offset less the header height."
           (cl-flet ((slot-of (p) (cl-find p rvt--pool
                                           :key (lambda (s) (aref s 1))))
                     (place (s p)
-                      (when (rvt--place s p x (+ top (- (* p pitch) v0)))
+                      (when (rvt--place s p x (+ top (- (rvt--page-top p) v0)))
                         (setq shown t))))
             (cl-loop
              for p from lo to hi
@@ -1522,21 +1401,21 @@ coordinate of the window top: the scroll offset less the header height."
              for d from 1 to n
              do (dolist (p (list (- lo d) (+ hi d)))
                   (when (and (>= p plo) (<= p phi) (>= p 0)
-                             (< p (length rvt--starts)))
+                             (< p (pagination-count rvt--table)))
                     (let ((s (or (slot-of p) (slot-of nil))))
                       (when s (place s p))))))))
         ;; Small badges floating over the viewer: the title at the top
         ;; left, "Page X of N" (the page under the middle of the viewport)
         ;; at the bottom left.  Each is only as wide as its text.
         (when (and rvt--header rvt--footer)
-          (let* ((page (max 1 (min (length rvt--starts)
-                                   (1+ (floor (+ v0 (/ (- b top) 2)) pitch)))))
+          (let* ((page (max 1 (min (pagination-count rvt--table)
+                                   (1+ (rvt--page-at-y (+ v0 (/ (- b top) 2)))))))
                  (inset rvt-badge-inset-px)
                  (maxw (max 1 (- r l (* 2 inset))))
                  (title (buffer-name rvt--doc))
                  (num (format "Page %d of %s%d" page
-                              (if rvt--complete "" "~")
-                              (length rvt--starts))))
+                              (if (pagination-complete-p rvt--table) "" "~")
+                              (pagination-count rvt--table))))
             (when (rvt--chrome-place rvt--header
                                      (+ l inset) (+ top inset)
                                      (min maxw (rvt--text-width title))
@@ -1600,7 +1479,7 @@ coordinate of the window top: the scroll offset less the header height."
 
 (defun rvt--here-p ()
   "Non-nil if the current buffer is the paginated document."
-  (and rvt--doc (eq (current-buffer) rvt--doc) rvt--starts rvt--pool
+  (and rvt--doc (eq (current-buffer) rvt--doc) rvt--table rvt--pool
        (frame-live-p rvt--viewer)))
 
 (defun rvt--viewer-geometry ()
@@ -1619,17 +1498,17 @@ page × pitch."
 
 (defun rvt--row-px (page)
   "Estimated pixel height of a visual row on PAGE."
-  (let ((n (and rvt--line-counts (< page (length rvt--line-counts))
-                (aref rvt--line-counts page)))
-        (h (and rvt--heights (< page (length rvt--heights))
-                (aref rvt--heights page))))
+  (let ((n (and rvt--table (< page (pagination-count rvt--table))
+                (pagination-rows rvt--table page)))
+        (h (and rvt--table (< page (pagination-count rvt--table))
+                (pagination-height rvt--table page))))
     (if (and n h (> n 0)) (max 8 (round (/ (float h) n))) 24)))
 
 (defun rvt--cursor-geometry (pt)
   "Return (X Y ROWH) of document position PT, or nil if it is not shown.
 Y is relative to the top of the viewer's body.  PT must be on a page that
 is in a page window; nil also when it lies below that window's text."
-  (let* ((page (rvt--page-at pt))
+  (let* ((page (pagination-page-at rvt--table pt))
          (w (rvt--slot-window page))
          (pv (and w (pos-visible-in-window-p pt w t))))
     (when pv
@@ -1637,7 +1516,7 @@ is in a page window; nil also when it lies below that window's text."
       ;; header line included (checked); the window is one border pixel
       ;; inside its frame.
       (list (nth 0 pv)
-            (- (+ (* page (rvt--pitch)) (nth 1 (window-pixel-edges w))
+            (- (+ (rvt--page-top page) (nth 1 (window-pixel-edges w))
                   (nth 1 pv))
                (nth 2 (rvt--viewer-geometry)))
             (rvt--row-px page)))))
@@ -1647,14 +1526,13 @@ is in a page window; nil also when it lies below that window's text."
 Needs the page there to be in a page window (call `rvt--update' after
 scrolling).  A Y in a margin or in the gap between sheets gives the
 nearest row of the page."
-  (let* ((pitch (rvt--pitch))
-         (cy (+ y (nth 2 (rvt--viewer-geometry))))
-         (page (max 0 (min (1- (length rvt--starts)) (floor cy pitch))))
+  (let* ((cy (+ y (nth 2 (rvt--viewer-geometry))))
+         (page (max 0 (rvt--page-at-y cy)))
          (w (rvt--slot-window page))
-         (start (aref rvt--starts page)))
+         (start (pagination-start rvt--table page)))
     (or (and w
              (let* ((hdr (window-header-line-height w))
-                    (wy (- cy (* page pitch) (nth 1 (window-pixel-edges w))))
+                    (wy (- cy (rvt--page-top page) (nth 1 (window-pixel-edges w))))
                     (wy (max hdr (min wy (+ hdr (rvt--page-h page) -1))))
                     (posn (posn-at-x-y (max 0 x) wy w)))
                (and posn (integerp (posn-point posn)) (posn-point posn))))
@@ -1670,12 +1548,14 @@ nearest row of the page."
   "Make the page holding PT exact if that is cheap; else ask for it.
 EDITING non-nil (the text just changed) never paginates here: the
 background work does, after the idle delay."
-  (when (and (not rvt--complete)
-             (>= pt (aref rvt--starts (1- rvt--valid))))
+  (when (and (not (pagination-complete-p rvt--table))
+             (>= pt (pagination-frontier-start rvt--table)))
     (cond
      (editing nil)
-     ((<= (- (rvt--page-at pt) (1- rvt--valid)) rvt--follow-block-pages)
-      (let ((old-n (length rvt--starts)) (old-k (rvt--k))
+     ((<= (- (pagination-page-at rvt--table pt)
+             (1- (pagination-valid rvt--table)))
+          rvt--follow-block-pages)
+      (let ((old-n (pagination-count rvt--table)) (old-k (rvt--k))
             (inhibit-message t))
         (rvt--paginate-to pt)
         (rvt--sync-pages old-n old-k)))
@@ -1684,23 +1564,23 @@ background work does, after the idle delay."
 
 (defun rvt--anchor-here ()
   "Make an estimated page start a few rows above point; return non-nil if done.
-Not with an exact stale tail (`rvt--tail-exact'): an extra entry there
-would survive the rejoin of the old pagination as a bogus page."
-  (unless rvt--tail-exact
+Not with an exact stale tail (`pagination-tail-exact-p'): an extra entry
+there would survive the rejoin of the old pagination as a bogus page."
+  (unless (pagination-tail-exact-p rvt--table)
     (let* ((w (frame-root-window (aref (car rvt--pool) 0)))
            (row (save-excursion (vertical-motion -3 w) (point)))
-           (old-n (length rvt--starts)) (old-k (rvt--k)))
-      (when (> row (aref rvt--starts (1- rvt--valid)))
-        (setq rvt--anchor row)
-        (rvt--extend-estimates)
+           (old-n (pagination-count rvt--table)) (old-k (rvt--k)))
+      (when (> row (pagination-frontier-start rvt--table))
+        (pagination-set-anchor rvt--table row)
+        (pagination-extend-estimates rvt--table)
         (rvt--sync-pages old-n old-k)
         t))))
 
 (defun rvt--cursor-unseen ()
   "Point is not shown (its row is below the sheet): let pagination catch up.
 Return non-nil if the view was changed to show it meanwhile."
-  (when (and (not rvt--complete)
-             (>= (point) (aref rvt--starts (1- rvt--valid))))
+  (when (and (not (pagination-complete-p rvt--table))
+             (>= (point) (pagination-frontier-start rvt--table)))
     (setq rvt--need-pos (point))
     (rvt--schedule-soon 0.1)
     (rvt--anchor-here)))
@@ -1708,15 +1588,15 @@ Return non-nil if the view was changed to show it meanwhile."
 (defun rvt--reveal (pt)
   "Scroll the viewer the least amount that shows the cursor row at PT."
   (let* ((win (frame-root-window rvt--viewer))
-         (page (rvt--page-at pt)))
+         (page (pagination-page-at rvt--table pt)))
     (unless (rvt--slot-window page)
-      (rvt--set-scroll-px win (* page (rvt--pitch)))
+      (rvt--set-scroll-px win (rvt--page-top page))
       (rvt--update win))
     (let ((cg (or (rvt--cursor-geometry pt)
                   (and (rvt--cursor-unseen)
-                       (progn (setq page (rvt--page-at pt))
+                       (progn (setq page (pagination-page-at rvt--table pt))
                               (unless (rvt--slot-window page)
-                                (rvt--set-scroll-px win (* page (rvt--pitch)))
+                                (rvt--set-scroll-px win (rvt--page-top page))
                                 (rvt--update win))
                               (rvt--cursor-geometry pt))))))
       (when cg
@@ -1769,7 +1649,7 @@ the document point goes to the end (or signals if it is there)."
                 (t (goto-char (point-min))))
         (let* ((hv (nth 1 (rvt--viewer-geometry)))
                (m (min rvt-follow-margin-px (/ hv 4)))
-               (rh (if cg (nth 2 cg) (rvt--row-px (rvt--page-at pt))))
+               (rh (if cg (nth 2 cg) (rvt--row-px (pagination-page-at rvt--table pt))))
                (x (if cg (nth 0 cg) 0))
                (y0 (if cg (nth 1 cg) (/ hv 2)))
                (y (if keep-y y0 (- y0 moved)))
@@ -1783,14 +1663,14 @@ the document point goes to the end (or signals if it is there)."
   "Pixels of one screen: the viewer's body height less a few rows of context."
   (max 1 (- (nth 1 (rvt--viewer-geometry))
             (* next-screen-context-lines
-               (rvt--row-px (rvt--page-at (point)))))))
+               (rvt--row-px (pagination-page-at rvt--table (point)))))))
 
 (defun rvt-scroll-forward (&optional arg)
   "Scroll forward one screen (the viewer's height), or ARG rows."
   (interactive "^P")
   (if arg
       (rvt--scroll-view (* (prefix-numeric-value arg)
-                           (rvt--row-px (rvt--page-at (point))))
+                           (rvt--row-px (pagination-page-at rvt--table (point))))
                         nil)
     (rvt--scroll-view (rvt--screen-px) t)))
 
@@ -1799,7 +1679,7 @@ the document point goes to the end (or signals if it is there)."
   (interactive "^P")
   (if arg
       (rvt--scroll-view (- (* (prefix-numeric-value arg)
-                              (rvt--row-px (rvt--page-at (point)))))
+                              (rvt--row-px (pagination-page-at rvt--table (point)))))
                         nil)
     (rvt--scroll-view (- (rvt--screen-px)) t)))
 
@@ -1816,12 +1696,12 @@ the document point goes to the end (or signals if it is there)."
 (defun rvt-scroll-line-forward (&optional n)
   "Scroll forward N rows (default 1), keeping point unless it leaves."
   (interactive "p")
-  (rvt--scroll-view (* (or n 1) (rvt--row-px (rvt--page-at (point)))) nil))
+  (rvt--scroll-view (* (or n 1) (rvt--row-px (pagination-page-at rvt--table (point)))) nil))
 
 (defun rvt-scroll-line-backward (&optional n)
   "Scroll back N rows (default 1), keeping point unless it leaves."
   (interactive "p")
-  (rvt--scroll-view (- (* (or n 1) (rvt--row-px (rvt--page-at (point))))) nil))
+  (rvt--scroll-view (- (* (or n 1) (rvt--row-px (pagination-page-at rvt--table (point))))) nil))
 
 (defun rvt--recenter (where)
   "Scroll so that point's row is at WHERE: `top', `center' or `bottom'."
@@ -1852,13 +1732,16 @@ Paginates up to the page first if it is not exact yet, which can take a
 while; nothing to wait for once the background pass has finished."
   (interactive "nGo to page: ")
   (unless (rvt--here-p) (user-error "Not in the paginated document"))
-  (let ((n (max 1 n)) (old-n (length rvt--starts)) (old-k (rvt--k)))
-    (when (and (not rvt--complete) (< rvt--valid n))
+  (let ((n (max 1 n)) (old-n (pagination-count rvt--table)) (old-k (rvt--k)))
+    (when (and (not (pagination-complete-p rvt--table))
+               (< (pagination-valid rvt--table) n))
       (message "rvt: paginating to page %d..." n)
-      (while (and (not rvt--complete) (< rvt--valid n))
+      (while (and (not (pagination-complete-p rvt--table))
+                  (< (pagination-valid rvt--table) n))
         (rvt--advance))
       (rvt--sync-pages old-n old-k))
-    (goto-char (aref rvt--starts (1- (min n (length rvt--starts)))))))
+    (goto-char (pagination-start
+                rvt--table (1- (min n (pagination-count rvt--table)))))))
 
 (defun rvt--evil-goto (orig &optional count &rest args)
   "Around advice: `#G' and `#gg' go to page # in the paginated document."
@@ -1919,13 +1802,18 @@ Elsewhere this is `mouse-drag-region'."
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (format "pagination: valid=%d of %d complete=%S tail-exact=%S dirty-hi=%d edit-target=%d vis-hi=%d lookahead=%S\n"
-                        rvt--valid (length rvt--starts) rvt--complete
-                        rvt--tail-exact rvt--dirty-hi rvt--edit-target
+                        (pagination-valid rvt--table)
+                        (pagination-count rvt--table)
+                        (pagination-complete-p rvt--table)
+                        (pagination-tail-exact-p rvt--table)
+                        (plist-get (pagination-snapshot rvt--table) :dirty-hi)
+                        rvt--edit-target
                         rvt--vis-hi rvt-lookahead-pages)
                 (format "narrowing: on=%S calls=%d checks=%d diffs=%d\n"
                         rvt-narrow-measure rvt--narrow-calls
                         rvt--narrow-checks rvt--narrow-diffs)
-                (format "starts=%S\n" rvt--starts))
+                (format "starts=%S\n"
+                        (plist-get (pagination-snapshot rvt--table) :starts)))
         (when (frame-live-p rvt--viewer)
           (let ((w (frame-root-window rvt--viewer)))
             (insert (funcall fmt-frame "viewer" rvt--viewer)
@@ -1949,9 +1837,9 @@ Elsewhere this is `mouse-drag-region'."
               (insert
                (format "         limit=%S lines=%S line-sum=%S page-measure=%S margins-px top=%S bottom=%S\n"
                        rvt--page-px
-                       (and rvt--line-counts (aref rvt--line-counts (aref s 1)))
-                       (and rvt--line-sums (aref rvt--line-sums (aref s 1)))
-                       (and rvt--heights (aref rvt--heights (aref s 1)))
+                       (pagination-rows rvt--table (aref s 1))
+                       (pagination-row-sum rvt--table (aref s 1))
+                       (pagination-height rvt--table (aref s 1))
                        rvt--margin-top rvt--margin-bottom)
                (format "         sheet=%S frame-text=%dx%d window-total=%d body=%d header=%d mode=%d expected-body=%S margins=(L %S)\n"
                        (rvt--max-h)
@@ -2069,12 +1957,12 @@ with the placeholder selected, counting justified lines before and after.
 The page is the numeric prefix argument (1-based), else the lowest page
 shown in the pool.  Read-only apart from that forced pass 3."
   (interactive "P")
-  (unless (and rvt--doc (buffer-live-p rvt--doc) rvt--starts)
+  (unless (and rvt--doc (buffer-live-p rvt--doc) rvt--table)
     (user-error "rvt-mode is not running"))
   (let* ((out nil)
          (sel (selected-window))
          (page (cond (current-prefix-arg
-                      (max 0 (min (1- (length rvt--starts))
+                      (max 0 (min (1- (pagination-count rvt--table))
                                   (1- (prefix-numeric-value
                                        current-prefix-arg)))))
                      (t (or (apply #'min
@@ -2082,9 +1970,9 @@ shown in the pool.  Read-only apart from that forced pass 3."
                                                          rvt--pool))
                                        '(0)))
                             0))))
-         (beg (aref rvt--starts page))
-         (end (if (< (1+ page) (length rvt--starts))
-                  (aref rvt--starts (1+ page))
+         (beg (pagination-start rvt--table page))
+         (end (if (< (1+ page) (pagination-count rvt--table))
+                  (pagination-start rvt--table (1+ page))
                 (point-max)))
          (pages (mapcar (lambda (s) (and (frame-live-p (aref s 0))
                                          (frame-root-window (aref s 0))))
@@ -2116,7 +2004,7 @@ shown in the pool.  Read-only apart from that forced pass 3."
                (eq (window-buffer sel) rvt--doc) maxc selc (- maxc selc)))
         (say "page %d [%d,%d): fontified at start=%S, justified lines=%d of %d"
              (1+ page) beg end (get-text-property beg 'fontified)
-             (rvt--count-stamped beg end) (aref rvt--line-counts page))
+             (rvt--count-stamped beg end) (pagination-rows rvt--table page))
         ;; Do the placeholder and a page window break the same text at the
         ;; same places?  Stamps are made from the placeholder's breaks; the
         ;; page draws with its own.  Done BEFORE the forced pass 3 below,
@@ -2155,40 +2043,16 @@ shown in the pool.  Read-only apart from that forced pass 3."
       (goto-char (point-min)))
     (pop-to-buffer "*rvt-diagnose*")))
 
-(defun rvt--shift (pos beg len delta)
-  "Return POS moved for an edit that replaced LEN characters at BEG by new
-text DELTA longer.  A position inside the replaced text goes to BEG."
-  (cond ((>= pos (+ beg len)) (+ pos delta))
-        ((> pos beg) beg)
-        (t pos)))
-
 (defun rvt--after-change (beg end len)
   "Update the pagination after the document text BEG..END replaced LEN chars.
-Page starts after the edit move with the text, and the frontier moves
-back to the page the edit is in (or the page before it, when the edit is
-near its start).  The pages are fitted again in the background, once
-Emacs has been idle for `rvt-repaginate-delay' seconds."
-  (when (and rvt--starts rvt--pool (> rvt--valid 0))
-    (let* ((delta (- end beg len))
-           (v rvt--valid)
-           (n (length rvt--starts))
-           (p (rvt--page-at beg))
-           (back (if (and (> p 0)
-                          (< (- beg (aref rvt--starts p)) rvt--backflow-chars))
-                     (1- p)
-                   p))
-           (newv (min v (max 1 back)))
-           (l rvt-lookahead-pages))
-      (cl-loop for i from newv below n
-               do (aset rvt--starts i
-                        (rvt--shift (aref rvt--starts i) beg len delta)))
-      ;; A complete pagination leaves an exact tail to rejoin.
-      (when (and rvt--complete (< newv v))
-        (setq rvt--tail-exact t))
-      (setq rvt--valid newv
-            rvt--complete nil
-            rvt--dirty-hi (max end (rvt--shift rvt--dirty-hi beg len delta)))
-      (when (< p v)
+The page table moves the page starts after the edit with the text and the
+frontier back to the page the edit is in (`pagination-after-change').
+The pages are fitted again in the background, once Emacs has been idle
+for `rvt-repaginate-delay' seconds."
+  (when (and rvt--table rvt--pool)
+    (let ((p (pagination-after-change rvt--table beg end len))
+          (l rvt-lookahead-pages))
+      (when p
         (setq rvt--edit-target
               (max rvt--edit-target
                    (if (eq l t) most-positive-fixnum (+ p 2 l)))))))
@@ -2206,17 +2070,17 @@ for as long as the whole document takes (seconds for a long one)."
   (when (and rvt--doc (buffer-live-p rvt--doc) (frame-live-p rvt--viewer))
     (let* ((win (frame-root-window rvt--viewer))
            (px (rvt--scroll-px win))
-           (old (length rvt--starts))
+           (old (pagination-count rvt--table))
            (old-k (rvt--k))
            (t0 (float-time)))
       (setq rvt--title (rvt--find-title))
       (rvt--paginate-all)
-      (unless (and (= old (length rvt--starts)) (= old-k (rvt--k)))
+      (unless (and (= old (pagination-count rvt--table)) (= old-k (rvt--k)))
         (rvt--build-host))
       (dolist (s rvt--pool) (aset s 2 nil)) ; force window-start re-set
       (rvt--set-scroll-px win px)
       (rvt--update win)
-      (message "rvt: %d pages, exact, in %.1f s" (length rvt--starts)
+      (message "rvt: %d pages, exact, in %.1f s" (pagination-count rvt--table)
                (- (float-time) t0)))))
 
 ;;;###autoload
@@ -2309,12 +2173,14 @@ enabled), and the pages need word wrap, so that is put back.
           rvt--footer (rvt--make-chrome " *rvt-footer*")))
   (setq rvt--narrow-calls 0 rvt--narrow-checks 0 rvt--narrow-diffs 0
         rvt--vis-hi 0)
+  (setq rvt--table (pagination-make rvt--doc))
   (let ((t0 (float-time)))
     (rvt--paginate-initial)
     ;; The page holding point must be exact before it is shown.
     (rvt--paginate-to rvt--start-pos)
     (setq rvt--initial-secs (- (float-time) t0)))
-  (setq rvt--full-pass (and rvt-paginate-all-on-start (not rvt--complete)))
+  (setq rvt--full-pass (and rvt-paginate-all-on-start
+                            (not (pagination-complete-p rvt--table))))
   (rvt--build-host)
   (setq rvt--emulation-alist `((rvt-doc-mode . ,(rvt--make-doc-map))))
   (with-current-buffer rvt--doc
@@ -2335,10 +2201,14 @@ enabled), and the pages need word wrap, so that is put back.
   (add-hook 'window-configuration-change-hook #'rvt--on-window-change)
   (make-frame-visible rvt--viewer)
   (rvt--show-point rvt--start-pos)
-  (let ((fitted (cl-remove 0 (append rvt--line-counts nil))))
+  (let ((fitted (cl-remove 0 (plist-get (pagination-snapshot rvt--table)
+                                        :lines))))
     (message "rvt: %s%d pages (%d exact, %.1f s); sheet %d x %d px (margins %d top, %d bottom; text %d; zoom %.2f; rvt-page-height-px=%S); lines per page %d..%d; pitch %d px (%d host lines of %d px)"
-             (if rvt--complete "" "~") (length rvt--starts)
-             (if rvt--complete (length rvt--starts) (1- rvt--valid))
+             (if (pagination-complete-p rvt--table) "" "~")
+             (pagination-count rvt--table)
+             (if (pagination-complete-p rvt--table)
+                 (pagination-count rvt--table)
+               (1- (pagination-valid rvt--table)))
              rvt--initial-secs
              rvt--width (rvt--max-h)
              rvt--margin-top rvt--margin-bottom rvt--page-px (rvt--zoom)
@@ -2362,7 +2232,8 @@ enabled), and the pages need word wrap, so that is put back.
   (when (timerp rvt--timer) (cancel-timer rvt--timer))
   (setq rvt--timer nil)
   (when (timerp rvt--settle-timer) (cancel-timer rvt--settle-timer))
-  (setq rvt--settle-timer nil rvt--anchor nil)
+  (setq rvt--settle-timer nil)
+  (when rvt--table (pagination-set-anchor rvt--table nil))
   (when (buffer-live-p rvt--doc)
     (with-current-buffer rvt--doc
       (remove-hook 'after-change-functions #'rvt--after-change t)
@@ -2391,9 +2262,8 @@ enabled), and the pages need word wrap, so that is put back.
   (setq rvt--pool nil rvt--viewer nil rvt--host nil
         rvt--header nil rvt--footer nil
         rvt--placeholder nil rvt--viewer-geom nil rvt--margins nil
-        rvt--doc nil rvt--starts nil rvt--heights nil rvt--line-counts nil
-        rvt--line-sums nil rvt--valid 0 rvt--complete nil rvt--tail-exact nil
-        rvt--dirty-hi 0 rvt--edit-target 0 rvt--full-pass nil))
+        rvt--doc nil rvt--table nil
+        rvt--edit-target 0 rvt--full-pass nil))
 
 (provide 'recycler-test)
 ;;; recycler-test.el ends here

@@ -240,6 +240,8 @@ covers windows in other frames (unconfirmed).
     Olivetti's `olivetti-fringe` face (falling back to `fringe`, `default`),
     read at start.  Not yet live-checked; confirm it is the colour the owner
     meant, and decide whether it should follow theme changes while running.
+    **Owner (live): working for a while, looks good.**  Only the theme-change
+    question remains.
 12. **Focus gets lost (OBSERVED, not diagnosed):** in several situations
     point is "not in any visible spot" and motion/editing does nothing until
     a window is clicked; turning `rvt-mode` off is one of them.  Likely
@@ -250,6 +252,10 @@ covers windows in other frames (unconfirmed).
     placeholder and `select-frame-set-input-focus` its frame at the end of
     start and of stop; `no-accept-focus` on the viewer and page frames.
     Related to option C in item 2 (input stays in one real window).
+    **Status: not seen recently (owner, live).**  The entry dates from the
+    first prototype, before input was kept in the placeholder and re-selected
+    after a click.  Watch only; check that point responds after toggling
+    `rvt-mode` off.  Reopen if it recurs.
 13. **Typing freeze (OBSERVED once):** with Olivetti off, backspace froze
     Emacs until `C-g`.  Probable cause (inferred): pass 3 measured in the
     placeholder, which was full width, so stamps and wraps disagreed in
@@ -687,3 +693,533 @@ about one line at a time (before: a large paragraph replaced by a series of
 short lines).  *Inferred, not checked:* a page start being refined from an
 estimate to the exact value moves the page's first row by a row or so.  It
 should go away with exact row heights.
+
+## Pass 4 and measured row heights (DESIGN NOTE; harness-checked, nothing implemented)
+
+Context: the pass-4 design in `AGENTS.md` ("Pass 4 — height cache
+architecture") derives a line's height from text properties,
+`n_visual × max(spacer_px, char_height_px)`.  The owner rejects that as the
+height source: paragraphs can have variable row heights (long inline
+footnotes, rare but real).  Also wanted: start pass 4 on a 0 s idle timer
+instead of the documented 3 s.  Both are recorded here because `AGENTS.md`
+is not edited by the agent; its "Height source" and "Idle-timer ordering"
+sections need the owner's edit.
+
+### `window-lines-pixel-dimensions` (Emacs 30.2, `window.c:2148`)
+
+*Read from the source and measured in a harness (`emacs -Q`, pgtk), page
+windows of the recycler:*
+
+- Signature `(window-lines-pixel-dimensions &optional WINDOW FIRST LAST BODY
+  INVERSE LEFT)`.  Returns one `(ROW-WIDTH . BOTTOM-Y)` per row; Y is the
+  bottom edge, cumulative from the top of the window (from the top of the
+  text area with BODY non-nil), so a row's height is the difference of
+  consecutive Y values.  It returns nil in batch mode, and when the window's
+  glyph matrix is not current (`window_end_valid`, `window_outdated`,
+  `clip_changed`, `windows_or_buffers_changed`): after an edit, while busy,
+  or when the frame is not being redisplayed.  Callable after a completed
+  `(redisplay)` and from a 0 s idle timer.
+- **Strict `<` in the C loop** (`row->y + row->height < max_y`): a row that
+  ends exactly at the bottom of the text area is dropped.  Our pages are
+  fitted exactly, so the last row is always missing (44 rows for a 45-row
+  page).  Fill it in as body height minus the last Y, or take the page end
+  from `window-end`.
+- **Row start positions** (the result has none): `posn-at-x-y` at the middle
+  of each row, with the header-line height added to y.  The 44 rows of a page
+  agreed with a `vertical-motion` walk (no layout work).
+- **Page end:** `window-end` (no UPDATE) after the redisplay equalled the
+  exact next page start on 23 of 23 pages, both in a document with uniform
+  19 px rows and in one with variable rows (43, 34 and 19 px).  Row heights
+  include `line-prefix` spacers and display-property heights, so variable
+  heights come for free.
+- **Partial last row:** the path for a partly visible last row
+  (`pos-visible-in-window-p` returning more than two elements, then the page
+  ends at that row's start) is **not tested**: fitted pages never had one.
+  It matters for a measuring frame and for estimated pages.
+- **Cost:** about 40-56 ms per page for placing the page and a whole-frame
+  redisplay, read included (not isolated).  The narrowed fit: about 87 ms per
+  page on short paragraphs, about 500 ms on long ones.  Not measured: the
+  cost of the read during typing.
+- It measures what is displayed: justify stamps and prefixes are included,
+  natural widths cannot be had from it; visible rows only.
+
+### Frames must be visible
+
+*Measured:* a frame placed fully outside the viewer but visible (clipped by
+its parent) is still redisplayed and the function returns its rows; after
+`make-frame-invisible` it returns nil and `window-end` stays stale; after
+`make-frame-visible` it works again.  So a measuring frame is "visible but
+clipped away", like the prefetch frames; it cannot be a hidden frame.  When
+the viewer or main frame is not visible (document in another tab, minimized
+frame) it stops working, so the narrowed fitter stays as a fallback.
+Untested: `(window-end w t)` returned a value on an invisible frame (it
+computes a layout without a redisplay); not compared with the exact page
+ends, so it is not known to be a usable shortcut.  Any code that releases or
+resizes the probe frame (`rvt--update`, `rvt--on-window-change`) interferes;
+the harness had to detach those hooks.
+
+### Proposed uses (not started)
+
+1. **Row records for displayed pages.**  A 0 s idle callback after a
+   redisplay reads the rows of the pool windows (visible and prefetched
+   pages), stores `(start, height)` per row, and compares the page end with
+   the recorded next start.  A wrong (estimated) start then corrects itself
+   when the page is displayed; probably the cause of the remaining
+   one-line shifts.
+2. **A measuring frame for background pagination:** a visible-but-clipped
+   frame whose text area is `rvt--page-px` tall; per frontier page: place,
+   redisplay, read `window-end` (and the partial-row check), repeat from an
+   idle timer.  Could replace `rvt--fit-page`: no extra layout calls,
+   heights as drawn, redisplay's fontification and pass 3 are paid anyway.
+   Open: fixed geometry (today the pages absorb leftover pixels in the
+   mode-line, which varies per page; a measuring window needs a constant
+   text area and then the partial-row rule), typing-time cost of the 0 s
+   timer, and the two-fitter fallback above.
+3. Off-screen text that was never measured keeps an estimate; there is no
+   free source for it.
+
+The owner stopped here for now.
+
+## `pagination`: structure and build plan (DESIGN; owner-agreed direction, nothing implemented)
+
+Decisions (owner, this session):
+- Pass 4 (pagination) belongs with face-extra as a separate module,
+  `pagination.el`, independent of the dispatcher (it runs from an
+  idle-0 callback, not per span).  It is not a face property; it is a
+  consumer of properties and of measured rows.
+- **Scope of the first build: one page style per document.**  Columns
+  (areas) and mixed geometry (styles per section, `#+PAGE_STYLE:` and a
+  heading property) and widow/orphan/keep-with-next hints are "someday";
+  the structure below only has to leave room for them.
+- The recycler view is the page display.  The overlay page-break model
+  (`pagebreak-test.el`, `page-layout.el` on the `text-align` branch) is
+  abandoned; nothing needs to account for it.
+- Face-extra-pages registers its hints as ordinary synthetic properties
+  (`face-extra-define-property`, `:mode` its own minor mode, pass 1: they
+  only stamp a text property) and consumes the stamps in pass 4.  No new
+  machinery in the dispatcher.  Initial set (my reading of "break-before
+  makes sense on a level-1 heading"; confirm): `break-before`,
+  `break-after` (value `page`).  Later: `break-inside`, `keep-with-next`,
+  `orphans`, `widows`, `page` (style name).
+
+### Forced breaks: `^L`
+
+- Norm (*measured in Emacs 30.2*): `forward-page` stops just after the
+  `^L`, and `narrow-to-page` on `one ^L two ^L three` gives exactly
+  `two\n`.  The delimiter line is a separator belonging to neither page;
+  printers treat a form feed as "advance to the next sheet".  (An earlier
+  note here said "begins the next page, as Emacs does"; that was wrong.)
+- Rule adopted: **`^L` ends its page, like a newline ends a line.**  The next
+  page starts right after the `^L`, and after the newline that follows it if
+  the `^L` is alone on its line.  The delimiter line is hidden and costs no
+  row; it never shows at the top of the next page.
+- The paginator finds it by scanning the buffer with `page-delimiter`
+  (default `^\f`), never by reading properties.  Fontification only
+  decorates it (hide, or a faint rule in a non-paged view).  Reason
+  (*checked in batch*): Org gives a `^L` no face; it parses as its own
+  paragraph when blank lines surround it and merges into the previous
+  paragraph when adjacent; so recommend blank lines around it.
+
+### Break events
+
+Pagination reads an ordered list of break events from the text, scanned
+forward from the page start only as far as the page can reach (no
+document-wide index):
+
+| kind | position where the next page starts |
+|---|---|
+| `forced` (`^L`) | after the delimiter line |
+| `before` (hint `break-before`) | the start of the element carrying it |
+| `after` (hint `break-after`) | the end of the element |
+| later: `style` (`#+PAGE_STYLE:`), `column` | -- |
+
+A break source is a function `(fn BEG LIMIT)` returning the first event in
+[BEG, LIMIT) or nil, registered in `pagination-break-sources`; the
+`^L` source is generic, the hint source reads the stamped property, Org
+sources (keywords, heading properties) live in a backend section like
+`body-face`'s.  Hints depend on fontification; the `^L` source does not.
+Open: a stamped hint that appears later (region fontified after the page
+was fitted) must invalidate the page; not designed.
+
+### Page table (owned by the document buffer)
+
+Per page: `start`, `end` (= next start), `style` (a symbol, one constant
+default for now), `areas` (list of `(x width height)`, one area for now),
+row heights/count, `exact` flag.  Data lives in parallel vectors as in the
+recycler (`rvt--starts/heights/line-counts/line-sums`), plus a **prefix-sum
+vector of page tops** so that page position is a lookup, not `p × pitch`.
+Proposed API (prefix `pagination-`): `-count`, `-start p`, `-end p`,
+`-page-at pos`, `-top p`, `-style p`, `-areas p`, `-exact-p p`,
+`pagination-changed-hook` (argument: first changed page).  Edits
+shift the tail, move the frontier back, and rejoin as today
+(`rvt--after-change`); the estimates in the tail stay a temporary measure.
+The pagination state moves out of `rvt-` into the table; the recycler
+keeps the viewer, frames, prefetch, input, follow and chase logic.
+
+### Width and the layout window
+
+Today pass 3 measures in the placeholder window
+(`rvt--in-placeholder`, `rvt--match-placeholder`), whose text width is made
+equal to a page's.  With several widths one placeholder cannot do it.
+Seed (not designed): one hidden "layout window" per distinct text width;
+pass-3 entry points select the window for the style of the position being
+processed; typing selects the one for point's style; jit-lock chunks that
+straddle a style change are split at it (a style change falls on a block
+boundary, so it is clean).  Open (inferred, not tested): whether
+`get-buffer-window` with several windows on one buffer picks the selected
+one on every measurement path.  Hedge for now: pass-3 window selection goes
+through one function, `pagination-layout-window POS`, returning the
+placeholder.
+
+### Hedges in the first build (cheap now, expensive to retrofit)
+
+1. Page records carry a style and an areas list, constants for now.
+2. Page position by prefix sums (`-top`), not `p × pitch`.
+3. Pass-3 window choice through `layout-window POS`.
+4. Break events behind the source registry; a single-area page.
+
+### Build order
+
+1. Page table and API in `pagination.el`; the recycler reads and
+   writes through it; uniform style, prefix-sum tops.  Behaviour unchanged.
+2. Idle-0 driver and row records for displayed pages: read the rows of the
+   pool windows after a redisplay (`window-lines-pixel-dimensions`,
+   `posn-at-x-y`, `window-end`; see the measured-row-heights note), verify
+   each page's end against the next start, correct it.  Expected to remove
+   the remaining one-line shifts.
+3. `^L` as a break event in the existing narrowed fitter (`page-delimiter`,
+   hidden delimiter line).
+4. Register `break-before` / `break-after`; the fitter honours them.
+5. Measuring frame as the fitter (visible but clipped away), narrowed
+   fitter kept as fallback (hidden viewer or frame).
+6. `layout-window POS` hook made real once a second width exists.
+
+Someday: page styles and variable pitch, columns (areas filled in sequence;
+a column is a window and column 2 starts at column 1's `window-end`),
+widows/orphans/keep-with-next, per-width layout windows.
+
+### Risks and unknowns (from the measured-rows note and this design)
+
+Partial-last-row path untested; typing-time cost of an idle-0 read not
+measured; the measuring window needs constant geometry (pages absorb
+leftover pixels in the mode-line today); hint invalidation; per-width
+measurement windows; the `AGENTS.md` pass-4 sections (height source, 3 s
+delay) and the `ARCHITECTURE.org` §2.6 stub need the owner's edit.
+
+## Implementation plan for `pagination` (PLAN; not approved yet, nothing implemented)
+
+Based on a read of `recycler-test.el` (2,399 lines): the pagination state is
+`rvt--starts` (64 uses), `rvt--valid` (29), `rvt--complete` (24),
+`rvt--tail-exact`, `rvt--dirty-hi`, `rvt--heights`, `rvt--line-counts`,
+`rvt--line-sums`, and the pitch arithmetic (`rvt--pitch` 9 uses,
+`rvt--k` 11).  Scheduling and view state (`rvt--edit-target`, `rvt--anchor`,
+`rvt--need-pos`, `rvt--full-pass`, `rvt--vis-hi`) stays in the recycler.
+There are no tests for the recycler; the equivalence checks so far were
+throw-away harness runs in `/tmp`.
+
+### Step 1: page table (behaviour-preserving)
+
+**Goal:** pagination state and its pure operations move to
+`pagination.el` behind an API; the recycler uses only the API; no
+visible change.  **Non-goals:** measuring, fitting, timers, break events,
+hints (later steps).  The fit (`rvt--fit-page`, `rvt--advance`) stays in the
+recycler, writing through the table, so the measurement code is not
+entangled until step 5.
+
+**Data:** a `cl-defstruct` table (parallel vectors, as today): `starts`,
+`heights`, `rows` (line counts), `row-sums`, `valid`, `complete`,
+`tail-exact`, `dirty-hi`, `buffer`; plus `tops` (prefix sums, rebuilt when
+the count changes), `pitch` (uniform now) and constant `style`/`areas`
+slots.  The recycler holds it in `rvt--table` (global, like `rvt--doc`); it is
+also stored buffer-locally in the document (`pagination--table`) so
+other consumers can find it.
+
+**API (prefix `pagination-`):**
+reads `-count`, `-start`, `-end`, `-page-at POS`, `-top P`,
+`-page-at-top Y` (binary search on tops), `-height`, `-rows`, `-valid`,
+`-complete-p`, `-exact-p P`, `-style`, `-areas`; writes `-reset`,
+`-install` (today's `rvt--install`, moved verbatim), `-extend-estimates`
+(today's, taking the anchor as an argument; snapping to a logical line start
+through the table's buffer), `-shift` (today's `rvt--shift` loop and the
+`valid`/`complete`/`tail-exact`/`dirty-hi` updates of `rvt--after-change`,
+returning the edit's page so the recycler can set `rvt--edit-target`),
+`-finish` and `-rejoin` (the two "complete" branches of `rvt--advance`);
+hook `pagination-changed-hook` (argument: first changed page).
+
+**Sub-steps and checkpoints:**
+1. *Golden data, before touching anything.*  With the existing harness
+   (short doc and `RVT_LONG`), write to `/tmp` the starts, heights, rows and
+   row-sums after full pagination, and after the edit scripts used before
+   (3-character insert, insert at a page start, deletes, 600-character
+   insert, new paragraph, with lookahead 0, 5 and t), plus samples of
+   `rvt--page-at`.  Checkpoint: the file exists and is reproducible (two
+   runs identical).
+2. *Module and unit tests.*  `pagination.el` and
+   `test/test-pagination.el` (ERT, batch, no frames: the table needs
+   only a buffer); add the suite to `test/run-tests.sh`.  Tests: install and
+   rejoin index arithmetic, shift (edit before, inside, after a start),
+   `-page-at` at the boundaries, `-top`/`-page-at-top` inverse, estimates
+   snapped to line starts, backflow.  Checkpoint: suite green; byte-compile
+   clean.
+3. *Migrate the reads* mechanically (`(aref rvt--starts i)`,
+   `(length rvt--starts)`, `rvt--page-at`, vector reads of heights and
+   counts), file region by region, compiling after each region.
+   Checkpoint: clean compile; harness smoke run (the follow-point script)
+   passes.
+4. *Migrate the writes* (`rvt--reset-pagination`, `rvt--install`,
+   `rvt--extend-estimates`, `rvt--advance`'s completion branches,
+   `rvt--shift`, `rvt--after-change`) to the table operations, deleting the
+   old copies.  Checkpoint: golden data identical.
+5. *Tops.*  Replace `(* page (rvt--pitch))` and the floor division in
+   `rvt--update` (lo/hi, footer page number) with `-top`/`-page-at-top`.
+   The host is still built with `k` lines per page (variable pitch needs a
+   per-page host build, "someday").  Checkpoint: golden data identical,
+   harness scroll test identical (the prefetch metric, the placement lists).
+6. *Notes* (`AGENTS-recycler.md`); commit only when asked.
+
+**Acceptance:** the golden data are byte-identical; ERT green; harness
+scenarios (start at point, goto page, follow, typing, prefetch) behave as
+before; no new byte-compile warnings; no `rvt--starts` etc. left in
+`recycler-test.el`.  **Risk:** `rvt--install`'s index arithmetic and the
+`rvt--after-change` tail logic are subtle; they are moved verbatim and
+covered by the golden edit scripts.  **Size:** about 300 lines of module,
+150 of tests, 64+ edit sites.
+
+### Step 2: idle-0 driver and row records (new behaviour)
+
+A zero-delay idle callback, scheduled when pages are placed or a pool
+window redisplays, reads each displayed page window
+(`window-lines-pixel-dimensions` with BODY, add the dropped last row;
+`posn-at-x-y` with the header height for row starts; `window-end`, or the
+start of a partly visible last row, for the page end).  Policy: a page whose
+start is exact and whose measured end is the next start extends nothing; if
+the end differs it corrects the next start and moves the frontier back
+(`valid`); the frontier page itself, once displayed, becomes exact and
+advances `valid` (displayed pages push the frontier).  Counters for
+corrections and nil reads.  **Acceptance:** after scrolling through a
+document, no page shows a start that later changes; the harness reports 0
+corrections on an exact document; with a deliberately wrong start it
+corrects it in one idle cycle.  **Needs first:** the partial-last-row test,
+a measurement of the read's cost during typing.
+
+### Step 3: `^L` as a break event (narrowed fitter)
+
+`pagination-break-sources` and a `^L` source scanning with
+`page-delimiter`; `rvt--fit-page` re-fits with the event position as the
+limit when an event lies in the fitted page; the delimiter line is hidden
+(font-lock decoration with `invisible`) so it costs no row.  **Acceptance:**
+a test document with `^L` lines (alone on a line, after a paragraph without a
+blank line, at the very start, doubled) paginates with the break right after
+the delimiter line, never an empty page, and agrees with step 2's reading.
+Edits that insert or delete a `^L` repaginate from that page.
+
+### Step 4: `break-before` / `break-after`
+
+Register both with `face-extra-define-property` (`:pass 1`, `:mode
+pagination-mode`, `:apply` stamps `pagination--break`,
+`:clear` removes it); a break source reads the stamps; the configuration
+(level-1 headings `break-before page`) lives in the style plist, not the
+module.  A break before the first row of a page is a no-op.  A stamp that
+appears after a page was fitted invalidates from that page
+(`pagination-invalidate`).  **Acceptance:** each level-1 heading
+starts a page; the first heading of the document, and one that already falls
+at a page start, add no empty page.
+
+### Step 5: measuring frame as the fitter
+
+A visible, clipped-away frame with constant geometry (header = top margin,
+no mode-line, text area = page-px) that fits the frontier page by
+place, redisplay, read, from an idle timer; the narrowed fitter stays as
+the fallback when the viewer or frame is not visible.  **Acceptance:**
+starts, heights and rows equal the narrowed fitter's (golden data) on the
+short and long documents; time per page measured against the 87 ms and
+500 ms figures; typing latency not worse (profile).  **Needs first:** the
+partial-row rule and the typing-cost measurement from step 2.
+
+### Step 6: layout-window hook
+
+`pagination-layout-window POS` returns the placeholder; pass-3
+entry points call through it.  Real only when a second width exists.
+
+### Decisions wanted before step 1
+
+1. Module name and prefix: `pagination.el`, `pagination-`.
+2. Table lives in `rvt--table` plus a buffer-local copy; step 1 moves data
+   and pure operations only, the fit stays in the recycler.
+3. Golden-data equivalence plus ERT on the table as the verification
+   (the golden harness stays in `/tmp`, not in the repo).
+4. `AGENTS.md` (file table, pass-4 sections) and `ARCHITECTURE.org` §2.6:
+   your edits, after step 1.
+
+## Pass 4 as an observation pass: triggers, rate limits, healing (DESIGN; supersedes "Step 2" of the plan above; nothing implemented)
+
+Direction (owner): pass 4 is generalised from "pagination" to **observation of
+the realised layout**.  It reads the display engine's rows once per window
+(`window-lines-pixel-dimensions`, positions on demand, see the measured-rows
+note) and hands them to registered **observers**.  Pagination
+(`pagination`) is one observer; verifiers owned by `text-align`
+(justified rows flush right, no unexpected extra row, overflow),
+`variable-spacing` (a row shorter than its expected spacer means a missing
+stamp; taller is legitimate) and the line records (row count) are others.
+The core (reader, scheduler, registry) lives in `face-extra.el`; an optional
+`:verify (fn ROWS WINDOW)` slot on `face-extra-define-property` registers a
+verifier gated by the owning `:mode`, sugar over a plain
+`face-extra-define-observer` that pagination uses.  Verifiers start
+read-only (log and count).
+
+### Triggers (what makes an observer run)
+
+1. **Wrap events (eager, certain that something moved).**
+   `face-extra--post-command` knows `wrap` (`overflow`, `underflow`,
+   `backflow`, or nil) for each typing command, from the prediction or from
+   `face-extra--update-natural` (read, `face-extra.el` ~2757).  A new generic
+   hook there (`face-extra-post-change-functions`, args `CTX WRAP`, run for
+   every typing command including WRAP nil, so observers can count events)
+   marks the edited page dirty for the pagination observer.  A wrap event
+   is a reason to READ, not a row count: a mid-paragraph overflow often
+   only pushes words down and the paragraph's last row absorbs it, while
+   one on a paragraph's last row adds a row; only a read says whether the
+   page end moved.
+2. **Buffer changes the typing path does not predict** (multi-character
+   edits, newlines, yank, undo): `after-change` marks the page dirty, as
+   `rvt--after-change` does now.
+3. **Layout changes:** resize, scale, font, fold
+   (`face-extra-invalidate-cache-functions` and the window hooks): mark all
+   displayed pages dirty.
+4. **Placement:** a page newly shown with an estimated start, or the
+   frontier page being displayed (a displayed page with an exact start makes
+   the next start exact, advancing `valid`).
+5. **Safety net by count:** every N-th typing event or observation
+   opportunity, whether or not a wrap event occurred.  Reason (*inferred*):
+   no wrap event does not prove the page end did not move; completing
+   markup (`*bold*`) changes widths of a whole run and a face or a display
+   property can change a row height, neither seen by the width-based
+   prediction.  N is a defcustom per observer
+   (`face-extra-observe-interval`); the read itself is cheap enough for the
+   pagination observer (a few windows), verifiers use larger N.
+
+### Cascade
+
+A page whose measured end differs from the next recorded start corrects it
+and pulls the frontier back (`valid`).  That page's window then redisplays
+with a new start; the next idle-0 read checks it in turn: one page per
+cycle, lazily, only for displayed pages.  Pages that are not displayed are
+fixed when they are (or by the measuring frame, step 5).
+
+### Timing and rate limits
+
+- Pagination reads run from an idle-0 callback after the redisplay, only
+  when the dirty set or a trigger above says so; at most one read per
+  redisplay.
+- Verifiers run later (about 0.1 s idle) and only every N-th opportunity, so
+  they add nothing to typing latency; a nil read (stale matrix) is skipped,
+  never counted as a mismatch.
+- Healing is infrequent: a verifier acts only after a mismatch is seen on two
+  consecutive reads and at most once per M seconds, to avoid a
+  restamp-redisplay-read loop.  The first version only logs.
+
+### Effect on the plan
+
+Step 1 (page table) is unchanged.  Step 2 becomes: (2a) the observation core
+in `face-extra.el` (row reader, scheduler, observer registry, the
+post-change hook, a "dump rows" command, counters), (2b) pagination as the
+first observer with the triggers above.  Verifiers follow one at a time, each
+after a calibration run on known-good text: justify overflow first (rows
+read from the page windows also check `rvt-placeholder-slack-px`, since pass
+3 measures in the placeholder but the pages display in slightly wider
+windows), then spacing, then row counts, then flush-right (tolerance must be
+measured: a wrapped row keeps its trailing break space inside the zone).
+Costs not yet measured: the read per redisplay, positions per row.
+
+### Naming and layering (owner decisions, this session)
+
+- The module is **`pagination.el`**, prefix `pagination-` (internal
+  `pagination--`), minor mode `pagination-mode`.  This follows the repo
+  convention (`body-face.el` / `body-face-mode`, `variable-spacing.el` /
+  `variable-spacing-mode`).  Earlier sections of this file that said
+  `face-extra-pages` were renamed mechanically.  The name was checked only
+  locally (no `pagination` library or symbol in this Emacs or the straight
+  build); check MELPA before publishing.
+- Dependency: **`face-extra` only** (the observation core, the property
+  registry).  Not `body-face`, `variable-spacing`, `horizontal-layout` or
+  `text-align`; it must work with none of them loaded.  The observation core
+  itself stays in `face-extra.el` under the `face-extra-observe-` prefix.
+- The viewer (today `recycler-test.el`, prefix `rvt-`) is a separate
+  consumer of the page table, not part of `pagination`; its final name is
+  open.  Independence of `pagination` from any viewer arrives with step 5,
+  when it owns its measuring frame; until then the fitter still lives in the
+  recycler.
+- Hint property names (owner decision): prefixed, `pagination-break-before`
+  and `pagination-break-after` (and later `pagination-break-inside`,
+  `pagination-keep-with-next`, ...), following the repo convention.
+- The viewer keeps the name **recycler view** (the pattern it is modelled
+  on): eventually `recycler-view.el`, `recycler-view-mode`, prefix
+  `recycler-view-`.  The prototype `recycler-test.el` keeps its `rvt-`
+  prefix until it is promoted (TODO 10); step 1 does not rename it.
+
+## Step 1 of the `pagination` plan: the page table (DONE; batch- and harness-verified, not run live in the owner's session)
+
+What moved.  The page-table state and its arithmetic left
+`recycler-test.el` for the new `pagination.el` (prefix `pagination-`;
+requires only `cl-lib`).  The recycler holds one table, `rvt--table`,
+created in `rvt--start` (`(pagination-make rvt--doc)`) and dropped in
+`rvt--stop`.  The nine old variables (`rvt--starts`, `-heights`,
+`-line-counts`, `-line-sums`, `-valid`, `-complete`, `-tail-exact`,
+`-dirty-hi`, `-anchor`) and the functions `rvt--page-at`, `rvt--install`,
+`rvt--extend-estimates`, `rvt--shift` are gone; `rvt--advance` now only
+fits the frontier page (`rvt--fit-page`, still in the recycler) and hands
+the result to `pagination-record-fit`, which holds the whole post-fit
+branch tree (last page / rejoin the old tail / keep the tail / fresh
+estimates).  `rvt--after-change` calls `pagination-after-change` and sets
+`rvt--edit-target` from the page it returns.  Scheduling and view state
+(`rvt--edit-target`, `rvt--need-pos`, `rvt--full-pass`, `rvt--vis-hi`)
+stay in the recycler, which also clears `rvt--full-pass` and
+`rvt--edit-target` when the table reports complete.
+
+API (all read from the code; see the file commentary):
+- read: `-count -start -end -height -rows -row-sum -valid
+  -frontier-start -complete-p -tail-exact-p -exact-p -anchor -style
+  -areas -page-at`; `-style`/`-areas` are constants until page styles
+  exist.
+- tops: `-set-pitch -top -page-at-top` (`-page-at-top` gives -1 above the
+  first page).  The recycler calls `rvt--page-top` / `rvt--page-at-y`,
+  which set the pitch first, so the pitch follows scale changes.  The
+  host is still built with k lines per page; only the arithmetic moved,
+  and with it the only place that assumes equal pages is one function
+  (`pagination--tops`), ready for real row heights.
+- change: `-reset -extend-estimates -record-fit -after-change
+  -set-anchor`, `pagination-changed-hook` (table, first changed page).
+- tests/debugging: `-snapshot` / `-restore`.
+The anchor is a table slot (cleared by reset and when
+`-extend-estimates` finds it behind the frontier or past the end).
+
+Verification:
+- `test/test-pagination.el`, 34 ERT tests, buffer-only; registered in
+  `test/run-tests.sh`.  They pin the arithmetic as it was, including
+  that an edit in page `p` leaves `p` exact starts (`p-1` within 600
+  characters of the page start, never fewer than 1), so the frontier is
+  page `p-1` (or `p-2`) and one page before the edited one is refitted
+  as well; that is the old behaviour, kept on purpose.
+- Golden data (throw-away harness in `/tmp`, not in the repo): the table
+  after the initial pagination, with an anchor, to 60 %, full, then 10
+  edit scenarios x lookahead {0, 5, t} each as after-edit and after-work
+  with the number of background steps, and `page-at` samples at every
+  start +-1.  Short document: byte-identical before and after the
+  migration (and identical across two runs before it).  Long document
+  (60 headings x 14-sentence paragraphs, ~23 pages, `insert600-p5` also
+  with t): byte-identical after the table migration (steps 3 and 4).
+  Step 5 (tops) was checked with the short golden (identical) and a
+  placement capture (scroll every 137 px past the end, `show-point` and
+  `reveal` to six positions: slot pages and y, footer text, `vis-hi`,
+  cursor geometry, `pos-at-screen-y`): identical to before, 199 lines.
+  The long golden was not rerun after step 5 (it does not touch tops).
+- Difference found while converting, accepted: `rvt--vis-hi` (and so the
+  prefetch range) is now -1 instead of a lower negative number when the
+  viewer window is shorter than the space above the first page; no effect
+  seen.
+
+Not done in step 1 (as planned): the table is not stored buffer-locally
+in the document (nothing else reads it yet); no fitting, no measuring
+frame, no break events, no observation (steps 2-5).  The pass-4 sections
+of `AGENTS.md`, its file table and `ARCHITECTURE.org` §2.6 still describe
+the old plan; they are the owner's to edit.
