@@ -523,3 +523,167 @@ buffer allows it, but a window type of `box` does not show one when the
 buffer value is nil (so the buffer value must be set).  Not checked live:
 evil state changes (bar in insert state) following `cursor-type`; it is
 copied on every update, so it should.
+
+## Following point and keyboard movement (implemented; harness-checked, not run live)
+
+The sketch above is now code (section "Following point, and keyboard
+movement across pages" in `recycler-test.el`).  What there is:
+
+- `rvt--follow` (buffer-local `post-command-hook`): if point or the text
+  changed since the last call (so a wheel scroll is not undone), make the
+  page holding point exact when that is cheap (at most
+  `rvt--follow-block-pages` estimated pages past the exact ones, blocking),
+  else ask the background work for it (`rvt--need-pos`; the work follows
+  point again when it gets there, and the page shown meanwhile is the
+  estimated one); while editing it never paginates (the idle work does).
+  Then `rvt--reveal`: if the page is not in a page window, scroll to its
+  top; then scroll the least amount that puts the cursor row between
+  `rvt-follow-margin-px` (56) of the viewer's edges.  Cursor y comes from
+  `pos-visible-in-window-p` on the page window (checked: Y counts from the
+  window top, header line included; the window is 1 px inside its frame;
+  a freshly placed page answers without a redisplay).
+- Screen scrolling (remapped in `rvt--make-doc-map`): `scroll-up/down-command`
+  (PgDn/PgUp, `C-v`/`M-v`), evil `C-f`/`C-b` by a screen = viewer height less
+  `next-screen-context-lines` rows; `C-d`/`C-u` half of that; `C-e`/`C-y` by
+  rows; `zt zz zb` and `recenter-top-bottom`.  Point moves to the row at the
+  same screen height (`posn-at-x-y` on the page window, same coordinates as
+  `pos-visible-in-window-p`); at the ends it goes to the end and then
+  signals.  The row must fit between the margins or the follow scrolls
+  again (found in the harness).
+- `rvt-goto-page` and advice on `evil-goto-line`/`evil-goto-first-line`:
+  with a count, go to the start of that page (clamped), paginating up to it
+  first (blocking, with a message).  Without a count the originals run.
+  `M-g g` is untouched.
+- Mouse: `down-mouse-1` in a page window sets point there and moves the
+  keyboard back to the placeholder (a selected page window would scroll
+  itself); the up event is swallowed.  Drag selection in page windows is
+  lost; elsewhere it is `mouse-drag-region`.  Focus handling on pgtk is
+  `select-frame-set-input-focus`; not checked live.
+- Harness (23 pages, partial pagination to start): `C-n` across a page
+  boundary, `C-u 10 C-n` x 12, PgDn/PgUp/`C-v`/`M-v` (about one screen less
+  the context, 873 and 812 px for 911/850 px viewers), `C-l`, goto page 15,
+  999 (clamped to 23) and 2, a jump to the end with a partial pagination
+  (15 background steps, then the cursor row moves from the estimated
+  position to the exact one), typing, a synthetic click, and a stub
+  `evil-goto-line`: no errors and the cursor row always inside the viewer.
+- Not done: `H M L`, `gj`-style commands were not tried, drag selection,
+  operators over a screen scroll, a page-number prompt UI, evil's own
+  `evil-scroll-*` counts.  Real evil/Doom behaviour is untested here (the
+  harness is `emacs -Q`): check that the remaps win over evil's maps and
+  that `#G` reaches the advice.
+
+### Anchored page, settle pass, per-tick follow (implemented; harness-checked, not run live)
+
+Added after the owner's first live test ("`G` or `#G` late in the buffer
+seem to miss while pagination hasn't finished; settled after a little
+run time").  *Inferred, not confirmed live*: the estimated page starts
+(measured 8-10% high on long documents) do not contain the cursor's row, so
+the cursor is not in any page window until the exact pages arrive
+(`rvt--need-pos` chases from the frontier, one page per tick: tens of
+seconds on 100 pages).
+
+- **Anchored page** (`rvt--anchor`, `rvt--anchor-here`).  When the cursor
+  row is not visible in its estimated page window (`rvt--cursor-unseen`),
+  an estimated start is inserted among the estimates at the row start three
+  rows above point (`vertical-motion -3` in the first pool window), the
+  estimates within avg/2 of it dropped (`rvt--extend-estimates`), and the
+  pages re-synced.  The cursor row is then visible at once; the real page
+  boundaries still arrive from the background.  It is cleared once the
+  frontier passes it.  Not used when `rvt--tail-exact` (an exact old tail
+  that is edited: a bogus entry would survive the rejoin test as a page).
+  Harness (long doc, 3 initial pages): after `G` and after a jump to the
+  middle the cursor row was visible immediately.
+- **Per-tick follow.**  While `rvt--anchor` and `rvt--need-pos` are set,
+  `rvt--work` follows point again each tick (the anchor's page index
+  moves by one now and then as the estimates are regenerated).  Wheel
+  scrolling (`rvt-scroll-by-px`) clears `rvt--need-pos`, so the work does
+  not drag the view back to point.
+- **Settle pass** (`rvt-settle-delay`, default 10.0 s idle, nil = never).
+  When pagination is incomplete and nothing more is wanted,
+  `rvt--arm-settle` arms an idle timer; it sets `rvt--full-pass` so the
+  whole document is paginated in the background, and typing cancels it
+  (`rvt--after-change`).  The default is a proposal, not agreed; on battery
+  set it to nil.  Observed in the harness once (full-pass became t after
+  idle).
+- **`#G`** blocks (`rvt-goto-page` paginates until `rvt--valid` reaches the
+  page), so a miss there would not come from estimates.  Unexplained; check
+  `(list rvt--valid (length rvt--starts))` when it happens.
+
+### Edits early in the buffer (the ripple)
+
+An edit that does not change a wrap is handled: the tail is shifted by the
+character delta and rejoined (`rvt--tail-exact`).  An edit that adds or
+removes a row shifts every later page start by a row; the exact repair is a
+refit from the edit to the end, which in the background happens only through
+`rvt-lookahead-pages` `t`, the settle pass, or the viewport chase.  Not
+started: (a) wrap-event prediction from face-extra (step 4: skip the one-page
+fit when no wrap changes); (b) an analytic one-row shift of the tail (needs
+the per-row height of the row that appeared or vanished).
+
+### Mouse drag selection (owner's observation, not worked on)
+
+Drag selection works, but the region is not highlighted in a page until the
+mouse is released, and a drag across pages fails.
+
+### Open observation: narrowed layout differing from plain
+
+Seen once on the long document (`rvt: narrowed layout differs at 6313:
+narrowed 1, plain 19`): a narrowed `window-text-pixel-size` returned height
+1.  The plain result wins on sampled calls, so that pagination was correct;
+an unsampled call could be wrong.  Not reproduced on the short document
+(`rvt-narrow-sample` 1, 4,205 calls, 0 diffs, with the pool windows' points
+at various places, so not window-point).  Cause unknown.
+
+### Prefetched pages (implemented; harness-checked, not run live)
+
+`rvt-prefetch-pages` (default 1) keeps that many pages on each side of the
+viewport in frames placed outside the viewer, and `rvt-pool-size` is now 5
+(was 3: the visible pages need at most `ceil(viewer height / pitch) + 1`,
+2 in the harness, so there was one spare frame and nothing used it).
+`rvt--update` releases only pages outside the prefetch range; visible pages
+get their own slot, else a free one, else the slot of the farthest
+prefetched page; prefetched pages, nearest first, get free slots only.
+
+- **Reason (the owner's report):** during a fast scroll a page seemed to
+  change content after it entered the screen.  Recycling a frame is
+  `set-window-start` followed by a redisplay, so the frame shows its
+  previous content until that redisplay (*measured*: right after
+  `rvt--place` the window's `window-end` is still the old page's; it is
+  right after the next `redisplay`).  Prefetch draws the page before it
+  scrolls in.
+- **Checked in the harness (pgtk, `emacs -Q`):** a page frame placed fully
+  outside the viewer (up to 600 px beyond its edge) is still redisplayed on
+  the next redisplay (`window-end` follows the new page) and stays visible.
+  Scroll test (viewer 833 px, pitch 1080, 23 pages; scrolled by 60 px x 90,
+  300 x 18, 900 x 6; a step counts if a viewport page's frame did not yet
+  hold its page right after the update): prefetch 0: 4/90, 5/18, 5/6 steps;
+  prefetch 1 and 2: 0 in all.  This measures frame state, not what was seen
+  on screen.
+- **Not checked:** that a clipped frame does not paint over anything outside
+  the viewer (page frames are children of the viewer, so they should be
+  clipped at its edge; a screenshot could not show it: `x-export-frames`
+  leaves child frames out); behaviour in the owner's session; cost of the
+  extra redisplayed frames while typing.  A scroll faster than one page per
+  redisplay still outruns the prefetch.
+- **Not addressed:** the second possible cause of the symptom, an estimated
+  page start being refined while scrolling (an on-screen page's
+  window-start is reset when the viewport chase makes starts exact).  If
+  the text still shifts with prefetch on, it is that.  An existing session
+  needs `rvt-mode` off and on after changing `rvt-pool-size`.
+
+### Deferred: performance (owner's decision: after the module is functionally stable)
+
+Not to be worked on yet.  Things to measure then: the cost of the extra
+redisplayed prefetch frames (`rvt-prefetch-pages`, `rvt-pool-size`) while
+typing and scrolling, the pagination cost (narrowing, background work, the
+settle pass), and the battery effect of the idle timers.  The pagination
+estimates are expected to be replaced by real row heights from the planned
+pass-4 height cache, so no effort goes into the temporary estimation code.
+
+### Observed after prefetch (owner, live)
+
+Feels better.  An occasional shift is still seen on a rendered page, now
+about one line at a time (before: a large paragraph replaced by a series of
+short lines).  *Inferred, not checked:* a page start being refined from an
+estimate to the exact value moves the page's first row by a row or so.  It
+should go away with exact row heights.
