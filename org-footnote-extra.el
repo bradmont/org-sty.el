@@ -341,7 +341,7 @@ following `]' in the buffer acts as the label/body separator."
           (add-face-text-property lbl-beg lbl-end 'org-footnote-extra-reference)
           (put-text-property lbl-beg lbl-end 'display '(raise 0.3))
           (put-text-property lbl-beg lbl-end org-footnote-extra--ref-prop t)
-          ;; Replace ] with a pixel-precise gap so body text always aligns
+          ;; Replace ] with a stretch gap so body text always aligns
           ;; with the left-margin column regardless of label width.
           ;; ] is char 93 (not ?\s) so justify's space-ring builder never
           ;; collects it — the gap is stable across justify passes.
@@ -352,17 +352,27 @@ following `]' in the buffer acts as the label/body separator."
           (put-text-property mbeg (1+ mbeg)
                              horizontal-layout-suppress-line-prefix t)
           (put-text-property mbeg (1+ mbeg) org-footnote-extra--ref-prop t)
-          (let* ((hang-chars (face-extra--resolve-property
-                              'org-footnote 'horizontal-layout-margin-left))
-                 (hang-px    (if (numberp hang-chars)
-                                 (* hang-chars (frame-char-width))
-                               0))
-                 (win        (selected-window))
-                 ;; pfx has display "" → 0px; lbl has face+raise → label_px.
-                 (label-px   (car (window-text-pixel-size win pfx-beg sfx-beg)))
-                 (gap-px     (max 1 (round (- hang-px label-px)))))
+          ;; The gap is `(space :align-to COL)', COL being the column the
+          ;; continuation lines start at: the left margin plus any hanging
+          ;; indent, in the same canonical character widths pass 2 puts in
+          ;; `wrap-prefix' as `(space :width COL)'.  Both resolve against
+          ;; the same column unit, so the first line's text lines up with
+          ;; the wrapped lines whatever the label's width, and nothing is
+          ;; measured.  (It used to be `(space :width (PX))' with PX =
+          ;; hang - label measured by `window-text-pixel-size' on
+          ;; `(selected-window)'.  That measured the wrong buffer whenever
+          ;; another window was selected, and was unstable while an
+          ;; `org-cite-appear' overlay changed the line's width.)
+          (let* ((left (face-extra--resolve-property
+                        'org-footnote 'horizontal-layout-margin-left))
+                 (hang (face-extra--resolve-property
+                        'org-footnote 'horizontal-layout-hanging-wrap))
+                 (col  (+ (if (numberp left) left 0)
+                          (if (numberp hang) hang 0))))
             (put-text-property sfx-beg sfx-end
-                               'display `(space :width (,gap-px)))
+                               'display (if (> col 0)
+                                            `(space :align-to ,col)
+                                          '(space :width 1)))
             (put-text-property sfx-beg sfx-end org-footnote-extra--ref-prop t)
             ;; Hide the space after ] so it doesn't participate in justify.
             (let ((sp-pos sfx-end))
@@ -378,7 +388,8 @@ following `]' in the buffer acts as the label/body separator."
   `((org-footnote-extra--fontify-definitions (0 (progn nil))))
   "Font-lock keyword rendering definition labels as superscripts.
 `[fn:' and the post-label space are hidden; `]' is replaced with a
-pixel-precise gap so body text aligns with the hanging-indent column.")
+`(space :align-to COL)' stretch so body text aligns with the
+hanging-indent column.")
 
 ;;;; ----------------------------------------------------------------
 ;;;; Definition body font-lock keyword

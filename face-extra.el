@@ -2922,6 +2922,16 @@ Called by `face-extra-mode-release' when the ref count reaches zero."
 `face-extra-reset-paragraph' deletes overlays wholly inside the
 paragraph that carry any of these.")
 
+(defvar face-extra-reset-paragraph-functions nil
+  "Abnormal hook run by `face-extra-reset-paragraph' once it has finished.
+Each function is called with two arguments, BEG and END, the bounds of
+the paragraph that was reset, with the buffer current.  Text properties
+in the region have been wiped and the region refontified; display
+overlays carrying `display', `invisible', `before-string' etc. wholly
+inside it have been deleted.  Packages that render with such overlays
+\(e.g. `org-cite-appear-mode') add a buffer-local function here to
+rebuild them.  Errors in a function are demoted to messages.")
+
 ;;;###autoload
 (defun face-extra-reset-paragraph ()
   "Wipe all text properties and display overlays from the paragraph at point.
@@ -2941,7 +2951,9 @@ This is a blunt recovery tool for leftover `display', `line-prefix',
      `face-extra-invalidate-cache-functions' (char-width cache,
      justify ring, line hashes).
   5. Refontifies the region with `font-lock-ensure' (passes 0–2 run via
-     the dispatch advice) and schedules a full pass-3 flush."
+     the dispatch advice) and schedules a full pass-3 flush.
+  6. Runs `face-extra-reset-paragraph-functions' with the region's
+     bounds so overlay-based renderers can rebuild their overlays."
   (interactive)
   (let* ((bounds (face-extra--paragraph-bounds (point) (point)))
          (beg (car bounds))
@@ -2978,6 +2990,9 @@ This is a blunt recovery tool for leftover `display', `line-prefix',
       (font-lock-ensure beg end)
       (when (gethash 3 face-extra--pass-order)
         (face-extra--schedule-pass3-flush buf beg end))
+      ;; 6. Let overlay-based renderers rebuild what step 3 deleted.
+      (with-demoted-errors "face-extra reset hook: %S"
+        (run-hook-with-args 'face-extra-reset-paragraph-functions beg end))
       (when (called-interactively-p 'interactive)
         (message "face-extra: reset paragraph %d–%d (%d overlay%s removed)"
                  beg end count (if (= count 1) "" "s")))
