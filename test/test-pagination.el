@@ -411,6 +411,218 @@ Binds `table' to a fresh page table of the buffer."
       (pagination-restore table snap)
       (should (equal (pagination-snapshot table) snap)))))
 
+;;; Applying observations
+
+(ert-deftest pg/observe-fit/estimated-page-is-skipped ()
+  (pg-test-with-doc 1000
+    (pg-test-set table '(1 101 201) :valid 2)
+    (should (eq (pagination-observe-fit table 2 5 301 100 90) 'skipped))
+    (should (equal (pg-test-starts table) '(1 101 201)))))
+
+(ert-deftest pg/observe-fit/frontier-is-fitted ()
+  (pg-test-with-doc 1000
+    (pg-test-set table '(1 101 201) :valid 2)
+    (should (eq (pagination-observe-fit table 1 7 190 120 120) 'fitted))
+    (should (= (pagination-valid table) 3))
+    (should (= (pagination-start table 2) 190))
+    (should (= (pagination-rows table 1) 7))
+    (should (= (pagination-height table 1) 120))))
+
+(ert-deftest pg/observe-fit/same-end-same-size-changes-nothing ()
+  (pg-test-with-doc 300
+    (pg-test-set table '(1 101 201) :complete t)
+    (let ((calls 0) (snap (pagination-snapshot table)))
+      (let ((pagination-changed-hook (list (lambda (&rest _) (cl-incf calls)))))
+        (should (eq (pagination-observe-fit table 0 5 101 100 90) 'same)))
+      (should (= calls 0))
+      (should (equal (pagination-snapshot table) snap)))))
+
+(ert-deftest pg/observe-fit/same-end-new-size-updates-metrics ()
+  (pg-test-with-doc 300
+    (pg-test-set table '(1 101 201) :complete t)
+    (let (pages)
+      (let ((pagination-changed-hook
+             (list (lambda (_tbl first) (push first pages)))))
+        (should (eq (pagination-observe-fit table 0 6 101 118 118) 'metrics)))
+      (should (equal pages '(0))))
+    (should (= (pagination-rows table 0) 6))
+    (should (= (pagination-height table 0) 118))
+    (should (= (pagination-row-sum table 0) 118))
+    (should (equal (pg-test-starts table) '(1 101 201)))
+    (should (pagination-complete-p table))))
+
+(ert-deftest pg/observe-fit/different-end-moves-the-next-start-and-keeps-the-tail ()
+  (pg-test-with-doc 1000
+    (pg-test-set table '(1 101 201 301) :complete t)
+    (should (eq (pagination-observe-fit table 1 7 190 120 120) 'corrected))
+    ;; Starts 0..2 are exact, page 2 is the frontier, the tail is kept.
+    (should (= (pagination-valid table) 3))
+    (should-not (pagination-complete-p table))
+    (should (pagination-tail-exact-p table))
+    (should (equal (pg-test-starts table) '(1 101 190 301)))
+    (should (= (pagination-count table) 4))
+    (should (= (pagination-rows table 1) 7))
+    (should (= (pagination-height table 1) 120))))
+
+(ert-deftest pg/observe-fit/estimated-tail-stays-estimated-after-a-correction ()
+  (pg-test-with-doc 1000
+    (pg-test-set table '(1 101 201 301) :valid 3)
+    (should (eq (pagination-observe-fit table 1 7 190 120 120) 'corrected))
+    (should (= (pagination-valid table) 3))
+    (should-not (pagination-tail-exact-p table))
+    (should (equal (pg-test-starts table) '(1 101 190 301)))))
+
+(ert-deftest pg/observe-fit/a-frontier-page-ending-on-an-old-start-completes-again ()
+  (pg-test-with-doc 1000
+    (pg-test-set table '(1 101 201 301) :complete t)
+    (pagination-observe-fit table 1 7 190 120 120)
+    ;; Page 2 starts at 190 and ends where the old page 3 started.
+    (should (eq (pagination-observe-fit table 2 6 301 110 110) 'fitted))
+    (should (pagination-complete-p table))
+    (should (equal (pg-test-starts table) '(1 101 190 301)))))
+
+(ert-deftest pg/observe-fit/end-past-the-following-start-drops-the-tail ()
+  (pg-test-with-doc 1000
+    (pg-test-set table '(1 101 201 301) :complete t)
+    (should (eq (pagination-observe-fit table 1 7 350 120 120) 'corrected))
+    (should (= (pagination-valid table) 3))
+    (should-not (pagination-tail-exact-p table))
+    (should (equal (cl-subseq (pg-test-starts table) 0 3) '(1 101 350)))
+    (should-not (memq 301 (pg-test-starts table)))))
+
+(ert-deftest pg/observe-fit/last-page-seen-to-end-stays-complete ()
+  (pg-test-with-doc 300
+    (pg-test-set table '(1 101 201) :complete t)
+    (should (eq (pagination-observe-fit table 2 4 301 80 80) 'fitted))
+    (should (pagination-complete-p table))
+    (should (= (pagination-count table) 3))
+    (should (= (pagination-height table 2) 80))))
+
+(ert-deftest pg/observe-fit/last-page-seen-again-unchanged-is-same ()
+  (pg-test-with-doc 300
+    (pg-test-set table '(1 101 201) :complete t)
+    (should (eq (pagination-observe-fit table 2 4 301 80 80) 'fitted))
+    (let ((calls 0) (snap (pagination-snapshot table)))
+      (let ((pagination-changed-hook (list (lambda (&rest _) (cl-incf calls)))))
+        (should (eq (pagination-observe-fit table 2 4 301 80 79) 'same)))
+      (should (= calls 0))
+      (should (equal (pagination-snapshot table) snap)))))
+
+(ert-deftest pg/observe-fit/row-sum-alone-is-not-a-difference ()
+  (pg-test-with-doc 300
+    (pg-test-set table '(1 101 201) :complete t)
+    (pagination-observe-fit table 0 5 101 100 100)
+    (should (eq (pagination-observe-fit table 0 5 101 100 90) 'same))))
+
+(ert-deftest pg/observe-fit/last-page-seen-ending-early-adds-a-page ()
+  (pg-test-with-doc 600
+    (pg-test-set table '(1 101 201) :complete t)
+    (should (eq (pagination-observe-fit table 2 4 250 80 80) 'fitted))
+    (should-not (pagination-complete-p table))
+    (should (= (pagination-start table 3) 250))
+    (should (= (pagination-valid table) 4))))
+
+;;; The mode and the observer
+
+(defmacro pg-test-with-mode (nchars &rest body)
+  "Run BODY in a document of NCHARS with `pagination-mode' on.
+No timer is left running; counters are zeroed."
+  (declare (indent 1))
+  `(let ((face-extra--observe-buffers nil)
+         (face-extra--observe-timer nil)
+         (face-extra--observe-stats (make-hash-table :test #'equal)))
+     (pagination-stats-reset)
+     (unwind-protect
+         (with-temp-buffer
+           (dotimes (i (/ ,nchars 10)) (insert (format "line %04d\n" i)))
+           (pagination-mode 1)
+           (let ((table (pagination-table)))
+             (ignore table)
+             ,@body))
+       (when (timerp face-extra--observe-timer)
+         (cancel-timer face-extra--observe-timer)))))
+
+(ert-deftest pg/mode/creates-table-and-hooks ()
+  (pg-test-with-mode 300
+    (should (pagination-table-p table))
+    (should (eq (pagination-buffer table) (current-buffer)))
+    (should (memq 'pagination face-extra--observe-attached))
+    (should (memq #'pagination--on-after-change after-change-functions))
+    (pagination-mode -1)
+    (should-not (pagination-table))
+    (should-not (memq 'pagination face-extra--observe-attached))
+    (should-not (memq #'pagination--on-after-change after-change-functions))))
+
+(ert-deftest pg/mode/change-requests-an-observation ()
+  (pg-test-with-mode 300
+    (should-not face-extra--observe-pending)
+    (insert "x")
+    (should (equal face-extra--observe-pending '(pagination)))
+    (should (timerp face-extra--observe-timer))))
+
+(ert-deftest pg/mode/wrap-event-requests-an-observation ()
+  (pg-test-with-mode 300
+    (run-hook-with-args 'face-extra-post-change-functions nil nil)
+    (should-not face-extra--observe-pending)
+    (run-hook-with-args 'face-extra-post-change-functions nil 'overflow)
+    (should (equal face-extra--observe-pending '(pagination)))))
+
+(ert-deftest pg/observer/applies-rows-of-the-displayed-page ()
+  (pg-test-with-mode 1000
+    (pg-test-set table '(1 101 201) :valid 2)
+    (let* ((w (selected-window)) results
+           (pagination-windows-function (lambda () (list (cons 1 w))))
+           (pagination-observed-hook
+            (list (lambda (_tbl page res) (push (cons page res) results))))
+           (face-extra-observe-read-function
+            (lambda (win)
+              (face-extra--make-rows :window win :start 101 :end 190
+                                     :bottoms [20 40 60] :exact-last t))))
+      (face-extra-observe-run-now 'pagination)
+      (should (equal results '((1 . fitted))))
+      (should (= (pagination-valid table) 3))
+      (should (= (pagination-start table 2) 190))
+      (should (= (pagination-rows table 1) 3))
+      (should (= (pagination-height table 1) 60))
+      (should (= (pagination-stat 'fitted) 1)))))
+
+(ert-deftest pg/observer/window-not-at-the-recorded-start-is-stale ()
+  (pg-test-with-mode 1000
+    (pg-test-set table '(1 101 201) :valid 2)
+    (let* ((w (selected-window))
+           (pagination-windows-function (lambda () (list (cons 1 w))))
+           (face-extra-observe-read-function
+            (lambda (win)
+              (face-extra--make-rows :window win :start 99 :end 190
+                                     :bottoms [20] :exact-last t))))
+      (face-extra-observe-run-now 'pagination)
+      (should (= (pagination-valid table) 2))
+      (should (= (pagination-stat 'stale) 1)))))
+
+(defvar pg-test--n 0 "Number of reads made by the cascade test's reader.")
+
+(ert-deftest pg/observer/cascades-in-page-order-over-matching-windows ()
+  ;; Page 1 is the frontier and its window matches; once fitted, page 2's
+  ;; recorded start is the one page 1 reported, so page 2 is read too.
+  (pg-test-with-mode 1000
+    (pg-test-set table '(1 101 201 301) :valid 2)
+    (let* ((w (selected-window))
+           (pagination-windows-function
+            (lambda () (list (cons 2 w) (cons 1 w))))
+           (face-extra-observe-read-function
+            (lambda (win)
+              (let ((s (window-start win)))
+                (ignore s)
+                (face-extra--make-rows
+                 :window win :start (if (eq (cl-incf pg-test--n) 1) 101 190)
+                 :end (if (eq pg-test--n 1) 190 280)
+                 :bottoms [20 40] :exact-last t)))))
+      (let ((pg-test--n 0))
+        (face-extra-observe-run-now 'pagination))
+      (should (= (pagination-valid table) 4))
+      (should (equal (cl-subseq (pg-test-starts table) 0 4) '(1 101 190 280)))
+      (should (= (pagination-stat 'fitted) 2)))))
+
 (provide 'test-pagination)
 
 ;;; test-pagination.el ends here

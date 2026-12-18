@@ -3,7 +3,7 @@
 ;; Author: Brad
 ;; Keywords: wp, text
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1"))
+;; Package-Requires: ((emacs "29.1") (cl-lib "0.5") (face-extra "0.1.0"))
 
 ;;; Commentary:
 
@@ -22,21 +22,34 @@
 ;; edit in a complete pagination, the old exact starts shifted with the
 ;; text (`tail-exact'), which an exact fit can rejoin.
 ;;
-;; What it does not do
-;; -------------------
-;; It does not measure.  A caller fits the frontier page and hands the
-;; result to `pagination-record-fit'.  Fitting, scheduling and display are
-;; the caller's business; this file has no timers, no windows and no
-;; global side effects at load time.
+;; How pages get measured
+;; ----------------------
+;; The table does not measure.  Two things feed it:
 ;;
-;; Planned (not here yet): break events (form feed, break hints), the
-;; observation of displayed rows, a measuring frame, page styles and
-;; areas.  `pagination-style' and `pagination-areas' exist so callers need
-;; not change when those arrive; they return constants for now.
+;; - A caller that fits the frontier page itself and hands the result to
+;;   `pagination-record-fit' (the recycler view's narrowed fitter).
+;; - OBSERVATION: `pagination-mode' registers an observer with face-extra
+;;   (Section 8c there).  After a redisplay it reads the rows of the page
+;;   windows the owner lists (`pagination-windows-function') and applies
+;;   them with `pagination-observe-fit': a displayed frontier page becomes
+;;   exact, a displayed exact page whose end differs from the next recorded
+;;   start corrects that start and moves the frontier back.  The corrected
+;;   page's neighbour redisplays and is read in turn: a cascade of one
+;;   page per cycle, over displayed pages only.
+;;
+;; Fitting off screen, scheduling of fits and display stay with the owner;
+;; this file has no windows of its own.  Its only timer is face-extra's
+;; idle-0 observation timer.
+;;
+;; Planned (not here yet): break events (form feed, break hints), a
+;; measuring frame, page styles and areas.  `pagination-style' and
+;; `pagination-areas' exist so callers need not change when those arrive;
+;; they return constants for now.
 
 ;;; Code:
 
 (require 'cl-lib)
+(require 'face-extra)
 
 (defconst pagination--backflow-chars 600
   "Characters before a page start within which an edit also redoes the page before.
@@ -298,6 +311,9 @@ fresh estimates."
          (n (length starts))
          (from (aref starts (1- v)))
          (pmax (pagination--doc-end table)))
+    ;; A table that was complete stops being so unless this fit makes it
+    ;; so again (an observation can refit its last page).
+    (setf (pagination--t-complete table) nil)
     (if (or (>= end pmax) (<= end from))
         ;; The last page.
         (progn (pagination--install table v lines h sum nil nil)
@@ -366,6 +382,206 @@ pages, else nil."
                                           beg len delta)))
         (run-hook-with-args 'pagination-changed-hook table newv)
         (and (< p v) p)))))
+
+;;;; Applying an observation
+
+(defvar pagination--stats (make-hash-table :test #'eq)
+  "Counters of observation results, by result symbol.")
+
+(defun pagination-stat (key)
+  "Return the number of observations with result KEY.
+KEY is `fitted', `corrected', `metrics', `same', `skipped' or `stale'."
+  (gethash key pagination--stats 0))
+
+(defun pagination-stats-reset ()
+  "Zero the observation counters."
+  (clrhash pagination--stats))
+
+(defun pagination--count (key)
+  "Add one to the counter KEY."
+  (puthash key (1+ (pagination-stat key)) pagination--stats))
+
+(defun pagination-observe-fit (table page lines end h sum)
+  "Apply what was seen of PAGE in TABLE; return what it meant.
+LINES, H and SUM are its row count, height and summed row heights, END
+the end of its last whole row.  The page must have been displayed from
+its recorded start.  Results:
+`skipped'   the start of PAGE is an estimate, nothing can be said;
+`fitted'    PAGE is the frontier: it is fitted now (`pagination-record-fit');
+`same'      PAGE ends where the next page starts, with the same size;
+`metrics'   it ends there but its row count or height differ: updated;
+`corrected' it ends elsewhere: the next start was wrong.  It is replaced
+            by END, which becomes the frontier; the starts after it are
+            kept as an old tail, so a later page ending at one of them
+            completes the table again.  Only when END is not between
+            the neighbouring starts are they dropped for fresh estimates."
+  (let ((v (pagination--t-valid table)))
+    (cond
+     ((>= page v) 'skipped)
+     ((= page (1- v))
+      (if (and (pagination--t-complete table)
+               (>= end (pagination--doc-end table))
+               (eql lines (aref (pagination--t-rows table) page))
+               (eql h (aref (pagination--t-heights table) page)))
+          ;; The last page of a complete table, seen again unchanged.
+          'same
+        (pagination-record-fit table lines end h sum)
+        'fitted))
+     ((= end (aref (pagination--t-starts table) (1+ page)))
+      ;; SUM is the fitter's own diagnostic; it is not compared.
+      (if (and (eql lines (aref (pagination--t-rows table) page))
+               (eql h (aref (pagination--t-heights table) page)))
+          'same
+        (aset (pagination--t-rows table) page lines)
+        (aset (pagination--t-heights table) page h)
+        (aset (pagination--t-row-sums table) page sum)
+        (run-hook-with-args 'pagination-changed-hook table page)
+        'metrics))
+     (t
+      (let* ((starts (pagination--t-starts table))
+             (n (length starts))
+             (limit (if (< (+ page 2) n)
+                        (aref starts (+ page 2))
+                      (1+ (pagination--doc-end table)))))
+        (if (and (> end (aref starts page)) (< end limit))
+            ;; The next start moves, but stays between its neighbours:
+            ;; keep the pages after it as they are.  They count as an
+            ;; old tail (exact if the table was), so that a page which
+            ;; ends at one of their starts completes the table again.
+            ;; Nothing is dropped, and the page count does not change.
+            (let ((was-exact (or (pagination--t-complete table)
+                                 (pagination--t-tail-exact table))))
+              (aset starts (1+ page) end)
+              (aset (pagination--t-rows table) page lines)
+              (aset (pagination--t-heights table) page h)
+              (aset (pagination--t-row-sums table) page sum)
+              (aset (pagination--t-rows table) (1+ page) 0)
+              (aset (pagination--t-heights table) (1+ page) nil)
+              (aset (pagination--t-row-sums table) (1+ page) 0)
+              (setf (pagination--t-valid table) (+ page 2)
+                    (pagination--t-complete table) nil
+                    (pagination--t-tail-exact table) was-exact
+                    (pagination--t-dirty-hi table) 0)
+              (run-hook-with-args 'pagination-changed-hook table page))
+          ;; Out of order (the page now ends past the one after): what
+          ;; follows is no longer usable; estimate it afresh.
+          (setf (pagination--t-valid table) (1+ page)
+                (pagination--t-complete table) nil
+                (pagination--t-tail-exact table) nil
+                (pagination--t-dirty-hi table) 0)
+          (pagination-record-fit table lines end h sum)))
+      'corrected))))
+
+;;;; The observer
+
+(defvar-local pagination--table nil
+  "The page table of this buffer while `pagination-mode' is on.")
+
+(defvar-local pagination-windows-function nil
+  "Function returning the windows that display pages of this buffer.
+Called with no arguments in the paginated buffer; returns an alist
+\(PAGE . WINDOW).  The owner of the views sets it.  Nil: nothing is read.")
+
+(defvar pagination-observed-hook nil
+  "Abnormal hook run when an observation changed the table.
+Called with the table, the page and the result (`fitted', `corrected' or
+`metrics', see `pagination-observe-fit').  The owner of the views uses it
+to bring them in line (rebuild a host, move frames).")
+
+(defun pagination-table (&optional buffer)
+  "Return the page table of BUFFER (default current), or nil."
+  (buffer-local-value 'pagination--table (or buffer (current-buffer))))
+
+(defun pagination--windows ()
+  "Return the page windows to read, as (PAGE . WINDOW) in page order."
+  (and pagination-windows-function
+       (sort (copy-sequence (funcall pagination-windows-function))
+             (lambda (a b) (< (car a) (car b))))))
+
+(defconst pagination-log-max 60 "Number of observations `pagination-log' keeps.")
+
+(defvar pagination-log nil
+  "The last `pagination-log-max' observations, newest first (debugging).
+Each entry is a plist: :time :page :result :wstart (the window's start) :end
+\(its `window-end') :rows :h (its whole rows' height) :body (the window's
+body height in pixels) :tstart (the table's start of the page) :tnext (its
+next start) :trows :th (the table's row count and height) :valid.")
+
+(defun pagination--log (entry)
+  "Record ENTRY, a plist, in `pagination-log'."
+  (push entry pagination-log)
+  (when (> (length pagination-log) pagination-log-max)
+    (setq pagination-log (cl-subseq pagination-log 0 pagination-log-max))))
+
+(defun pagination--observe (page window rows)
+  "Observer function: apply ROWS, the rows of WINDOW showing PAGE."
+  (let ((table pagination--table))
+    (if (not (and table page (< page (pagination-count table))
+                  (eql (face-extra-rows-start rows)
+                       (pagination-start table page))))
+        (progn
+          (pagination--count 'stale)
+          (pagination--log
+           (list :time (float-time) :page page :result 'stale
+                 :wstart (face-extra-rows-start rows)
+                 :tstart (and table page (< page (pagination-count table))
+                              (pagination-start table page)))))
+      (let* ((h (face-extra-rows-height rows))
+             (entry (list :time (float-time) :page page
+                          :wstart (face-extra-rows-start rows)
+                          :end (face-extra-rows-end rows)
+                          :rows (face-extra-rows-count rows) :h h
+                          :body (and (window-live-p window)
+                                     (window-body-height window t))
+                          :tstart (pagination-start table page)
+                          :tnext (and (< (1+ page) (pagination-count table))
+                                      (pagination-start table (1+ page)))
+                          :trows (pagination-rows table page)
+                          :th (pagination-height table page)
+                          :valid (pagination-valid table)))
+             (res (pagination-observe-fit
+                   table page (face-extra-rows-count rows)
+                   (face-extra-rows-end rows) h h)))
+        (pagination--log (append entry (list :result res)))
+        (pagination--count res)
+        (when (memq res '(fitted corrected metrics))
+          (run-hook-with-args 'pagination-observed-hook table page res))))))
+
+(face-extra-define-observer
+ 'pagination :mode 'pagination-mode
+ :windows #'pagination--windows :function #'pagination--observe)
+
+(defun pagination--on-post-change (_ctx wrap)
+  "Ask for an observation when typing made a line wrap or unwrap (WRAP)."
+  (when wrap (face-extra-observe-request 'pagination)))
+
+(defun pagination--on-after-change (&rest _)
+  "Ask for an observation after a change of the buffer's text."
+  (face-extra-observe-request 'pagination))
+
+;;;###autoload
+(define-minor-mode pagination-mode
+  "Keep a page table of this buffer, checked against what is displayed.
+Creates the table (`pagination-table') and registers the observer that
+reads the page windows listed by `pagination-windows-function' after
+redisplay.  The owner of the views feeds the table (`pagination-record-fit',
+`pagination-after-change') and asks for observations after placing pages
+\(`face-extra-observe-request' with `pagination')."
+  :lighter nil
+  :interactive nil
+  (if pagination-mode
+      (progn
+        (unless pagination--table
+          (setq pagination--table (pagination-make (current-buffer))))
+        (face-extra-observe-attach 'pagination)
+        (add-hook 'face-extra-post-change-functions
+                  #'pagination--on-post-change nil t)
+        (add-hook 'after-change-functions #'pagination--on-after-change nil t))
+    (face-extra-observe-detach 'pagination)
+    (remove-hook 'face-extra-post-change-functions
+                 #'pagination--on-post-change t)
+    (remove-hook 'after-change-functions #'pagination--on-after-change t)
+    (setq pagination--table nil)))
 
 ;;;; Snapshots (tests and debugging)
 

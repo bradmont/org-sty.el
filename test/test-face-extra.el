@@ -2082,5 +2082,244 @@ are in `vm-calls' (newest first), each as (LINES WINDOW CUR-COL)."
         ;; The walk, not the wrapper, consumes the pending region.
         (should (equal '(3 . 9) face-extra--pass3-pending))))))
 
+;;; -----------------------------------------------------------------------
+;;; Observation core (Section 8c)
+;;; -----------------------------------------------------------------------
+
+(defvar fe-obs-test-mode nil "Mode variable of the test observer.")
+
+(defvar fe-obs-test-calls nil "Calls (KEY WINDOW ROWS) made by the observer.")
+
+(defmacro fe-obs-test-with-env (&rest body)
+  "Run BODY with an empty observer registry, counters and no timer."
+  (declare (indent 0))
+  `(let ((face-extra--observers nil)
+         (face-extra--observe-stats (make-hash-table :test #'equal))
+         (face-extra--observe-buffers nil)
+         (face-extra--observe-timer nil)
+         (fe-obs-test-calls nil)
+         (fe-obs-test-mode t)
+         (face-extra-observe-read-function
+          (lambda (w) (face-extra--make-rows :window w :start 1 :end 10
+                                             :bottoms [20 40] :exact-last t))))
+     (unwind-protect
+         (with-temp-buffer ,@body)
+       (when (timerp face-extra--observe-timer)
+         (cancel-timer face-extra--observe-timer)))))
+
+(defun fe-obs-test-fn (key window rows)
+  (push (list key window rows) fe-obs-test-calls))
+
+(defun fe-obs-test-define (&rest extra)
+  (apply #'face-extra-define-observer 'fe-obs
+         :mode 'fe-obs-test-mode :function #'fe-obs-test-fn extra))
+
+(ert-deftest fe-observe/define-requires-mode-and-function ()
+  (fe-obs-test-with-env
+    (should-error (face-extra-define-observer 'x :function #'ignore))
+    (should-error (face-extra-define-observer 'x :mode 'fe-obs-test-mode))
+    (fe-obs-test-define)
+    (should (assq 'fe-obs face-extra--observers))
+    (face-extra-remove-observer 'fe-obs)
+    (should-not (assq 'fe-obs face-extra--observers))))
+
+(ert-deftest fe-observe/rows-accessors ()
+  (let ((r (face-extra--make-rows :bottoms [19 38 57])))
+    (should (= (face-extra-rows-count r) 3))
+    (should (= (face-extra-rows-height r) 57)))
+  (let ((r (face-extra--make-rows :bottoms [])))
+    (should (= (face-extra-rows-count r) 0))
+    (should (= (face-extra-rows-height r) 0))))
+
+(ert-deftest fe-observe/run-now-reads-each-window-with-key ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define :windows (lambda () (list (cons 'a (selected-window))
+                                                  (selected-window))))
+    (face-extra-observe-run-now 'fe-obs)
+    (should (= (length fe-obs-test-calls) 2))
+    (should (equal (mapcar #'car (reverse fe-obs-test-calls)) '(a nil)))
+    (should (face-extra-rows-p (nth 2 (car fe-obs-test-calls))))
+    (should (= (face-extra-observe-count 'fe-obs 'runs) 1))
+    (should (= (face-extra-observe-count 'fe-obs 'reads) 2))))
+
+(ert-deftest fe-observe/mode-off-runs-nothing ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define :windows (lambda () (list (selected-window))))
+    (let ((fe-obs-test-mode nil))
+      (face-extra-observe-run-now 'fe-obs))
+    (should-not fe-obs-test-calls)
+    (should (= (face-extra-observe-count 'fe-obs 'runs) 0))))
+
+(ert-deftest fe-observe/nil-read-is-counted-and-skipped ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define :windows (lambda () (list (selected-window))))
+    (let ((face-extra-observe-read-function (lambda (_w) nil)))
+      (face-extra-observe-run-now 'fe-obs))
+    (should-not fe-obs-test-calls)
+    (should (= (face-extra-observe-count 'fe-obs 'nil-reads) 1))
+    (should (= (face-extra-observe-count 'fe-obs 'reads) 0))))
+
+(ert-deftest fe-observe/run-now-says-whether-a-window-was-unreadable ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define :windows (lambda () (list (selected-window))))
+    (should-not (face-extra-observe-run-now 'fe-obs))
+    (let ((face-extra-observe-read-function (lambda (_w) nil)))
+      (should (face-extra-observe-run-now 'fe-obs)))))
+
+(ert-deftest fe-observe/unreadable-window-is-retried-a-limited-number-of-times ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define :windows (lambda () (list (selected-window))))
+    (let ((face-extra-observe-read-function (lambda (_w) nil))
+          (face-extra-observe-retries 2)
+          (face-extra--observe-tries nil)
+          (timers nil))
+      (cl-letf (((symbol-function 'run-with-idle-timer)
+                 (lambda (&rest args)
+                   (when (eq (nth 2 args) #'face-extra--observe-retry)
+                     (push args timers))
+                   'fake)))
+        (face-extra-observe-request 'fe-obs)
+        (setq face-extra--observe-timer nil)
+        (face-extra--observe-run)
+        (should (= (length timers) 1))
+        ;; The retry asks again; run it twice more.
+        (dotimes (_ 2)
+          (apply (nth 2 (car timers)) (nthcdr 3 (car timers)))
+          (setq face-extra--observe-timer nil)
+          (face-extra--observe-run))
+        ;; One first try plus two retries, then it gives up.
+        (should (= (length timers) 2))
+        (should (= (face-extra-observe-count 'fe-obs 'retries) 2))
+        (should-not face-extra--observe-tries)))))
+
+(ert-deftest fe-observe/successful-read-clears-the-retry-count ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define :windows (lambda () (list (selected-window))))
+    (let ((face-extra--observe-tries (list (cons 'fe-obs 3))))
+      (face-extra-observe-request 'fe-obs)
+      (cancel-timer face-extra--observe-timer)
+      (setq face-extra--observe-timer nil)
+      (face-extra--observe-run)
+      (should-not face-extra--observe-tries))))
+
+(ert-deftest fe-observe/function-error-is-contained ()
+  (fe-obs-test-with-env
+    (face-extra-define-observer
+     'fe-obs :mode 'fe-obs-test-mode
+     :function (lambda (&rest _) (error "boom"))
+     :windows (lambda () (list (selected-window))))
+    (let ((inhibit-message t) (debug-on-error nil))
+      (face-extra-observe-run-now 'fe-obs))
+    (should (= (face-extra-observe-count 'fe-obs 'errors) 1))))
+
+(ert-deftest fe-observe/request-merges-and-runs-from-timer-function ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define :windows (lambda () (list (selected-window))))
+    (let ((buf (current-buffer)))
+      (face-extra-observe-request 'fe-obs)
+      (face-extra-observe-request 'fe-obs)
+      (should (timerp face-extra--observe-timer))
+      (should (equal face-extra--observe-pending '(fe-obs)))
+      (should (equal face-extra--observe-buffers (list buf)))
+      (should (= (face-extra-observe-count 'fe-obs 'requests) 2))
+      (cancel-timer face-extra--observe-timer)
+      (face-extra--observe-run)
+      (should (= (length fe-obs-test-calls) 1))
+      (should-not face-extra--observe-pending)
+      (should-not face-extra--observe-buffers)
+      (should-not face-extra--observe-timer))))
+
+(ert-deftest fe-observe/request-for-unknown-observer-is-ignored ()
+  (fe-obs-test-with-env
+    (face-extra-observe-request 'nope)
+    (should-not face-extra--observe-timer)
+    (should-not face-extra--observe-pending)))
+
+(ert-deftest fe-observe/dead-buffer-is-skipped ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define :windows (lambda () (list (selected-window))))
+    (let ((b (generate-new-buffer " *fe-obs*")))
+      (with-current-buffer b (face-extra-observe-request 'fe-obs))
+      (kill-buffer b)
+      (cancel-timer face-extra--observe-timer)
+      (face-extra--observe-run)
+      (should-not fe-obs-test-calls))))
+
+(ert-deftest fe-observe/event-count-requests-every-nth ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define :interval 3)
+    (dotimes (_ 2) (face-extra-observe-event 'fe-obs))
+    (should (= (face-extra-observe-count 'fe-obs 'requests) 0))
+    (face-extra-observe-event 'fe-obs)
+    (should (= (face-extra-observe-count 'fe-obs 'requests) 1))
+    (dotimes (_ 3) (face-extra-observe-event 'fe-obs))
+    (should (= (face-extra-observe-count 'fe-obs 'requests) 2))
+    (should (= (face-extra-observe-count 'fe-obs 'events) 6))))
+
+(ert-deftest fe-observe/default-interval-from-defcustom ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define)
+    (let ((face-extra-observe-interval 2))
+      (face-extra-observe-event 'fe-obs)
+      (should (= (face-extra-observe-count 'fe-obs 'requests) 0))
+      (face-extra-observe-event 'fe-obs)
+      (should (= (face-extra-observe-count 'fe-obs 'requests) 1)))))
+
+(ert-deftest fe-observe/attach-counts-only-real-changes ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define :interval 100)
+    (face-extra-observe-attach 'fe-obs)
+    (should (memq #'face-extra--observe-post-command
+                  (buffer-local-value 'post-command-hook (current-buffer))))
+    ;; No change since attach: no event.
+    (face-extra--observe-post-command)
+    (should (= (face-extra-observe-count 'fe-obs 'events) 0))
+    (insert "a")
+    (face-extra--observe-post-command)
+    (face-extra--observe-post-command)
+    (should (= (face-extra-observe-count 'fe-obs 'events) 1))
+    ;; A property-only change is not a change of characters.
+    (put-text-property 1 2 'face 'bold)
+    (face-extra--observe-post-command)
+    (should (= (face-extra-observe-count 'fe-obs 'events) 1))
+    (insert "b")
+    (face-extra--observe-post-command)
+    (should (= (face-extra-observe-count 'fe-obs 'events) 2))))
+
+(ert-deftest fe-observe/detach-removes-hook-and-pending ()
+  (fe-obs-test-with-env
+    (fe-obs-test-define)
+    (face-extra-observe-attach 'fe-obs)
+    (face-extra-observe-request 'fe-obs)
+    (face-extra-observe-detach 'fe-obs)
+    (should-not face-extra--observe-attached)
+    (should-not face-extra--observe-pending)
+    (should-not (memq #'face-extra--observe-post-command
+                      (buffer-local-value 'post-command-hook
+                                          (current-buffer))))))
+
+(ert-deftest fe-observe/post-change-hook-passes-ctx-and-wrap ()
+  (let ((seen nil))
+    (with-temp-buffer
+      (let ((face-extra-post-change-functions nil))
+        (add-hook 'face-extra-post-change-functions
+                  (lambda (ctx wrap) (push (list ctx wrap) seen)))
+        (face-extra--observe-notify-change 'ctx 'overflow)
+        (face-extra--observe-notify-change 'ctx nil)))
+    (should (equal (reverse seen) '((ctx overflow) (ctx nil))))))
+
+(ert-deftest fe-observe/post-change-listener-error-is-contained ()
+  (let ((inhibit-message t) (debug-on-error nil))
+    (let ((face-extra-post-change-functions
+           (list (lambda (&rest _) (error "boom")))))
+      ;; Must return normally.
+      (face-extra--observe-notify-change 'ctx nil)
+      (should t))))
+
+(ert-deftest fe-observe/real-reader-gives-nil-without-a-display ()
+  ;; Batch has no glyph matrix: `window-lines-pixel-dimensions' is nil.
+  (should-not (face-extra--observe-read-window (selected-window)))
+  (should-not (face-extra--observe-read-window nil)))
+
 (provide 'test-face-extra)
 ;;; test-face-extra.el ends here

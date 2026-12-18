@@ -2783,7 +2783,8 @@ stored width of the edited line current."
           ;; recomputes it.
           (when wrap
             (face-extra-vline-invalidate 'wrap-event))
-          (face-extra--run-change-handlers :post-change ctx wrap))))))
+          (face-extra--run-change-handlers :post-change ctx wrap)
+          (face-extra--observe-notify-change ctx wrap))))))
 
 (defun face-extra--vline-validate (why)
   "Compare the visual-line cache with `vertical-motion' at point; repair it.
@@ -3045,6 +3046,375 @@ the one containing the preceding line.  Buffer-local."
     (remove-hook 'pre-command-hook  #'face-extra--reset-pre-command  t)
     (remove-hook 'post-command-hook #'face-extra--reset-post-command t)
     (setq face-extra--reset-tick nil)))
+
+
+;;;; ================================================================
+;;;; Section 8c — Observation of the realised layout ("pass 4")
+;;;; ================================================================
+;;
+;; Passes 0-3 stamp text; they cannot know what the display engine made of
+;; the stamps.  Observation reads that back: the rows of a window after
+;; redisplay (how many, how tall, where the text ends) and hands them to
+;; registered OBSERVERS.  Pagination (pagination.el) is one; verifiers of
+;; the passes (justified rows flush right, spacing present, row counts)
+;; can be others.
+;;
+;; Reading is cheap (`window-lines-pixel-dimensions' and `window-end' are
+;; table lookups on the current glyph matrix: measured below 0.01 ms per
+;; window), but only valid after a redisplay, so observers run from an
+;; idle-0 timer.  Never read the start position of every row per
+;; redisplay: `posn-at-x-y' was measured at about 6 ms per row.
+;;
+;; What triggers a read is the observer's business: `face-extra-observe-
+;; request' asks for one.  The core adds a count-based safety net: every
+;; N-th change of the buffer's characters requests every attached
+;; observer, whether or not a wrap was predicted, since no wrap event does
+;; not prove that nothing moved (markup completion changes the width of a
+;; run, a face can change a row's height).  Wrap events themselves reach
+;; observers through `face-extra-post-change-functions'.
+
+(defcustom face-extra-observe-interval 16
+  "Request every attached observer after this many changes of the buffer.
+A safety net on top of the observers' own triggers; an observer can
+override it with its `:interval' slot."
+  :type 'natnum
+  :group 'face-extra)
+
+(defvar face-extra-post-change-functions nil
+  "Abnormal hook run after each typing command, with CTX and WRAP.
+CTX is the `face-extra-line' of the edited line and WRAP is `overflow',
+`underflow', `backflow' or nil.  Runs for every typing command that the
+pass-3 handlers see (so only in buffers with a pass-3 property enabled),
+including those with WRAP nil, so a listener can count events.  An error
+in a function is reported and does not propagate.")
+
+(defvar face-extra-observe-read-function #'face-extra--observe-read-window
+  "Function that reads a window's rows for observers, or nil if it cannot.
+Called with the window.  Replaced by tests, which have no display.")
+
+(cl-defstruct (face-extra-rows (:constructor face-extra--make-rows)
+                               (:copier nil))
+  "What a window shows, read after a redisplay."
+  window                                ; the window read
+  start                                 ; `window-start'
+  end                                   ; `window-end': end of the last whole row
+  bottoms                               ; vector: bottom y of each whole row,
+                                        ; from the top of the text area
+  exact-last)                           ; non-nil if a row ending exactly at
+                                        ; the bottom of the text is counted
+
+(defun face-extra-rows-count (rows)
+  "Return the number of whole rows in ROWS."
+  (length (face-extra-rows-bottoms rows)))
+
+(defun face-extra-rows-height (rows)
+  "Return the pixel height of the whole rows in ROWS, from the text top."
+  (let ((b (face-extra-rows-bottoms rows)))
+    (if (zerop (length b)) 0 (aref b (1- (length b))))))
+
+(defun face-extra--observe-whole-end (window n y)
+  "Return the end of the N whole rows of WINDOW, or nil if it is doubtful.
+Y is the pixel y, from the top of the window, of the top of the row after
+them.  `window-end' is that end only when the rows fill the text area
+exactly: with slack below them it includes the partly visible row after
+them (measured).  Then the end is the position shown at Y, and it is
+returned only if laying N rows out from the window start agrees."
+  (let* ((we (window-end window))
+         (start (window-start window))
+         (buf (window-buffer window)))
+    (cond
+     ((zerop n) start)
+     ((>= we (with-current-buffer buf (point-max))) we)
+     (t
+      (let* ((posn (posn-at-x-y 0 y window))
+             (p (and posn (posn-point posn)))
+             (p (and (integerp p) (> p start) (<= p we) p))
+             (q (with-current-buffer buf
+                  (save-excursion
+                    (goto-char start)
+                    (vertical-motion n window)
+                    (point)))))
+        (and p (= p q) p))))))
+
+(defun face-extra--observe-read-window (window)
+  "Read WINDOW's rows after a redisplay as a `face-extra-rows', or nil.
+Nil when the glyph matrix is not current (inside a command, the frame
+invisible, no display), or when the end of the whole rows cannot be
+established (`face-extra--observe-whole-end').  Counted rows are the
+whole ones: those that end within the text area, including one that ends
+exactly at its bottom.
+`window-lines-pixel-dimensions' with BODY nil limits itself to the whole
+window, so that exactly fitting row is listed as long as something
+(a mode line, a divider) follows the text area; `exact-last' says whether
+that holds.  `end' is the end of the last whole row, which is
+`window-end' only when no partly visible row follows."
+  (when (and (window-live-p window)
+             (frame-visible-p (window-frame window)))
+    (let ((dims (window-lines-pixel-dimensions window)))
+      (when dims
+        (let* ((tab (window-tab-line-height window))
+               (hdr (window-header-line-height window))
+               (top (+ tab hdr))
+               (body (window-body-height window t))
+               (limit (+ top body))
+               (skip (+ (if (> tab 0) 1 0) (if (> hdr 0) 1 0)))
+               (bottoms nil))
+          (catch 'done
+            (dolist (d (nthcdr skip dims))
+              (if (<= (cdr d) limit)
+                  (push (- (cdr d) top) bottoms)
+                (throw 'done nil))))
+          (setq bottoms (vconcat (nreverse bottoms)))
+          (let* ((n (length bottoms))
+                 (last (if (zerop n) 0 (aref bottoms (1- n))))
+                 (end (if (<= body last)
+                          (window-end window)
+                        (face-extra--observe-whole-end
+                         window n (+ top last)))))
+            (when end
+              (face-extra--make-rows
+               :window window
+               :start (window-start window)
+               :end end
+               :bottoms bottoms
+               :exact-last (< limit (window-pixel-height window))))))))))
+
+;;;; Observers
+
+(defvar face-extra--observers nil
+  "Alist of (NAME . PLIST), the registered observers.")
+
+(defvar face-extra--observe-stats (make-hash-table :test #'equal)
+  "Counters: (NAME . COUNTER) -> number.  See `face-extra-observe-stats'.")
+
+(defvar-local face-extra--observe-pending nil
+  "Names of the observers asked to run in this buffer.")
+
+(defvar face-extra--observe-buffers nil
+  "Buffers with a pending observation.")
+
+(defvar face-extra--observe-timer nil
+  "The idle-0 timer that runs pending observations, or nil.")
+
+(defvar-local face-extra--observe-attached nil
+  "Names of the observers attached to this buffer's change counting.")
+
+(defvar-local face-extra--observe-events nil
+  "Alist (NAME . N): changes counted for each attached observer.")
+
+(defvar-local face-extra--observe-seen-tick nil
+  "`buffer-chars-modified-tick' when changes were last counted.")
+
+(defun face-extra-observe-count (name counter)
+  "Return the value of COUNTER (a symbol) for the observer NAME, 0 if unset.
+Counters: `requests', `runs', `reads', `nil-reads', `retries', `errors',
+`events'."
+  (gethash (cons name counter) face-extra--observe-stats 0))
+
+(defun face-extra--observe-bump (name counter)
+  "Add one to COUNTER of observer NAME."
+  (puthash (cons name counter) (1+ (face-extra-observe-count name counter))
+           face-extra--observe-stats))
+
+(defun face-extra-observe-stats-reset ()
+  "Zero every observer counter."
+  (clrhash face-extra--observe-stats))
+
+(defun face-extra-define-observer (name &rest plist)
+  "Register the observer NAME, replacing any earlier one.
+PLIST keys:
+`:mode'      (required) a minor-mode variable; the observer runs only in
+             buffers where it is non-nil.
+`:function'  (required) called as (FUNCTION KEY WINDOW ROWS) for each
+             window it asked for; ROWS is a `face-extra-rows'.  The
+             current buffer is the observed buffer.
+`:windows'   called with no arguments in the observed buffer, returns the
+             windows to read: each a window or a cons (KEY . WINDOW).
+             Default: the live windows showing the buffer, KEY nil.
+`:interval'  safety-net period in changes (default
+             `face-extra-observe-interval')."
+  (unless (plist-get plist :mode)
+    (error "face-extra-define-observer: :mode is required for %S" name))
+  (unless (plist-get plist :function)
+    (error "face-extra-define-observer: :function is required for %S" name))
+  (setf (alist-get name face-extra--observers) plist)
+  name)
+
+(defun face-extra-remove-observer (name)
+  "Unregister the observer NAME."
+  (setf (alist-get name face-extra--observers nil t) nil))
+
+(defun face-extra--observe-default-windows ()
+  "Return the live windows showing the current buffer."
+  (get-buffer-window-list (current-buffer) nil t))
+
+(defun face-extra--observe-arm ()
+  "Arm the idle-0 timer that runs pending observations."
+  (unless (timerp face-extra--observe-timer)
+    (setq face-extra--observe-timer
+          (run-with-idle-timer 0 nil #'face-extra--observe-run))))
+
+(defun face-extra-observe-request (name &optional buffer)
+  "Ask observer NAME to read the windows of BUFFER (default current).
+The read happens from an idle-0 timer, after the redisplay.  Requests
+for an observer already pending are merged."
+  (when (assq name face-extra--observers)
+    (with-current-buffer (or buffer (current-buffer))
+      (face-extra--observe-bump name 'requests)
+      (cl-pushnew name face-extra--observe-pending)
+      (cl-pushnew (current-buffer) face-extra--observe-buffers)
+      (face-extra--observe-arm))))
+
+(defun face-extra-observe-run-now (name)
+  "Run observer NAME in the current buffer immediately.
+Reads each window the observer asks for and calls its function.  Only
+meaningful right after a redisplay.  An error is reported and counted.
+Return non-nil if some window could not be read (its matrix was not
+current), so the caller may try again later."
+  (let* ((obs (alist-get name face-extra--observers))
+         (mode (plist-get obs :mode))
+         (unread nil))
+    (when (and obs (boundp mode) (symbol-value mode))
+      (face-extra--observe-bump name 'runs)
+      (dolist (item (funcall (or (plist-get obs :windows)
+                                 #'face-extra--observe-default-windows)))
+        (let* ((key (and (consp item) (car item)))
+               (window (if (consp item) (cdr item) item))
+               (rows (funcall face-extra-observe-read-function window)))
+          (if (null rows)
+              (progn (setq unread t)
+                     (face-extra--observe-bump name 'nil-reads))
+            (face-extra--observe-bump name 'reads)
+            (condition-case-unless-debug err
+                (funcall (plist-get obs :function) key window rows)
+              (error
+               (face-extra--observe-bump name 'errors)
+               (message "face-extra: observer %S failed: %S" name err)))))))
+    unread))
+
+(defcustom face-extra-observe-retries 8
+  "How many times an observation is tried again when a window is unreadable.
+Right after the redisplay that placed a window, its glyph matrix may not
+be current yet (the idle-0 timer ran first); the read then returns nil
+and is retried every `face-extra-observe-retry-delay' seconds of idle."
+  :type 'natnum
+  :group 'face-extra)
+
+(defcustom face-extra-observe-retry-delay 0.05
+  "Seconds of idle before an unreadable observation is retried."
+  :type 'number
+  :group 'face-extra)
+
+(defvar-local face-extra--observe-tries nil
+  "Alist (NAME . N): retries made so far for the observers of this buffer.")
+
+(defun face-extra--observe-retry (buf name)
+  "Idle-timer function: request observer NAME again in BUF."
+  (when (buffer-live-p buf)
+    (face-extra-observe-request name buf)))
+
+(defun face-extra--observe-run ()
+  "Run the pending observations; idle-0 timer function.
+An observer that could not read some window is asked again after
+`face-extra-observe-retry-delay', at most `face-extra-observe-retries'
+times in a row."
+  (setq face-extra--observe-timer nil)
+  (let ((buffers (nreverse face-extra--observe-buffers)))
+    (setq face-extra--observe-buffers nil)
+    (dolist (buf buffers)
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (let ((names (nreverse face-extra--observe-pending)))
+            (setq face-extra--observe-pending nil)
+            (dolist (name names)
+              (if (not (face-extra-observe-run-now name))
+                  (setf (alist-get name face-extra--observe-tries nil t) nil)
+                (let ((n (or (alist-get name face-extra--observe-tries) 0)))
+                  (if (>= n face-extra-observe-retries)
+                      (setf (alist-get name face-extra--observe-tries nil t)
+                            nil)
+                    (setf (alist-get name face-extra--observe-tries) (1+ n))
+                    (face-extra--observe-bump name 'retries)
+                    (run-with-idle-timer face-extra-observe-retry-delay nil
+                                         #'face-extra--observe-retry
+                                         buf name)))))))))))
+
+;;;; Counting changes: the safety net
+
+(defun face-extra-observe-event (name)
+  "Count one change for observer NAME in this buffer; request it on the Nth.
+N is the observer's `:interval' or `face-extra-observe-interval'."
+  (let* ((obs (alist-get name face-extra--observers))
+         (n (1+ (or (alist-get name face-extra--observe-events) 0)))
+         (interval (max 1 (or (plist-get obs :interval)
+                              face-extra-observe-interval))))
+    (setf (alist-get name face-extra--observe-events) n)
+    (face-extra--observe-bump name 'events)
+    (when (zerop (mod n interval))
+      (face-extra-observe-request name))))
+
+(defun face-extra--observe-post-command ()
+  "Count a change for each attached observer if the text changed."
+  (let ((tick (buffer-chars-modified-tick)))
+    (unless (eql tick face-extra--observe-seen-tick)
+      (setq face-extra--observe-seen-tick tick)
+      (dolist (name face-extra--observe-attached)
+        (face-extra-observe-event name)))))
+
+(defun face-extra-observe-attach (name)
+  "Count changes of the current buffer for observer NAME (safety net).
+Adds a buffer-local `post-command-hook' function; idempotent."
+  (cl-pushnew name face-extra--observe-attached)
+  (setq face-extra--observe-seen-tick (buffer-chars-modified-tick))
+  (add-hook 'post-command-hook #'face-extra--observe-post-command 90 t))
+
+(defun face-extra-observe-detach (name)
+  "Stop counting changes of the current buffer for observer NAME."
+  (setq face-extra--observe-attached (delq name face-extra--observe-attached)
+        face-extra--observe-events
+        (assq-delete-all name face-extra--observe-events)
+        face-extra--observe-pending
+        (delq name face-extra--observe-pending))
+  (unless face-extra--observe-attached
+    (remove-hook 'post-command-hook #'face-extra--observe-post-command t)))
+
+(defun face-extra--observe-notify-change (ctx wrap)
+  "Run `face-extra-post-change-functions' with CTX and WRAP, guarded."
+  (when face-extra-post-change-functions
+    (condition-case-unless-debug err
+        (run-hook-with-args 'face-extra-post-change-functions ctx wrap)
+      (error (message "face-extra: post-change listener failed: %S" err)))))
+
+;;;; Debugging
+
+(defun face-extra-observe-dump (&optional window)
+  "Read WINDOW (default the selected one) and show what observers see.
+Needs a current redisplay, so it reports nil rows when called from a
+command that has not finished displaying."
+  (interactive)
+  (let* ((w (or window (selected-window)))
+         (rows (funcall face-extra-observe-read-function w)))
+    (message "face-extra rows: %s; observers: %s"
+             (if (null rows)
+                 "nil (matrix not current)"
+               (let ((b (face-extra-rows-bottoms rows)))
+                 (format "start=%d end=%d rows=%d height=%d exact-last=%s last=%S"
+                         (face-extra-rows-start rows) (face-extra-rows-end rows)
+                         (length b) (face-extra-rows-height rows)
+                         (face-extra-rows-exact-last rows)
+                         (append (and (> (length b) 3) (list '...))
+                                 (last (append b nil) 3)))))
+             (mapconcat
+              (lambda (o)
+                (let ((n (car o)))
+                  (format "%s req=%d runs=%d reads=%d nil=%d err=%d"
+                          n
+                          (face-extra-observe-count n 'requests)
+                          (face-extra-observe-count n 'runs)
+                          (face-extra-observe-count n 'reads)
+                          (face-extra-observe-count n 'nil-reads)
+                          (face-extra-observe-count n 'errors))))
+              face-extra--observers "; "))))
 
 
 ;;;; ================================================================

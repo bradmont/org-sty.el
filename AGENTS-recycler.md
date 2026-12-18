@@ -146,6 +146,19 @@ covers windows in other frames (unconfirmed).
    That is word-processor behaviour (scrolling does not move the cursor)
    but breaks the Emacs norm.  Wanted: a `defcustom` choosing `wp` or
    `emacs` (scrolling keeps point visible, as `scroll-up-command` does).
+   **Status:** the `defcustom` exists now, `rvt-scroll-style` (`emacs`
+   default, `wp`), and affects the WHEEL only (keyboard scroll commands
+   always move point, as before).  `emacs`: `rvt-wheel` calls
+   `rvt--scroll-view` with KEEP-Y nil (point stays while in view, else the
+   nearest row; harness-checked: point in view at every step, up and down;
+   not run live).  `wp` is UNFINISHED and not the default: a phantom cursor
+   shows at the very start of each page that scrolls into view, until the
+   next command.  Seen live with and without evil.  Tried (no effect live,
+   and not reproducible in the harness, which cannot see a drawn cursor):
+   window cursor type nil before the first display (`rvt--make-page-frame`,
+   `rvt--place`), parking the window point, forcing a redraw when the point
+   page's cursor is turned on.  The cursor is at the page start, which is
+   where `rvt--place` puts the window point; the cause is not found.
    The restore failure is *probably* ours: `rvt--place` calls
    `set-window-point` to the page start whenever a slot is reassigned, so
    the cursor position held in a recycled window is lost (*inferred*, not
@@ -1223,3 +1236,124 @@ in the document (nothing else reads it yet); no fitting, no measuring
 frame, no break events, no observation (steps 2-5).  The pass-4 sections
 of `AGENTS.md`, its file table and `ARCHITECTURE.org` §2.6 still describe
 the old plan; they are the owner's to edit.
+
+## Step 2 of the `pagination` plan: observation core and pagination as first observer
+
+Status: built, batch-tested, checked in a throw-away GUI harness; **not run
+live in the owner's session**.  Not committed.  Labels: *measured* = harness
+or batch numbers, *read* = from code, *inferred* = not checked.
+
+### Design as built
+
+- **Observation core, `face-extra.el` §8c** (prefix `face-extra-observe-`).
+  Generic, Org-agnostic, knows nothing about pages.
+  - Reader: `face-extra-observe-read-function` (default reads a window).  It
+    returns a `face-extra-rows` struct (`window start end bottoms exact-last`)
+    built from `window-lines-pixel-dimensions` (BODY nil) and `window-end`.
+    Nil when the matrix is stale or the frame is invisible (counted as
+    `nil-reads`).  Row starts are never read (see costs below).
+  - Registry: `face-extra-define-observer NAME :mode :function :windows
+    :interval`; function called `(KEY WINDOW ROWS)`; `:windows` returns
+    windows or `(KEY . WINDOW)` conses.  `face-extra-remove-observer`.
+  - Triggers: `face-extra-observe-request NAME` (idle-0 timer, coalesced),
+    `face-extra-observe-run-now` (synchronous), a count-based safety net
+    (`face-extra-observe-attach` counts real character changes through
+    `buffer-chars-modified-tick`; every `face-extra-observe-interval`, 16, it
+    requests), and the abnormal hook `face-extra-post-change-functions`
+    (CTX WRAP, run from `face-extra--post-command`, guarded; only in pass-3
+    buffers).
+  - Counters (`face-extra-observe-count NAME KEY`: requests runs reads
+    nil-reads errors events), `face-extra-observe-dump`.  Errors in an
+    observer are caught and counted.
+- **Pagination as observer, `pagination.el`** (now requires `face-extra`).
+  - `pagination-observe-fit TABLE PAGE LINES END H SUM` returns:
+    `skipped` (start is an estimate), `fitted` (page is the frontier, goes
+    through `pagination-record-fit`), `same` (end = next start, same rows
+    and height; the fitter's `SUM` is a diagnostic and is not compared;
+    also the last page of a complete table seen again unchanged),
+    `metrics` (end = next start, rows/height differ: updated, changed hook
+    run), `corrected` (end ≠ next start: frontier moved back to PAGE, rest
+    dropped for fresh estimates, PAGE fitted).  Counters `pagination-stat`.
+  - `pagination-mode` (`:interactive nil`) creates the table buffer-locally
+    (`pagination-table`), attaches the core, hooks after-change and the wrap
+    event to request observations.  The owner of the views sets
+    `pagination-windows-function` (alist `(PAGE . WINDOW)`) and may use
+    `pagination-observed-hook` (TABLE PAGE RESULT; fitted/corrected/metrics).
+  - Each run reads all displayed page windows in page order.  A window whose
+    start is not the recorded start of its page is `stale` (the cascade then
+    moves one page per cycle: placement, redisplay, idle-0 read).
+- **Recycler wiring** (`recycler-test.el`): `rvt--start` turns on
+  `pagination-mode` in the doc and `rvt--table` is that table; `rvt--place`
+  requests an observation when it sets a window start; `rvt--on-observed`
+  clears `rvt--edit-target` / `rvt--full-pass` as the table says and calls
+  `rvt--resync` (host update, or a rebuild when count/pitch changed);
+  `rvt--stop` removes everything.  `rvt-report` shows the counters.
+
+### Measurements
+
+- Page window in the harness: header line 96 px, mode line 100 px, body
+  855 px.  `window-lines-pixel-dimensions` with BODY nil lists the header
+  row, then whole text rows including one that ends exactly at the body
+  bottom (when something follows the text area) and partly visible rows;
+  with BODY non-nil a row ending exactly at the bottom is dropped.
+- `window-end` (no update) after redisplay is the end of the last WHOLE row
+  ONLY WHEN THE ROWS FILL THE TEXT AREA EXACTLY (zero slack), as on fitted
+  pages, where the window body equals the fitted height.  **With slack
+  below the last whole row it includes the partly visible row after it**
+  (measured later, `/tmp/rvt-w.el`, scrooge, windows of 562..604 px body:
+  every case with 1..17 px of slack ended one row, 89-97 characters, too
+  far).  The first measurement here was wrong because it only used exact
+  pages.  This was the cause of the page-boundary jitter: a frontier page's
+  window is the whole sheet (`rvt--page-px`, with slack), so the observer
+  recorded `fitted` with an end one row too far; once the window was
+  resized to the fitted height the same rows read back a row shorter
+  (`corrected`), moving the next page's start twice, and the corrections
+  chained.  Fix (`face-extra--observe-whole-end`): with slack, `end` is the
+  position `posn-at-x-y` gives at the top of the first non-whole row, accepted only if
+  `vertical-motion` over the counted rows from the window start agrees; else
+  the read is nil (unreadable, retried).  Not run in the live session yet.
+  Fit height of page 4 (855) equals the observed last bottom (45 rows).
+  `rows` may be one short when `exact-last` is nil (no mode line or divider
+  below the text); `end` is still right.
+- Cost: `window-lines-pixel-dimensions` about 0.00 ms per call (x200),
+  `window-end` about 0.001 ms; `posn-at-x-y` about 6 ms PER ROW, so row
+  starts are never read per redisplay.  The cost of the idle-0 reads while
+  typing was NOT measured.
+- Harness (23-page exact document, `/tmp/rvt-o1.el`, not in the repo):
+  - A, scroll through the whole document in 211 px steps, two observe
+    cycles per step: starts unchanged, still complete, `same 856`, `fitted
+    0`, `corrected 0`, `metrics 0`, `stale 0`; reads 856 (85 nil-reads:
+    invisible/unredisplayed frames, not diagnosed), runs 262.  A first run
+    of this showed `fitted 32` and `metrics 22`: the last page of a complete
+    table was refitted at every read, and the fitter's per-line sum was
+    compared to the page height.  Both fixed (ERT cases added).
+  - B, a start planted 37 characters wrong (page 5): corrected in 1 cycle;
+    after settling all exact starts equal the original.
+  - C, an insert in page 6 with the recycler's timers cancelled, then scroll
+    to page 5: the exact frontier moved 5 to 7 to 8 of 23 over a few cycles
+    by observation alone (it stops there: only displayed pages 4, 5, 6 are
+    read); the observer's starts agree with `rvt--paginate-all`'s for the
+    whole exact part.  One narrowed fit still ran (via `rvt--advance`);
+    the caller above `rvt--advance` was not captured (*inferred*: the
+    cursor's page being made exact, `rvt--ensure-exact`).
+  - Identity: the short golden data is byte-identical to the step-1
+    reference (the golden harness does not redisplay, so the observer does
+    not run there); the placement capture is byte-identical.
+- Tests: `test/test-face-extra.el` 141 (16 new `fe-observe/*`),
+  `test/test-pagination.el` 49.  `test-horizontal-layout.el` (22) and
+  `test-variable-spacing.el` (15) fail as before, and so do
+  `os/parity/apply-faces-stores-suppressor-before-dispatch` and
+  `hl/reflow/forced-fontification-skips-pass-3-but-the-walk-does-not`
+  (both checked to fail at HEAD too).
+
+### Open
+
+- Whether the first read after a redisplay that also fontified text is
+  settled (pass 3 may restamp after it).  Not handled; later reads
+  self-correct.
+- The 85 nil-reads in scenario A.
+- Behaviour live, and the cost of idle-0 reads during typing.
+- Only one tall-row case exercised for the partial-last-row path.
+- Verifier observers (text-align overflow, spacing, row counts, flush
+  right) and a `:verify` sugar are later work; healing is log-only first.
+- Next in the plan: step 3 (`^L` break events), only on the owner's go-ahead.
