@@ -52,6 +52,15 @@
 (defvar vmp-sample 25
   "Also run every Nth narrowed call plain and compare; 0 = never.")
 
+(defvar vmp-log-file nil
+  "File to which DIFF lines and periodic summaries are appended, or nil.")
+
+(defvar vmp-log-every 20
+  "Append a summary to `vmp-log-file' every Nth recorded check; 0 = never.")
+
+(defvar vmp--log-session nil
+  "Log file this session has already written its marker to.")
+
 (defvar narrow-vm-probe-mode)
 
 (defvar-local vmp--calls 0)
@@ -64,8 +73,30 @@
 (defvar-local vmp--ms-plain-sampled 0.0)
 (defvar-local vmp--diffs 0)
 
+(defun vmp--log-file (text)
+  "Append TEXT, time-stamped with the buffer name, to `vmp-log-file'.
+Errors are swallowed: logging must never break a motion."
+  (when vmp-log-file
+    (condition-case nil
+        (let ((name (buffer-name)))
+          (unless (equal vmp--log-session vmp-log-file)
+            (setq vmp--log-session vmp-log-file)
+            (write-region (format "%s [vmp] === probe session (pid %d)\n"
+                                  (format-time-string "%F %T") (emacs-pid))
+                          nil vmp-log-file 'append 'silent))
+          (write-region (format "%s [%s] vmp %s\n"
+                                (format-time-string "%F %T") name text)
+                        nil vmp-log-file 'append 'silent))
+      (error nil))))
+
+(defun vmp--maybe-log-summary ()
+  "Append the counters to the log file on every `vmp-log-every'th check."
+  (when (and (> vmp-log-every 0) (zerop (mod vmp--checks vmp-log-every)))
+    (vmp--log-file (format "summary %S" (vmp-stats)))))
+
 (defun vmp--log (text)
-  "Append TEXT to *vmp-log*."
+  "Append TEXT to *vmp-log* and `vmp-log-file'."
+  (vmp--log-file text)
   (with-current-buffer (get-buffer-create "*vmp-log*")
     (goto-char (point-max))
     (insert (format-time-string "%H:%M:%S ") text "\n")))
@@ -128,7 +159,8 @@
                      (get-text-property start 'wrap-prefix)))
             (setq moved plain-moved))
           ;; Plain won, or agreed: point is at the plain end either way.
-          (setq end (point))))
+          (setq end (point))
+          (vmp--maybe-log-summary)))
       (goto-char end)
       moved)))
 

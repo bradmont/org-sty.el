@@ -38,6 +38,18 @@
   "Check every Nth narrowed edit against a full refontify, at idle.
 0 never checks (use that when profiling).")
 
+(defvar fnp-log-file nil
+  "File to which DIFF lines and periodic summaries are appended, or nil.")
+
+(defvar fnp-log-every 20
+  "Append a summary to `fnp-log-file' every Nth check; 0 = never.")
+
+(defvar fnp--log-session nil
+  "Log file this session has already written its marker to.")
+
+(defvar-local fnp--summary-at 0
+  "Check count at which the last summary was written.")
+
 (defvar fnp-check-delay 0.3
   "Idle seconds before a check runs (before `jit-lock-context-time').")
 
@@ -183,7 +195,35 @@
          (e (min (cdr p) (+ (point) 4000))))
     (cons b e)))
 
+(defun fnp--log-file (text)
+  "Append TEXT, time-stamped with the buffer name, to `fnp-log-file'.
+Errors are swallowed: logging must never break a check."
+  (when fnp-log-file
+    (condition-case nil
+        (let ((name (buffer-name)))
+          (unless (equal fnp--log-session fnp-log-file)
+            (setq fnp--log-session fnp-log-file)
+            (write-region (format "%s [fnp] === probe session (pid %d)\n"
+                                  (format-time-string "%F %T") (emacs-pid))
+                          nil fnp-log-file 'append 'silent))
+          (write-region (format "%s [%s] fnp %s\n"
+                                (format-time-string "%F %T") name text)
+                        nil fnp-log-file 'append 'silent))
+      (error nil))))
+
+(defun fnp--maybe-log-summary ()
+  "Append the counters to the log file when `fnp-log-every' checks have passed.
+Called at the start of a check, so it reports the checks before it."
+  (when (and (> fnp-log-every 0)
+             (> fnp--checks fnp--summary-at)
+             (zerop (mod fnp--checks fnp-log-every)))
+    (setq fnp--summary-at fnp--checks)
+    (fnp--log-file (format "summary %S (narrowed fallback checks diffs) why=%S"
+                           (fnp-stats) fnp--why))))
+
 (defun fnp--log (text)
+  "Append TEXT to *fnp-log* and `fnp-log-file'."
+  (fnp--log-file text)
   (with-current-buffer (get-buffer-create "*fnp-log*")
     (goto-char (point-max))
     (insert (format-time-string "%H:%M:%S ") text "\n")))
@@ -193,6 +233,7 @@
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (setq fnp--timer nil)
+      (fnp--maybe-log-summary)
       (let* ((par (fnp--paragraph))
              (b (car par)) (e (cdr par))
              (before (fnp--face-runs b e)))
@@ -228,7 +269,8 @@
   "Zero the counters of this buffer."
   (interactive)
   (setq fnp--narrowed 0 fnp--fallback 0 fnp--checks 0 fnp--diffs 0
-        fnp--tick 0 fnp--why nil fnp--last nil fnp--recent nil
+        fnp--tick 0 fnp--summary-at 0 fnp--why nil fnp--last nil
+        fnp--recent nil
         fnp--stacks nil))
 
 ;;;###autoload

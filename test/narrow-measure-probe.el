@@ -46,6 +46,15 @@
 (defvar nmp-sample 25
   "Also measure every Nth narrowed call the plain way and compare; 0 = never.")
 
+(defvar nmp-log-file nil
+  "File to which DIFF lines and periodic summaries are appended, or nil.")
+
+(defvar nmp-log-every 20
+  "Append a summary to `nmp-log-file' every Nth recorded check; 0 = never.")
+
+(defvar nmp--log-session nil
+  "Log file this session has already written its marker to.")
+
 (defvar nmp--row-starts nil
   "Dynamically bound list of positions the caller declares as row starts.")
 
@@ -61,8 +70,30 @@
 (defvar-local nmp--ms-plain-sampled 0.0)
 (defvar-local nmp--diffs 0)
 
+(defun nmp--log-file (text)
+  "Append TEXT, time-stamped with the buffer name, to `nmp-log-file'.
+Errors are swallowed: logging must never break a measurement."
+  (when nmp-log-file
+    (condition-case nil
+        (let ((name (buffer-name)))
+          (unless (equal nmp--log-session nmp-log-file)
+            (setq nmp--log-session nmp-log-file)
+            (write-region (format "%s [nmp] === probe session (pid %d)\n"
+                                  (format-time-string "%F %T") (emacs-pid))
+                          nil nmp-log-file 'append 'silent))
+          (write-region (format "%s [%s] nmp %s\n"
+                                (format-time-string "%F %T") name text)
+                        nil nmp-log-file 'append 'silent))
+      (error nil))))
+
+(defun nmp--maybe-log-summary ()
+  "Append the counters to the log file on every `nmp-log-every'th check."
+  (when (and (> nmp-log-every 0) (zerop (mod nmp--checks nmp-log-every)))
+    (nmp--log-file (format "summary %S" (nmp-stats)))))
+
 (defun nmp--log (text)
-  "Append TEXT to *nmp-log*."
+  "Append TEXT to *nmp-log* and `nmp-log-file'."
+  (nmp--log-file text)
   (with-current-buffer (get-buffer-create "*nmp-log*")
     (goto-char (point-max))
     (insert (format-time-string "%H:%M:%S ") text "\n")))
@@ -118,7 +149,8 @@ Return (RESULT . SWAPPED-P)."
                                  (not (eq (char-before from) ?\n)))
                             (get-text-property from 'line-prefix)
                             (get-text-property from 'wrap-prefix)))
-          (setq res plain))))
+          (setq res plain))
+        (nmp--maybe-log-summary)))
     res))
 
 (defun nmp--around-measure (orig &rest args)
