@@ -539,9 +539,35 @@ next start) :trows :th (the table's row count and height) :valid.")
                           :trows (pagination-rows table page)
                           :th (pagination-height table page)
                           :valid (pagination-valid table)))
-             (res (pagination-observe-fit
-                   table page (face-extra-rows-count rows)
-                   (face-extra-rows-end rows) h h)))
+             (body (plist-get entry :body))
+             ;; A window taller than its rows (the page's margins are
+             ;; not set yet, or the table's height was wrong) has slack
+             ;; below them; its `end' is then read from the partly
+             ;; visible row after them, and measured live it came out
+             ;; about a row earlier than the end of the same window
+             ;; sized to its rows.  Such a read gives the page's size,
+             ;; never its end: the page's own window is resized to the
+             ;; size and read again, which is the end that counts.
+             (slack (and body (> body h)
+                         (< (face-extra-rows-end rows)
+                            (pagination--doc-end table))))
+             (res (cond
+                   ;; The frontier has no end to keep: leave it to the
+                   ;; fitter, whose own window is sized to the rows.
+                   ((and slack (= page (1- (pagination-valid table))))
+                    'skipped)
+                   (slack
+                    (pagination-observe-fit
+                     table page (face-extra-rows-count rows)
+                     (or (plist-get entry :tnext) (face-extra-rows-end rows))
+                     h h))
+                   (t
+                    (pagination-observe-fit
+                     table page (face-extra-rows-count rows)
+                     (face-extra-rows-end rows) h h)))))
+        (when slack
+          (setq entry (append entry (list :slack (or (face-extra-rows-trace rows)
+                                                     t)))))
         (pagination--log (append entry (list :result res)))
         (pagination--count res)
         (when (memq res '(fitted corrected metrics))
@@ -555,9 +581,17 @@ next start) :trows :th (the table's row count and height) :valid.")
   "Ask for an observation when typing made a line wrap or unwrap (WRAP)."
   (when wrap (face-extra-observe-request 'pagination)))
 
+(defvar-local pagination--chars-tick nil
+  "`buffer-chars-modified-tick' when `pagination--on-after-change' last ran.")
+
 (defun pagination--on-after-change (&rest _)
-  "Ask for an observation after a change of the buffer's text."
-  (face-extra-observe-request 'pagination))
+  "Ask for an observation after a change of the buffer's text.
+A change of text properties only (stamps, folds, reveals) leaves the
+characters, and so the pages, as they were: no observation is asked for."
+  (let ((tick (buffer-chars-modified-tick)))
+    (unless (eql tick pagination--chars-tick)
+      (setq pagination--chars-tick tick)
+      (face-extra-observe-request 'pagination))))
 
 ;;;###autoload
 (define-minor-mode pagination-mode
@@ -574,6 +608,7 @@ redisplay.  The owner of the views feeds the table (`pagination-record-fit',
         (unless pagination--table
           (setq pagination--table (pagination-make (current-buffer))))
         (face-extra-observe-attach 'pagination)
+        (setq pagination--chars-tick (buffer-chars-modified-tick))
         (add-hook 'face-extra-post-change-functions
                   #'pagination--on-post-change nil t)
         (add-hook 'after-change-functions #'pagination--on-after-change nil t))
