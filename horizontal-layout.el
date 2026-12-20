@@ -1130,6 +1130,24 @@ stamp widened."
         (setq ordered (butlast ordered)))
       ordered)))
 
+(defun text-align--starts-in-overlay-string-p (lbeg)
+  "Return non-nil when the visual line at LBEG may start inside an overlay string.
+That is the case when an overlay that replaces the text before LBEG
+with a string reaches LBEG: a `display' overlay covering (1- LBEG), or
+an `invisible' overlay with a `before-string' that ends at LBEG (the
+form `org-cite-appear' uses, so that its strings keep the wrap prefix).
+A string that wraps puts its second half on a line whose first buffer
+position is the overlay's end, so a measurement from LBEG misses that
+half.  Overlays with a `before-string' that hide nothing (the
+block-start margin of `horizontal-layout') do not count."
+  (and (> lbeg (point-min))
+       (cl-some (lambda (ov)
+                  (or (overlay-get ov 'display)
+                      (and (= (overlay-end ov) lbeg)
+                           (overlay-get ov 'invisible)
+                           (overlay-get ov 'before-string))))
+                (overlays-at (1- lbeg)))))
+
 (defun text-align--stamp (lbeg lend value &optional precomputed-natural-px)
   "Stamp a margin-aware alignment prefix for the visual line LBEG..LEND.
 
@@ -1354,13 +1372,9 @@ given, is such a stored value and is used as is."
           ;; step; a follow-up pass will compute the correct slack from
           ;; cached overlay word widths.
           (when (and text-align--debug-delete
-                     (> lbeg (point-min))
-                     (cl-some (lambda (ov) (overlay-get ov 'display))
-                              (overlays-at (1- lbeg))))
+                     (text-align--starts-in-overlay-string-p lbeg))
             (message "jd stamp: SKIP display overlay before lbeg=%s" lbeg))
-          (unless (and (> lbeg (point-min))
-                       (cl-some (lambda (ov) (overlay-get ov 'display))
-                                (overlays-at (1- lbeg))))
+          (unless (text-align--starts-in-overlay-string-p lbeg)
             (let ((slack (- zone text-px)))
               (when text-align--debug-delete
                 (message "jd stamp: lbeg=%s lend=%s text-px=%s zone=%s slack=%s edit-beg=%s pre-nat=%s reserved=%s"
@@ -1681,6 +1695,13 @@ inside the line that alters widths without altering the text is not seen."
         (when (and v (not (get-text-property pos text-align--justify-prop)))
           (push (cons 'd (cons (- pos lbeg) v)) sig)))
       (setq pos (next-single-char-property-change pos 'display nil hend)))
+    ;; Overlay `before-string's (org-cite-appear shows its strings so): a
+    ;; changed string changes the line's width and where it wraps.
+    (dolist (ov (overlays-in lbeg hend))
+      (let ((s (overlay-get ov 'before-string)))
+        (when (and (stringp s) (overlay-get ov 'invisible))
+          (push (list 'b (- (overlay-start ov) lbeg) (substring-no-properties s))
+                sig))))
     (sxhash-equal
      (list face-extra--layout-gen
            (let ((win (get-buffer-window (current-buffer))))
