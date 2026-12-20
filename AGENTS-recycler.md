@@ -2003,3 +2003,182 @@ buffer face remaps (heading number strings measured 24 against 22);
 overlay strings, display strings and `(raise N)` are counted;
 `rhc-explain-line` dumps a line's pieces.  The first raise model gave 27
 for footnote rows measured 23.
+
+## Height estimates for the unpaginated tail (2026-12-20, harness only, not run live)
+
+Goal: the pages after the paginated frontier get real starts instead of the
+average-length guess, without laying the document out.  Switch:
+`rvt-estimate-from-heights` (default nil).  Module `pagination-heights.el`.
+
+### Design
+
+- **Row model.**  A row's height is predicted from a signature
+  `(SPACER BLANK ASCENT DESCENT SPECIAL)` (spacer from `line-prefix` /
+  `wrap-prefix`, face ascent/descent, flags for display/overlay strings).
+  A seed formula gives the first guess (`max(spacer, asc+desc)`, blank rows
+  ignore the spacer); a per-buffer signature cache then learns the
+  *most frequent* measured height per signature (policy `mode`).
+- **Units.**  A unit is the rows of one logical line.  Stored as text
+  property `pagination-heights` on its first character: `(GEN WIDTH SIGGEN
+  INV LEN MEASURED ROWS HS OFFS)`.  HS = row heights (integer, `(FIRST . REST)`
+  or vector), OFFS = offsets of rows 1.. from the unit start.  Row starts
+  are stored so that a page that starts or ends mid-paragraph needs no
+  layout.  Estimated units go stale when the signature cache is relearned
+  (SIGGEN); measured units do not.  Edits clear the line and its
+  neighbours; a layout generation or width change stales everything.
+- **Row ends** come from face-extra line records when intact, else one
+  `vertical-motion` (~1.1 ms).
+- **Pages.**  `pagination-heights-estimate-starts` adds whole units while
+  they fit, then breaks inside the unit by rows.  Time-limited
+  (`pagination-heights-estimate-seconds`, 0.04).  `pagination.el` calls it
+  through `pagination-estimate-function` in `pagination-extend-estimates`
+  and fills the rest with the old average.
+- **Delivery in rvt.**  A sync estimate with a 0.01 s budget, plus idle
+  slices (`rvt--heights-prime`, `rvt-heights-slice` 0.15 s) that finish the
+  cold computing, and `rvt--work` calls a slice after each background fit.
+- **Learning.**  `pagination-heights-learn-rows` (from every rvt fit and from
+  the `pagination-rows-read-functions` hook) compares measured rows with the
+  estimate, teaches the signature cache and stores the page's units as
+  measured.
+
+### Debug option: poorly estimated rows
+
+`(setq pagination-heights-debug t)`.  Every row whose estimate differs from
+the measured height (and every unit whose total differs) is logged to the
+ring `pagination-heights-log` (`pagination-heights-log-max`, 300) and, if
+`pagination-heights-log-file` is set, appended as one line per entry.  Entry
+keys: `:kind row|unit :page :start :end :text :sig :est :measured :diff
+:source learned|seed`.  `M-x pagination-heights-report` groups the log by
+signature and lists ambiguous signatures (same signature, different
+measured heights).  Those are the cases to compensate for (a new signature
+feature, or a correction rule).  With the switch off nothing is logged;
+counters (`pagination-heights-stat`) still count.
+
+### Results (harness, 97 pages, measured)
+
+- From an exact frontier a full-deadline estimate gave exact tail starts on
+  100% of pages at four snapshots (92/92, 84/84, 66/66, 36/36); pages seed
+  model only, cold cache: 96/96 exact from exact starts.
+- Policy `max` (bias to the tallest) was exact on only 52/96; `mode`
+  96/96.  `mode` is used.
+- Learning log: 0 poorly estimated rows in 3560 learned (14 signatures) on
+  the test document, so there was nothing to analyse.  The earlier probe
+  saw ambiguous signatures around the footnote region of one document
+  (blank rows 26 vs 19); the debug log is how to see them live.
+- Cost: cold ~3 ms per unit, ~60 ms per page, once per document (units are
+  then kept).  Eager full pagination: 99 s with the estimator on against
+  73 s off (estimator 17 s over 292 calls, learning 5 s over 139).  So when
+  the whole document is paginated at once the estimator is a net cost; its
+  value is the tail the scrollbar and page count show *before* the
+  pagination reaches it.
+- Tail in the table at snapshots: first ~18 pages exact at valid=31 and 61
+  (0 with the switch off); at valid=5 and 13 the table tail was still
+  average-based (0 exact) because the cold computing had not finished.
+- Final table with the switch on: 0 unreadable, 0 chain differences, 0
+  window-start moves, 0 rows-end mismatches (same as off).
+
+### Known gaps
+
+- Display-only changes (org-block-appear reveal, folds beyond the
+  invisible-at-start flag, overlays, org-cite-appear) leave stored units
+  stale until the line is edited or the layout generation bumps.
+- Forced page breaks, widow/orphan control and keep-together are not
+  modelled.
+- Not run live; only in throw-away harness windows.
+- Open: default on or off; whether priming should wait for idle when the
+  whole document is paginated eagerly anyway.
+
+## Lazy pagination: estimate everything, render near point (2026-12-20, harness only, not run live)
+
+Owner's goal: rendering a page is expensive, so the start and the
+background work should not render pages to find page breaks.  Switch:
+`rvt-estimate-pagination` (default t since 2026-12-20; implies `rvt-estimate-from-heights`;
+needs `rvt-measure-frame`; takes effect on `rvt-mode` on).
+
+### What it does
+
+- **Start.**  After the pre-fontify pass (still needed: row heights need
+  faces and spacing stamps) the whole table is estimated from row heights,
+  with no time limit (`rvt--paginate-estimated`).  No page is fitted: no
+  `rvt-initial-pages`, no `rvt--paginate-to` point, no full pass.
+- **Lazy table** (`pagination-set-lazy`).  `valid` stays 1 (only the start
+  of page 0 is exact).  Everything else is a displayed estimate.
+- **Observation corrects.**  `pagination-observe-fit` on a page past the
+  frontier of a lazy table (`pagination--observe-estimated`): ends at the
+  next start -> `same`/`metrics`; ends elsewhere -> `corrected`: the next
+  start becomes where it ended and the starts after it are estimated again
+  from there (`pagination-extend-estimates table FROM`, which keeps the
+  row count and height of pages whose start did not change).  Page ends
+  at the document end -> later pages dropped.
+- **Nothing rendered ahead.**  `rvt--wanted` is nil, so no background
+  fits, no settle pass, no `rvt--ensure-exact` / `rvt--paginate-to` on
+  cursor movement, `rvt-goto-page` just goes to the estimated start.  Only
+  the pool frames render (pages in view plus `rvt-prefetch-pages`).  The
+  footer keeps its `~`; the "(n)" frontier number is hidden.
+- **Learning propagates.**  When what a displayed page showed changed the
+  height model (`pagination-heights--sig-gen`), an idle timer estimates the
+  table again from the frontier (`rvt--lazy-reestimate`); pages whose start
+  moves are re-placed and read again by the usual cascade.  Stale
+  estimated units are priced again from their stored row boundaries
+  without layout (`pagination-heights--reprice`).
+- **Edits.**  `rvt--after-change` forgets the edit page's metrics (its
+  window was sized to the old height and could not show a row the edit
+  made room for; measured: the page ended one row short and the table
+  followed it) and marks the page dirty; after the idle delay
+  `rvt--lazy-refresh` estimates the starts after it again (only edited
+  lines are laid out again; the edited text is fontified first,
+  `pagination-heights--compute`) and asks for another reading.  A
+  correction also schedules up to 3 re-readings in 5 s
+  (`rvt--lazy-verify-later`).
+- **Guard against runaway tables.**  A lazy table estimated from its first
+  page with an estimator that gives nothing used an average page of 1
+  character (a page count of 1216 was seen in a harness run); it now uses
+  the average of the old starts.
+
+### Results (harness `/tmp/rvt-b21.el`, 97-page test document, point at 33%)
+
+All measured on the harness machine at the time; absolute times vary a
+lot with the load of the machine (the same classic pagination took 73 s
+in one run and 20 s in another), so compare within a run.
+
+- Start: 4.9 s in all, of which pre-fontify 2.3 s and the whole-document
+  estimate 0.9 s (cold).  Classic start (8 pages + pages up to point,
+  same run conditions): 5.3 s, then 97 fits (8.4 s of measuring-frame
+  time, 20 s wall) in the background.  Lazy: 0 fits.
+- The initial estimate equalled the exact table (a later `rvt-refresh`):
+  97 of 97 starts.  After visiting pages 60, 90 and 30: still 97/97, 0
+  corrections, 12 `metrics`, 12 `same` observations.
+- After inserting a 14-sentence paragraph on page 31 and waiting 8 s: the
+  table equalled the exact one on 98 of 98 pages (0 mf fits).  Before the
+  forgetting of the edit page's metrics: 85 of 98 (13 pages one row off).
+- Deliberately wrong model (every seed height +1 px; `RVT_BIAS=1`): start
+  count 102 instead of 97; after the visits 98.  Pages whose row
+  signatures had been learned were right, others off by rows (page 30
+  start 53314 against 53836).  So an unlearned signature that is wrong
+  stays wrong until a page using it is shown.  Not a realistic error
+  (the seed model matched on the real document), but it is the failure
+  shape: errors sit in pages never shown, and the shown page is corrected
+  against its own start, not against the true flow from page 0.
+- Classic mode (switch off) still passes `rhc-check-all`: 0 unreadable, 0
+  chain differences.
+- Tests: `test-pagination.el` 61 (9 new lazy ones), `test-pagination-heights.el` 43.
+
+### Known gaps / open
+
+- A page seen only from an estimated start is a valid page but may not
+  be the page a full flow from page 0 would give, if an earlier,
+  never-shown page was mis-estimated.  A model that is exact makes this
+  moot; ambiguous signatures (page 11 of the probe document) are where it
+  would show.
+- `pagination-heights-debug` logs the misestimated rows, which is how to
+  find such signatures.
+- Estimating cold costs about 1 ms per row (layout + features); a text
+  scale or width change stales every unit, so the next estimate is cold
+  again (about a second for 100 pages); the budget
+  `rvt-lazy-estimate-seconds` (1.0) cuts it and the average fills the
+  rest until the next correction.
+- Page 31 correction path was exercised in the harness once (the edit
+  case); the unit tests cover the arithmetic.
+- `rvt-refresh` still fits every page exactly (blocking).
+- `face-extra-render-ahead-mode` (the owner's config) is separate and
+  untouched; it fontifies ahead, it does not paginate.

@@ -75,7 +75,9 @@ whose start, height or row count changed.")
   anchor                                ; an estimated start to keep, or nil
   (pitch 0)                             ; pixel distance between page tops
   tops tops-key                         ; prefix sums, rebuilt on demand
-  (style 'default) areas)               ; constants until styles exist
+  (style 'default) areas                ; constants until styles exist
+  lazy)                                 ; non-nil: estimates are displayed and
+                                        ; corrected by observation
 
 ;;;; Construction and reading
 
@@ -151,6 +153,32 @@ whose start, height or row count changed.")
 (defun pagination-anchor (table)
   "Return the estimated start TABLE keeps among its estimates, or nil."
   (pagination--t-anchor table))
+
+(defun pagination-lazy-p (table)
+  "Return non-nil if TABLE is lazy: its estimated starts are displayed.
+In a lazy table the starts after the frontier come from an estimate of
+the row heights (`pagination-estimate-function') and are not fitted in
+advance.  A displayed page past the frontier is observed all the same:
+when it ends elsewhere than the next start says, that start is replaced
+by where it ended and the estimates after it are made again from there
+\(`pagination-observe-fit').  `pagination-valid' then only counts the
+starts checked in order from the first page."
+  (pagination--t-lazy table))
+
+(defun pagination-set-lazy (table flag)
+  "Make TABLE lazy (see `pagination-lazy-p') if FLAG is non-nil, else not."
+  (setf (pagination--t-lazy table) (and flag t)))
+
+(defun pagination-forget-metrics (table page)
+  "Forget the row count and height of PAGE in TABLE, which are now unknown.
+For a page whose text changed: a view that sizes its window to the page's
+height would otherwise show it a row short and never see the row that
+the change made room for."
+  (when (< -1 page (pagination-count table))
+    (aset (pagination--t-rows table) page 0)
+    (aset (pagination--t-heights table) page nil)
+    (aset (pagination--t-row-sums table) page 0)
+    (run-hook-with-args 'pagination-changed-hook table page)))
 
 (defun pagination-set-anchor (table pos)
   "Ask TABLE to keep an estimated page start at POS, or nil for none.
@@ -240,34 +268,78 @@ the old entries from index TIDX on (none if nil)."
                      (and end (vector end))
                      (and tidx (< tidx n) (cl-subseq starts tidx)))))))
 
-(defun pagination-extend-estimates (table)
+(defvar-local pagination-estimate-function nil
+  "Function that estimates page starts from row heights, or nil.
+Called by `pagination-extend-estimates' in the paginated buffer with the
+table, the start of the frontier page and the end of the buffer.  Returns
+\(STARTS . COMPLETE): STARTS is a list of increasing positions, the starts
+of the pages after the frontier page, as far as it could estimate them (it
+may stop early, when out of time); COMPLETE is non-nil if it reached the
+end of the buffer.  What it leaves is estimated from the average page
+length, starting from its last position.  The owner of the views sets it
+\(see `pagination-heights-estimate-starts').")
+
+(defun pagination-extend-estimates (table &optional from)
   "Replace everything after TABLE's frontier with estimated page starts.
-The estimate is the average length of the pages fitted so far, each
-start moved back to the start of its logical line.  The anchor, if set
-and still ahead of the frontier, is kept as one of the starts, replacing
-the estimates within half an average page of it; otherwise it is
-dropped."
+The first estimates are those of `pagination-estimate-function', if set.
+The rest is the average length of the pages fitted so far, each start
+moved back to the start of its logical line.  The anchor, if set and
+still ahead of the frontier, is kept as one of the starts, replacing the
+estimates within half an average page of it; otherwise it is dropped.
+FROM, a page index, replaces the frontier: the starts up to FROM are
+kept and those after it estimated from its start (used by a lazy table,
+see `pagination-lazy-p', which keeps the row count and height of a page
+whose start did not change)."
   (let* ((starts (pagination--t-starts table))
-         (v (pagination--t-valid table))
+         (v (if from (1+ from) (pagination--t-valid table)))
          (s0 (aref starts 0))
          (frontier (aref starts (1- v)))
          (pmax (pagination--doc-end table))
-         (avg (max 1.0 (/ (float (- frontier s0)) (max 1 (1- v)))))
-         (k (max 0 (1- (ceiling (- pmax frontier) avg))))
-         (prev frontier)
+         ;; The average page length: of the pages before the frontier, or,
+         ;; when they are too few to say (a lazy table estimated from its
+         ;; first page), of the starts the table had.
+         (avg (max 1.0 (if (and (pagination--t-lazy table) (< v 4)
+                                (> (length starts) 2))
+                           (/ (float (- (aref starts (1- (length starts))) s0))
+                              (1- (length starts)))
+                         (/ (float (- frontier s0)) (max 1 (1- v))))))
+         (old (and (pagination--t-lazy table)
+                   (let ((h (make-hash-table :test #'eql)))
+                     (cl-loop for i from v below (length starts)
+                              do (puthash (aref starts i)
+                                          (list (aref (pagination--t-heights table) i)
+                                                (aref (pagination--t-rows table) i)
+                                                (aref (pagination--t-row-sums table) i))
+                                          h))
+                     h)))
          (anchor (pagination--t-anchor table))
-         (est nil))
+         (est nil)
+         (complete nil)
+         (base frontier))
     (with-current-buffer (pagination--t-buffer table)
-      (save-excursion
-        (save-restriction
-          (widen)
-          (dotimes (i k)
-            (goto-char (min pmax (round (+ frontier (* (1+ i) avg)))))
-            (let ((b (line-beginning-position)))
-              (when (and (> b prev) (< b pmax))
-                (push b est)
-                (setq prev b)))))))
-    (setq est (nreverse est))
+      (when pagination-estimate-function
+        (let ((r (ignore-errors
+                   (funcall pagination-estimate-function table frontier pmax))))
+          (setq complete (cdr-safe r))
+          ;; Keep only increasing starts inside the buffer.
+          (let ((prev frontier) ok)
+            (dolist (s (car-safe r))
+              (when (and (> s prev) (< s pmax)) (push s ok) (setq prev s)))
+            (setq est (nreverse ok))))
+        (when est (setq base (car (last est)))))
+      (let* ((k (if complete 0 (max 0 (1- (ceiling (- pmax base) avg)))))
+             (prev base)
+             (more nil))
+        (save-excursion
+          (save-restriction
+            (widen)
+            (dotimes (i k)
+              (goto-char (min pmax (round (+ base (* (1+ i) avg)))))
+              (let ((b (line-beginning-position)))
+                (when (and (> b prev) (< b pmax))
+                  (push b more)
+                  (setq prev b))))))
+        (setq est (append est (nreverse more)))))
     (when anchor
       (if (and (> anchor frontier) (< anchor pmax))
           (setq est (sort (cons anchor
@@ -276,18 +348,21 @@ dropped."
                                  est))
                           #'<))
         (setf (pagination--t-anchor table) nil)))
-    (let ((m (length est)))
+    (let* ((m (length est))
+           (kept (mapcar (lambda (s) (and old (gethash s old))) est)))
       (setf (pagination--t-starts table)
             (vconcat (cl-subseq starts 0 v) est)
             (pagination--t-heights table)
             (vconcat (cl-subseq (pagination--t-heights table) 0 v)
-                     (make-vector m nil))
+                     (if old (mapcar #'car kept) (make-vector m nil)))
             (pagination--t-rows table)
             (vconcat (cl-subseq (pagination--t-rows table) 0 v)
-                     (make-vector m 0))
+                     (if old (mapcar (lambda (k) (or (nth 1 k) 0)) kept)
+                       (make-vector m 0)))
             (pagination--t-row-sums table)
             (vconcat (cl-subseq (pagination--t-row-sums table) 0 v)
-                     (make-vector m 0))))
+                     (if old (mapcar (lambda (k) (or (nth 2 k) 0)) kept)
+                       (make-vector m 0)))))
     (run-hook-with-args 'pagination-changed-hook table v)))
 
 (defun pagination--complete (table v)
@@ -401,12 +476,62 @@ KEY is `fitted', `corrected', `metrics', `same', `skipped' or `stale'."
   "Add one to the counter KEY."
   (puthash key (1+ (pagination-stat key)) pagination--stats))
 
+(defun pagination--observe-estimated (table page lines end h sum)
+  "Apply what was seen of PAGE of the lazy TABLE, whose start is an estimate.
+PAGE is past the frontier.  Results: `same' and `metrics' as in
+`pagination-observe-fit' when the page ends at the next start; `corrected'
+when it ends elsewhere (the next start becomes END, the starts after it
+are estimated again from there, `valid' is unchanged); `skipped' when END
+is no use (not after the page's start)."
+  (let* ((starts (pagination--t-starts table))
+         (n (length starts))
+         (pmax (pagination--doc-end table))
+         (next (and (< (1+ page) n) (aref starts (1+ page)))))
+    (cond
+     ((or (>= page n) (<= end (aref starts page))) 'skipped)
+     ((if next (= end next) (>= end pmax))
+      (if (and (eql lines (aref (pagination--t-rows table) page))
+               (eql h (aref (pagination--t-heights table) page)))
+          'same
+        (aset (pagination--t-rows table) page lines)
+        (aset (pagination--t-heights table) page h)
+        (aset (pagination--t-row-sums table) page sum)
+        (run-hook-with-args 'pagination-changed-hook table page)
+        'metrics))
+     (t
+      (aset (pagination--t-rows table) page lines)
+      (aset (pagination--t-heights table) page h)
+      (aset (pagination--t-row-sums table) page sum)
+      (cond
+       ((>= end pmax)
+        ;; The page reaches the end of the buffer: there are no more.
+        (let ((k (1+ page)))
+          (setf (pagination--t-starts table) (cl-subseq starts 0 k)
+                (pagination--t-heights table) (cl-subseq (pagination--t-heights table) 0 k)
+                (pagination--t-rows table) (cl-subseq (pagination--t-rows table) 0 k)
+                (pagination--t-row-sums table) (cl-subseq (pagination--t-row-sums table) 0 k))
+          (run-hook-with-args 'pagination-changed-hook table page)))
+       (t
+        (if next
+            (aset starts (1+ page) end)
+          (setf (pagination--t-starts table) (vconcat starts (vector end))
+                (pagination--t-heights table) (vconcat (pagination--t-heights table) (vector nil))
+                (pagination--t-rows table) (vconcat (pagination--t-rows table) (vector 0))
+                (pagination--t-row-sums table) (vconcat (pagination--t-row-sums table) (vector 0))))
+        (aset (pagination--t-rows table) (1+ page) 0)
+        (aset (pagination--t-heights table) (1+ page) nil)
+        (aset (pagination--t-row-sums table) (1+ page) 0)
+        (pagination-extend-estimates table (1+ page))))
+      'corrected))))
+
 (defun pagination-observe-fit (table page lines end h sum)
   "Apply what was seen of PAGE in TABLE; return what it meant.
 LINES, H and SUM are its row count, height and summed row heights, END
 the end of its last whole row.  The page must have been displayed from
 its recorded start.  Results:
-`skipped'   the start of PAGE is an estimate, nothing can be said;
+`skipped'   the start of PAGE is an estimate, nothing can be said (in a lazy
+            table the page is taken as it is displayed instead, see
+            `pagination--observe-estimated');
 `fitted'    PAGE is the frontier: it is fitted now (`pagination-record-fit');
 `same'      PAGE ends where the next page starts, with the same size;
 `metrics'   it ends there but its row count or height differ: updated;
@@ -417,7 +542,9 @@ its recorded start.  Results:
             the neighbouring starts are they dropped for fresh estimates."
   (let ((v (pagination--t-valid table)))
     (cond
-     ((>= page v) 'skipped)
+     ((>= page v) (if (pagination--t-lazy table)
+                      (pagination--observe-estimated table page lines end h sum)
+                    'skipped))
      ((= page (1- v))
       (if (and (pagination--t-complete table)
                (>= end (pagination--doc-end table))
@@ -488,6 +615,13 @@ Called with the table, the page and the result (`fitted', `corrected' or
 `metrics', see `pagination-observe-fit').  The owner of the views uses it
 to bring them in line (rebuild a host, move frames).")
 
+(defvar pagination-rows-read-functions nil
+  "Abnormal hook run for each page window an observation read.
+Called with the window, the `face-extra-rows' read of it and the page
+index, in the paginated buffer, before the table is updated.  For
+listeners that learn from displayed pages (the row height model of
+`pagination-heights').  An error in a function is reported and ignored.")
+
 (defun pagination-table (&optional buffer)
   "Return the page table of BUFFER (default current), or nil."
   (buffer-local-value 'pagination--table (or buffer (current-buffer))))
@@ -526,6 +660,8 @@ next start) :trows :th (the table's row count and height) :valid.")
                  :wstart (face-extra-rows-start rows)
                  :tstart (and table page (< page (pagination-count table))
                               (pagination-start table page)))))
+      (with-demoted-errors "pagination-rows-read-functions: %S"
+        (run-hook-with-args 'pagination-rows-read-functions window rows page))
       (let* ((h (face-extra-rows-height rows))
              (entry (list :time (float-time) :page page
                           :wstart (face-extra-rows-start rows)

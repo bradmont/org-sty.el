@@ -20,6 +20,7 @@ SUITES=(
     test/test-org-sty.el
     test/test-horizontal-layout.el
     test/test-pagination.el
+    test/test-pagination-heights.el
 )
 
 FAILED=0

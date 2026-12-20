@@ -419,6 +419,91 @@ Binds `table' to a fresh page table of the buffer."
     (should (eq (pagination-observe-fit table 2 5 301 100 90) 'skipped))
     (should (equal (pg-test-starts table) '(1 101 201)))))
 
+;;; Lazy tables: displayed estimates are observed and corrected
+
+(defun pg-test-estimator (page-len)
+  "An estimator whose pages are PAGE-LEN characters long."
+  (lambda (_table from pmax)
+    (cons (cl-loop for s = (+ from page-len) then (+ s page-len)
+                   while (< s pmax) collect s)
+          t)))
+
+(defmacro pg-test-with-lazy-table (&rest body)
+  "Run BODY with a lazy table `table' over 1000 characters, 100 per page."
+  `(pg-test-with-doc 1000
+     (setq pagination-estimate-function (pg-test-estimator 100))
+     (pagination-set-lazy table t)
+     (pagination-extend-estimates table)
+     ,@body))
+
+(ert-deftest pg/lazy/estimates-fill-the-table-and-valid-stays-1 ()
+  (pg-test-with-lazy-table
+    (should (pagination-lazy-p table))
+    (should (equal (pg-test-starts table)
+                   '(1 101 201 301 401 501 601 701 801 901)))
+    (should (= (pagination-valid table) 1))))
+
+(ert-deftest pg/lazy/extend-from-keeps-earlier-starts-and-metrics ()
+  (pg-test-with-lazy-table
+    (pagination-observe-fit table 5 4 601 90 90)
+    (pagination-observe-fit table 6 4 701 91 91)
+    (pagination-extend-estimates table 4)
+    ;; same starts again: what was seen of those pages is kept
+    (should (= (pagination-height table 5) 90))
+    (should (= (pagination-height table 6) 91))
+    (setq pagination-estimate-function (pg-test-estimator 120))
+    (pagination-extend-estimates table 4)
+    (should (equal (pg-test-starts table)
+                   '(1 101 201 301 401 521 641 761 881)))
+    ;; page 5 starts at 521 now: no old data there
+    (should-not (pagination-height table 5))))
+
+(ert-deftest pg/lazy/average-from-the-first-page-uses-the-old-starts ()
+  "An estimator that gives nothing must not leave pages of one character."
+  (pg-test-with-lazy-table
+    (setq pagination-estimate-function (lambda (&rest _) nil))
+    (pagination-extend-estimates table)
+    (should (<= (pagination-count table) 12))
+    (should (>= (pagination-count table) 8))))
+
+(ert-deftest pg/lazy/page-ending-at-the-next-start-is-same-then-metrics ()
+  (pg-test-with-lazy-table
+    (should (eq (pagination-observe-fit table 5 4 601 90 90) 'metrics))
+    (should (= (pagination-rows table 5) 4))
+    (should (eq (pagination-observe-fit table 5 4 601 90 90) 'same))
+    (should (= (pagination-valid table) 1))))
+
+(ert-deftest pg/lazy/a-wrong-next-start-is-corrected-and-the-tail-estimated-again ()
+  (pg-test-with-lazy-table
+    (should (eq (pagination-observe-fit table 5 4 590 90 90) 'corrected))
+    (should (equal (pg-test-starts table)
+                   '(1 101 201 301 401 501 590 690 790 890 990)))
+    (should (= (pagination-valid table) 1))
+    (should (= (pagination-rows table 5) 4))
+    (should (= (pagination-rows table 6) 0))))
+
+(ert-deftest pg/lazy/the-last-page-may-need-a-new-start ()
+  (pg-test-with-lazy-table
+    (should (eq (pagination-observe-fit table 9 4 950 90 90) 'corrected))
+    (should (= (pagination-start table 10) 950))
+    (should (= (pagination-count table) 11))))
+
+(ert-deftest pg/lazy/a-page-that-reaches-the-end-drops-the-later-ones ()
+  (pg-test-with-lazy-table
+    (should (eq (pagination-observe-fit table 7 4 1001 90 90) 'corrected))
+    (should (= (pagination-count table) 8))))
+
+(ert-deftest pg/lazy/an-end-before-the-start-is-no-use ()
+  (pg-test-with-lazy-table
+    (should (eq (pagination-observe-fit table 5 0 501 0 0) 'skipped))
+    (should (= (pagination-count table) 10))))
+
+(ert-deftest pg/lazy/non-lazy-tables-still-skip ()
+  (pg-test-with-doc 1000
+    (pg-test-set table '(1 101 201) :valid 2)
+    (should-not (pagination-lazy-p table))
+    (should (eq (pagination-observe-fit table 2 5 301 100 90) 'skipped))))
+
 (ert-deftest pg/observe-fit/frontier-is-fitted ()
   (pg-test-with-doc 1000
     (pg-test-set table '(1 101 201) :valid 2)

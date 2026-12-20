@@ -76,6 +76,7 @@
 (require 'cl-lib)
 (require 'pcase)
 (require 'pagination)
+(require 'pagination-heights)
 
 (defgroup rvt nil "Recycler-view pagination experiment." :group 'tools)
 
@@ -1549,12 +1550,148 @@ naming why the frame could not answer."
                       ;; rows too early live); the end is N screen rows
                       ;; down from the start (`rvt--mf-end').
                       (setq end (rvt--mf-end win from n end))
+                      (rvt--heights-learn win rows)
                       (if (and (> rvt-mf-exact-sample 0)
                                (zerop (mod (cl-incf rvt--mf-fit-n)
                                            rvt-mf-exact-sample)))
                           (progn (rvt--mf-count 'exact-checked)
                                  (rvt--mf-exact win from n end h rows))
                         (list n end h h))))))))))))))))
+
+(defcustom rvt-estimate-from-heights nil
+  "Non-nil: estimate the page starts after the frontier from row heights.
+The pages not fitted yet then get starts from the heights of their rows
+\(`pagination-heights-estimate-starts', in the measuring frame's window)
+instead of the average page length, and every fit and every observed
+page teaches the height model (`pagination-heights-learn-rows').  Off by
+default: not yet checked live.  Set `pagination-heights-debug' to log the
+rows whose height was estimated wrongly (`pagination-heights-report').
+Takes effect when `rvt-mode' is switched on."
+  :type 'boolean :group 'rvt)
+
+(defcustom rvt-estimate-pagination t
+  "Non-nil: paginate by estimate and render only the pages near point.
+At start the whole table is estimated from row heights (no page is
+rendered to find where it ends), and nothing is rendered ahead of the
+view: no background fits, no full pass, no settling.  Pages are rendered
+when they are in view (and `rvt-prefetch-pages' beside them); what the
+display shows of a page is read back, and a page that ends elsewhere than
+the table said replaces the next start, and the starts after it are
+estimated again from there.  Errors are corrected where you look, not
+before.  The footer keeps its tilde (the page count is an estimate).
+Implies `rvt-estimate-from-heights'; needs `rvt-measure-frame'.
+`rvt-refresh' still paginates exactly (rendering every page).  Takes
+effect when `rvt-mode' is switched on."
+  :type 'boolean :group 'rvt)
+
+(defcustom rvt-lazy-estimate-seconds 1.0
+  "Seconds a lazy table may spend estimating the pages after a correction.
+Whatever the row heights have not covered by then is estimated from the
+average page length, until the next correction.  At start there is no
+limit (`rvt--paginate-estimated')."
+  :type 'number :group 'rvt)
+
+(defvar rvt--lazy-sig-gen)
+(defvar rvt--lazy-timer)
+(defvar rvt--lazy-dirty)
+(defvar rvt--lazy-verify-timer)
+(defvar rvt--lazy-verifies)
+(defvar rvt--heights-budget nil
+  "Seconds the height estimate may take, overriding the usual budget, or nil.")
+
+(defun rvt--lazy-p ()
+  "Non-nil if the page table is lazy: estimated, not rendered ahead."
+  (and rvt--table (pagination-lazy-p rvt--table)))
+
+(defun rvt--heights-on-p ()
+  "Non-nil if the row height model is in use."
+  (or rvt-estimate-from-heights rvt-estimate-pagination))
+
+(defvar rvt--advancing)
+(defvar rvt--heights-timer nil
+  "Idle timer that primes the row heights ahead of the frontier, or nil.")
+
+(defun rvt--heights-window ()
+  "The window the height estimate lays rows out in, or nil."
+  (let ((win (and (frame-live-p rvt--mf) (frame-root-window rvt--mf))))
+    (and win (window-live-p win) (eq (window-buffer win) rvt--doc)
+         (integerp rvt--page-px) win)))
+
+(defun rvt--heights-schedule ()
+  "Arrange for `rvt--heights-prime' to run when Emacs is idle."
+  (unless (memq rvt--heights-timer timer-idle-list)
+    (setq rvt--heights-timer
+          (run-with-idle-timer 0.15 nil #'rvt--heights-prime))))
+
+(defcustom rvt-heights-slice 0.15
+  "Seconds of row-height work per slice of `rvt--heights-prime'.
+A cold page costs about 60 ms (measured), so a document of 100 pages takes
+about 6 s in all, spread over the background fits and idle time."
+  :type 'number :group 'rvt)
+
+(defun rvt--heights-estimate (_table from _pmax)
+  "Estimate the starts of the pages after the frontier page that starts at FROM.
+The `pagination-estimate-function' of the document while
+`rvt-estimate-from-heights' is on.  Uses the measuring frame's window,
+once it exists; nil (the average-length estimate) before.  It only uses
+heights that are already stored (10 ms of cold work at most, so a fit is
+not slowed down); the rest of the document's rows are laid out in slices
+by `rvt--heights-prime', and what it could not estimate is left to the
+average-length guess meanwhile."
+  (let ((win (rvt--heights-window)))
+    (when win
+      (let* ((pagination-heights-estimate-seconds
+              (or rvt--heights-budget
+                  (if (rvt--lazy-p) rvt-lazy-estimate-seconds 0.01)))
+             (r (pagination-heights-estimate-starts win from rvt--page-px)))
+        (unless (or (cdr r) (rvt--lazy-p)) (rvt--heights-schedule))
+        r))))
+
+(defun rvt--heights-prime-now ()
+  "Do one slice of row-height work ahead of the frontier; non-nil if more is due.
+When the estimate reaches the end of the document the table's tail is
+estimated again from the stored heights (fast), which is the point of all
+this.  Nothing is done while a fit is under way, when the table is
+complete, or when its tail is the old exact one (after an edit)."
+  (when (and (rvt--heights-on-p) (buffer-live-p rvt--doc)
+             (buffer-local-value 'rvt-mode rvt--doc)
+             rvt--table (not rvt--advancing) (not (rvt--lazy-p))
+             (not (pagination-complete-p rvt--table))
+             (not (pagination-tail-exact-p rvt--table)))
+    (with-current-buffer rvt--doc
+      (let ((win (rvt--heights-window))
+            (before (pagination-heights-stat :units-computed)))
+        (when win
+          (let* ((pagination-heights-estimate-seconds rvt-heights-slice)
+                 (r (condition-case err
+                        (pagination-heights-estimate-starts
+                         win (pagination-frontier-start rvt--table) rvt--page-px)
+                      (error (setq rvt--mf-last-error err) nil))))
+            (cond
+             ((cdr r) (pagination-extend-estimates rvt--table) nil)
+             (t (> (pagination-heights-stat :units-computed) before)))))))))
+
+(defun rvt--heights-prime ()
+  "Idle-timer function: a slice of `rvt--heights-prime-now', and another if due."
+  (setq rvt--heights-timer nil)
+  (when (rvt--heights-prime-now) (rvt--heights-schedule)))
+
+(defun rvt--heights-learn (win rows)
+  "Teach the height model what ROWS, read from WIN, show; never signal."
+  (when (rvt--heights-on-p)
+    (condition-case err
+        (with-current-buffer (window-buffer win)
+          (pagination-heights-learn-rows
+           win rows (and rvt--table
+                         (pagination-page-at rvt--table
+                                             (face-extra-rows-start rows)))))
+      (error (setq rvt--mf-last-error err) nil))))
+
+(defun rvt--heights-on-rows (window rows page)
+  "`pagination-rows-read-functions' member: learn from a displayed page."
+  (ignore page)
+  (rvt--heights-learn window rows)
+  (rvt--lazy-schedule))
 
 (defvar rvt--mf-rows-secs (list 0.0 0.0)
   "Seconds spent in the narrowed and in the plain rows-down, `rvt--mf-end'.")
@@ -1821,6 +1958,18 @@ argument is ignored."
       (rvt--advance)
       (cl-incf i))))
 
+(defun rvt--paginate-estimated ()
+  "Start the pagination over for a lazy table: estimate every page, fit none.
+The starts come from the heights of the rows (`pagination-heights'), laid
+out in the measuring frame's window once, without limit of time (about
+60 ms a page, measured, against about 0.75 s for rendering a page).  The
+pages are rendered, and corrected, only when they are shown."
+  (rvt--prepare-geometry)
+  (rvt--reset-pagination)
+  (let ((rvt--heights-budget 600.0))
+    (pagination-extend-estimates rvt--table))
+  (setq rvt--lazy-sig-gen (buffer-local-value 'pagination-heights--sig-gen rvt--doc)))
+
 (defun rvt--paginate-to (pos)
   "Fit pages, blocking, until the page holding POS is exact."
   (when (and (not (pagination-complete-p rvt--table))
@@ -1848,8 +1997,9 @@ argument is ignored."
     (rvt--advance)))
 
 (defun rvt--wanted ()
-  "Number of exact page starts that should exist now, or nil if complete."
-  (unless (pagination-complete-p rvt--table)
+  "Number of exact page starts that should exist now, or nil if complete.
+Always nil for a lazy table: nothing is fitted ahead."
+  (unless (or (pagination-complete-p rvt--table) (rvt--lazy-p))
     (let ((l rvt-lookahead-pages))
       (if (or (eq l t) rvt--full-pass)
           most-positive-fixnum
@@ -1912,6 +2062,87 @@ Keeps the viewer's scroll position, and places the page frames."
   "Number of window starts `rvt--place' has set.
 Each makes that page window lay its text out again.")
 
+(defvar rvt--lazy-sig-gen nil
+  "Generation of the row height model when the table was last estimated whole.")
+
+(defvar rvt--lazy-timer nil "Idle timer for `rvt--lazy-reestimate', or nil.")
+(defvar rvt--lazy-dirty nil
+  "Earliest page whose following estimates an edit made stale, or nil.")
+
+(defun rvt--lazy-reestimate ()
+  "Estimate a lazy table all again if the row height model has learned.
+A page that is shown is corrected where it ends, but a page that was
+never shown keeps the start the old model gave it, and an error there
+carries on through every page after it.  When what was seen changed the
+model (`pagination-heights--sig-gen'), the table is estimated again from
+its frontier, with the better model; pages in view whose start moves are
+placed and read again by the usual cascade.  Run from an idle timer
+\(`rvt--lazy-schedule'), so not in the middle of an observation."
+  (setq rvt--lazy-timer nil)
+  (when (and (buffer-live-p rvt--doc) (rvt--lazy-p)
+             (with-current-buffer rvt--doc
+               (not (eql rvt--lazy-sig-gen pagination-heights--sig-gen))))
+    (with-current-buffer rvt--doc
+      (setq rvt--lazy-sig-gen pagination-heights--sig-gen)
+      (let ((rvt--heights-budget (max 3.0 rvt-lazy-estimate-seconds))
+            (old-n (pagination-count rvt--table)) (old-k (rvt--k)))
+        (pagination-extend-estimates rvt--table)
+        (rvt--note "model changed: table estimated again, %d -> %d pages"
+                   old-n (pagination-count rvt--table))
+        (rvt--sync-pages old-n old-k)))))
+
+(defun rvt--lazy-refresh ()
+  "Estimate the starts after the page an edit touched again (lazy table).
+Uses the row heights, of which only the edited lines are computed anew."
+  (let ((dirty rvt--lazy-dirty))
+    (setq rvt--lazy-dirty nil)
+    (when (and dirty (buffer-live-p rvt--doc) (rvt--lazy-p))
+      (let ((idx (min (max dirty (1- (pagination-valid rvt--table)))
+                      (1- (pagination-count rvt--table))))
+            (old-n (pagination-count rvt--table)) (old-k (rvt--k))
+            (rvt--heights-budget (max 3.0 rvt-lazy-estimate-seconds)))
+        (with-current-buffer rvt--doc
+          (pagination-extend-estimates rvt--table idx))
+        (rvt--note "edit: starts after page %d estimated again, %d -> %d pages"
+                   idx old-n (pagination-count rvt--table))
+        (rvt--sync-pages old-n old-k)
+        ;; The pages in view were first read right after the edit, before
+        ;; its stamps settled (measured: a page end 47 characters off);
+        ;; read them again now that Emacs has been idle.
+        (face-extra-observe-request 'pagination rvt--doc)))))
+
+(defvar rvt--lazy-verify-timer nil "Idle timer for `rvt--lazy-verify', or nil.")
+(defvar rvt--lazy-verifies nil
+  "(COUNT . TIME): verifications asked for since TIME, see `rvt--lazy-verify-later'.")
+
+(defun rvt--lazy-verify ()
+  "Idle-timer function: read the pages in view again."
+  (setq rvt--lazy-verify-timer nil)
+  (when (and (buffer-live-p rvt--doc) (rvt--lazy-p))
+    (face-extra-observe-request 'pagination rvt--doc)))
+
+(defun rvt--lazy-verify-later ()
+  "After a correction, read the pages in view once more when Emacs is idle.
+A page read just after it changed can show a transient state (measured
+after an edit: its last row 47 characters short of what it showed a
+moment later), and the correction made from it would leave the page
+showing a row that the next page starts with too.  At most 3 readings
+in 5 seconds, so that a window that never settles cannot loop."
+  (let ((now (float-time)))
+    (when (or (null rvt--lazy-verifies) (> (- now (cdr rvt--lazy-verifies)) 5.0))
+      (setq rvt--lazy-verifies (cons 0 now)))
+    (when (and (< (car rvt--lazy-verifies) 3) (not (timerp rvt--lazy-verify-timer)))
+      (cl-incf (car rvt--lazy-verifies))
+      (setq rvt--lazy-verify-timer
+            (run-with-idle-timer 0.4 nil #'rvt--lazy-verify)))))
+
+(defun rvt--lazy-schedule ()
+  "Ask for `rvt--lazy-reestimate' when idle, if the model changed."
+  (when (and (rvt--lazy-p) (not (timerp rvt--lazy-timer))
+             (not (eql rvt--lazy-sig-gen
+                       (buffer-local-value 'pagination-heights--sig-gen rvt--doc))))
+    (setq rvt--lazy-timer (run-with-idle-timer 0 nil #'rvt--lazy-reestimate))))
+
 (defun rvt--on-observed (table page result)
   "Follow a page table change made by an observation (`pagination-observed-hook').
 A fitted or corrected page moves later starts, so the page frames are
@@ -1919,6 +2150,8 @@ placed again; `rvt--place' sets only the windows whose start changed,
 and each of those is read again after its redisplay, which carries a
 correction on to the next displayed page."
   (let ((t0 (float-time)) (s0 rvt--starts-set))
+    (when (and (eq result 'corrected) (rvt--lazy-p))
+      (rvt--lazy-verify-later))
     (when (memq result '(fitted corrected))
       (when (>= (pagination-valid table) rvt--edit-target)
         (setq rvt--edit-target 0))
@@ -1942,6 +2175,9 @@ edit or scroll schedules it again."
     (cond
      (rvt--advancing (rvt--schedule 0.2))
      ((input-pending-p) (rvt--schedule 0.5))
+     ((and (rvt--lazy-p) rvt--lazy-dirty)
+      (condition-case err (rvt--lazy-refresh)
+        (error (message "rvt: estimate after edit failed: %S" err))))
      ((rvt--more-work-p)
       (condition-case err
           (let ((old-n (pagination-count rvt--table)) (old-k (rvt--k)))
@@ -1953,6 +2189,7 @@ edit or scroll schedules it again."
             ;; the view on it while the cursor waits for the exact ones.
             (when (and (pagination-anchor rvt--table) rvt--need-pos)
               (with-current-buffer rvt--doc (rvt--follow t)))
+            (rvt--heights-prime-now)
             (when (rvt--more-work-p) (rvt--schedule 0.05)))
         (error (message "rvt: background pagination failed: %S" err)))))
     ;; The view was waiting for exact pages up to a position: now it has
@@ -1987,6 +2224,7 @@ this (for a battery)."
 (defun rvt--arm-settle ()
   "Start the `rvt-settle-delay' timer if pagination is unfinished and idle."
   (when (and rvt-settle-delay (not (pagination-complete-p rvt--table)) (not rvt--full-pass)
+             (not (rvt--lazy-p))
              (not (timerp rvt--settle-timer))
              (not (rvt--more-work-p)))
     (setq rvt--settle-timer
@@ -2222,6 +2460,7 @@ coordinate of the window top: the scroll offset less the header height."
                               (if (pagination-complete-p rvt--table) "" "~")
                               (pagination-count rvt--table)
                               (if (and (not (pagination-complete-p rvt--table))
+                                       (not (rvt--lazy-p))
                                        (< (pagination-valid rvt--table)
                                           (pagination-count rvt--table)))
                                   (format " (%d)" (pagination-valid rvt--table))
@@ -2419,6 +2658,7 @@ nearest row of the page."
 EDITING non-nil (the text just changed) never paginates here: the
 background work does, after the idle delay."
   (when (and (not (pagination-complete-p rvt--table))
+             (not (rvt--lazy-p))        ; estimates are displayed as they are
              (>= pt (pagination-frontier-start rvt--table)))
     (cond
      (editing nil)
@@ -2450,6 +2690,7 @@ there would survive the rejoin of the old pagination as a bogus page."
   "Point is not shown (its row is below the sheet): let pagination catch up.
 Return non-nil if the view was changed to show it meanwhile."
   (when (and (not (pagination-complete-p rvt--table))
+             (not (rvt--lazy-p))
              (>= (point) (pagination-frontier-start rvt--table)))
     (setq rvt--need-pos (point))
     (rvt--schedule-soon 0.1)
@@ -2667,6 +2908,7 @@ while; nothing to wait for once the background pass has finished."
   (unless (rvt--here-p) (user-error "Not in the paginated document"))
   (let ((n (max 1 n)) (old-n (pagination-count rvt--table)) (old-k (rvt--k)))
     (when (and (not (pagination-complete-p rvt--table))
+               (not (rvt--lazy-p))
                (< (pagination-valid rvt--table) n))
       (message "rvt: paginating to page %d..." n)
       (while (and (not (pagination-complete-p rvt--table))
@@ -3392,6 +3634,21 @@ for `rvt-repaginate-delay' seconds."
                (l rvt-lookahead-pages))
           (rvt--note "text change %d..%d (%d replaced): edit page %S, valid %d -> %d"
                      beg end len p v (pagination-valid rvt--table))
+          (when (rvt--lazy-p)
+            ;; The starts after the edit moved with the text, which is right
+            ;; only if no row count changed; they are estimated again, from
+            ;; the page the edit is in (or the one before it, for text
+            ;; that can flow back), when Emacs is idle (`rvt--lazy-refresh').
+            (let* ((ep (pagination-page-at rvt--table beg))
+                   ;; Its window is sized to the page's old height: it
+                   ;; could not show a row the edit made room for.
+                   (_ (pagination-forget-metrics rvt--table ep))
+                   (ep (if (and (> ep 0)
+                                (< (- beg (pagination-start rvt--table ep))
+                                   pagination--backflow-chars))
+                           (1- ep)
+                         ep)))
+              (setq rvt--lazy-dirty (min ep (or rvt--lazy-dirty ep)))))
           (when p
             (setq rvt--edit-target
                   (max rvt--edit-target
@@ -3531,8 +3788,14 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
   (with-current-buffer rvt--doc
     (pagination-mode 1)
     (setq pagination-windows-function #'rvt--page-windows)
-    (add-hook 'pagination-observed-hook #'rvt--on-observed nil t))
+    (add-hook 'pagination-observed-hook #'rvt--on-observed nil t)
+    (when (rvt--heights-on-p)
+      (pagination-heights-enable)
+      (setq pagination-estimate-function #'rvt--heights-estimate)
+      (add-hook 'pagination-rows-read-functions #'rvt--heights-on-rows nil t)))
   (setq rvt--table (pagination-table rvt--doc))
+  (pagination-set-lazy rvt--table (and rvt-estimate-pagination
+                                       rvt-measure-frame t))
   (dolist (f rvt--reveal-functions)
     (when (fboundp f) (advice-add f :around #'rvt--no-reveal)))
   (let ((t0 (float-time)))
@@ -3549,13 +3812,18 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
     (rvt--tr "after prepare-geometry" t)
     (rvt--prefontify)
     (rvt--tr "after prefontify" t)
-    (rvt--paginate-initial)
-    (rvt--tr "after initial pages" t)
-    ;; The page holding point must be exact before it is shown.
-    (rvt--paginate-to rvt--start-pos)
-    (rvt--tr "after paginate-to" t)
+    (if (rvt--lazy-p)
+        (progn
+          (rvt--paginate-estimated)
+          (rvt--tr "after estimated pagination" t))
+      (rvt--paginate-initial)
+      (rvt--tr "after initial pages" t)
+      ;; The page holding point must be exact before it is shown.
+      (rvt--paginate-to rvt--start-pos)
+      (rvt--tr "after paginate-to" t))
     (setq rvt--initial-secs (- (float-time) t0)))
   (setq rvt--full-pass (and rvt-paginate-all-on-start
+                            (not (rvt--lazy-p))
                             (not (pagination-complete-p rvt--table)))
         rvt--verify-pending t)
   (rvt--build-host)
@@ -3586,9 +3854,10 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
     (message "rvt: %s%d pages (%d exact, %.1f s, of which %.1f s fontifying); sheet %d x %d px (margins %d top, %d bottom; text %d; zoom %.2f; rvt-page-height-px=%S); lines per page %d..%d; pitch %d px (%d host lines of %d px)"
              (if (pagination-complete-p rvt--table) "" "~")
              (pagination-count rvt--table)
-             (if (pagination-complete-p rvt--table)
-                 (pagination-count rvt--table)
-               (1- (pagination-valid rvt--table)))
+             (cond ((pagination-complete-p rvt--table)
+                    (pagination-count rvt--table))
+                   ((rvt--lazy-p) 0)
+                   (t (1- (pagination-valid rvt--table))))
              rvt--initial-secs rvt--prefontify-secs
              rvt--width (rvt--max-h)
              rvt--margin-top rvt--margin-bottom rvt--page-px (rvt--zoom)
@@ -3622,10 +3891,20 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
   (setq rvt--settle-timer nil)
   (when (timerp rvt--verify-timer) (cancel-timer rvt--verify-timer))
   (setq rvt--verify-timer nil)
+  (when (timerp rvt--heights-timer) (cancel-timer rvt--heights-timer))
+  (setq rvt--heights-timer nil)
+  (when (timerp rvt--lazy-timer) (cancel-timer rvt--lazy-timer))
+  (setq rvt--lazy-timer nil)
+  (when (timerp rvt--lazy-verify-timer) (cancel-timer rvt--lazy-verify-timer))
+  (setq rvt--lazy-verify-timer nil rvt--lazy-verifies nil)
   (when rvt--table (pagination-set-anchor rvt--table nil))
   (when (buffer-live-p rvt--doc)
     (with-current-buffer rvt--doc
       (remove-hook 'pagination-observed-hook #'rvt--on-observed t)
+      (remove-hook 'pagination-rows-read-functions #'rvt--heights-on-rows t)
+      (when pagination-estimate-function
+        (setq pagination-estimate-function nil)
+        (pagination-heights-disable))
       (setq pagination-windows-function nil)
       (pagination-mode -1)
       (remove-hook 'after-change-functions #'rvt--after-change t)
@@ -3657,7 +3936,7 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
         rvt--header nil rvt--footer nil
         rvt--placeholder nil rvt--viewer-geom nil rvt--margins nil
         rvt--doc nil rvt--table nil
-        rvt--edit-target 0 rvt--full-pass nil))
+        rvt--edit-target 0 rvt--full-pass nil rvt--lazy-dirty nil))
 
 (provide 'recycler-test)
 ;;; recycler-test.el ends here
