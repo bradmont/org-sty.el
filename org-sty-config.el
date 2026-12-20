@@ -84,6 +84,13 @@
            (file-exists-p org-sty-config--vmp-file))
   (load org-sty-config--vmp-file nil t))
 
+;; TEMPORARY: the three probes append their DIFF lines, and a counter
+;; summary every 20 recorded checks, to the same file as the chain log
+;; (`org-sty-config--chain-log'), tagged fnp / nmp / vmp.  With the
+;; sampled checks off (`org-sty-config-profile-setup') nothing is written.
+(dolist (v '(fnp-log-file nmp-log-file vmp-log-file))
+  (when (boundp v) (set v org-sty-config--chain-log)))
+
 ;; Forward declarations for the throwaway probes and debug switches that
 ;; `org-sty-config-profile-setup' touches (all guarded with `boundp').
 (defvar fnp-sample)
@@ -346,6 +353,7 @@ quote font-lock keyword) are recalculated with the new theme."
                    ;(lsp-ltex-plus-mode 1)
                    (org-block-appear-mode 1)
                    (org-cite-appear-mode 1)
+                   (valign-mode)
                    ;; Suppress inherited body ratio on block/quote faces
                    ;; BEFORE variable-spacing-mode enables.  variable-spacing-mode
                    ;; may trigger a fontification cycle; if the suppressors arrive
@@ -447,7 +455,8 @@ quote font-lock keyword) are recalculated with the new theme."
                    (when (bound-and-true-p org-num-mode)
                      (org-num-mode -1)
                      (org-num-mode 1))
-                   (flyspell-mode 1)
+                   (flyspell-mode -1)
+                   (jinx-mode 1)
                    (setq org-pretty-entities t)
                    ;(org-toggle-pretty-entities)
                    ;; ── Typographic quote chars in emphasis pre/post ─────────
@@ -549,6 +558,14 @@ quote font-lock keyword) are recalculated with the new theme."
   (setq org-sty-alist
         (mapcar (lambda (tag) (cons tag wp-style))
                 '("thesis" "book" "article" "sermon" "test" "chapter"))))
+
+;; SPC m RET (Doom localleader) — wipe and rebuild the paragraph at point.
+;; Guarded so the file still loads outside Doom, where `map!' is absent.
+(when (fboundp 'map!)
+  (with-eval-after-load 'org
+    (map! :map org-mode-map
+          :localleader
+          "RET" #'face-extra-reset-paragraph)))
 
 (provide 'org-sty-config)
 ;;; org-sty-config.el ends here
