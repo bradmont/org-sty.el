@@ -1049,6 +1049,200 @@ short and long documents; time per page measured against the 87 ms and
 500 ms figures; typing latency not worse (profile).  **Needs first:** the
 partial-row rule and the typing-cost measurement from step 2.
 
+**Built (in `recycler-test.el`, `rvt-measure-frame`, default t; not yet
+live-checked by the owner).**  The acceptance above was changed: the oracle
+is the display, not the narrowed fitter, because live the narrowed fitter
+is wrong on about a third of the pages (the observer `corrected` counter).
+- `rvt--mf-window`: a child frame of the viewer, positioned below the
+  viewer's bottom edge (clipped), made visible (an invisible frame is not
+  redisplayed), with the page window's margins, header line = top margin,
+  `mode-line-format` `none`.  Created lazily, re-set-up when the geometry
+  key changes, deleted in `rvt--stop`.
+- `rvt--mf-fit-1`: fontify `from` .. `from` + 2 chunks, window start forced
+  to the page start, `(redisplay)`, `face-extra--observe-read-window`, and
+  `(LINES END HEIGHT HEIGHT)` back.  Fall-back reasons, counted in
+  `rvt--mf-stats` and shown in `rvt-report` ("measuring frame:" line):
+  `no-frame`, `geometry` (body height != `rvt--page-px` even after one
+  redisplay), `interrupted` (`redisplay` returned nil), `start-moved`
+  (Emacs moved the window start: paragraph rewind), `unreadable`, `no-rows`
+  (a row taller than the page), `last-partial` (rows reach the document
+  end but the last is cut off), `error`; `stale` counts a fit dropped
+  because the frontier moved meanwhile.
+- Used only from the idle path (`rvt--advance` with IDLE, passed by
+  `rvt--work`): the reader needs a settled redisplay, which a command does
+  not give.  The synchronous callers (initial pagination, `paginate-to`,
+  `paginate-all`) keep the narrowed fitter, which is also the fall-back.
+
+**Measured (read the code, then harness, pgtk Emacs 30.2, `test/scrooge.org`,
+77 pages).**
+- The header line is 17 px until the frame has been displayed once and 96 px
+  after it (measured); body height is checked after a redisplay, not
+  before.
+- A `redisplay` lets TIMERS RUN (pgtk waits for the frame clock; measured:
+  the background timer started a second fit of the same page from inside the
+  first, whose stale record then completed the table after page 1 as "last
+  page").  `rvt--advancing` makes `rvt--work` a no-op while a fit is under
+  way, and `rvt--advance` drops a fit whose frontier moved (the observer can
+  correct the table in the same window): both needed.
+- Per page, warm document, whole-document pass: frame fitter mean 64 ms,
+  median 44 ms, max 285 ms (77 pages, 4.9 s); narrowed fitter mean 131 ms,
+  median 104 ms, max 324 ms in the same session (10.1 s).  Per fit:
+  redisplay 11..170 ms (the first pages are the slowest), read 3..7 ms.
+- The two tables differ: 69 of 77 starts, first divergence at page 8
+  (narrowed 14618, frame 14560), everything after it shifted.  Scrolling
+  through all 77 pages of the frame-fitted table: observer `corrected` 0,
+  `fitted` 0, `same` 451 (a table fitted by the display is stable under the
+  observer, which is the new acceptance).  Fall-backs in that run: none.
+- **Live follow-up (owner's reports, table complete at 98 pages, then
+  corrections while scrolling, forwards and backwards).**  Read in code:
+  `org-block-appear` shows BOTH delimiter lines of the block point is in
+  (`org-block-appear--post-command`, on any motion), and `org-appear` shows
+  emphasis markers at point: rows appear and vanish as scrolling moves
+  point, so the layout depends on point and the observer "corrects" the
+  pages around it (the corrected entries cluster there), each correction
+  dropping `valid` and refitting pages up to a rejoin.  `rvt-suppress-reveal`
+  (default t) advises those two functions to do nothing in the document
+  while `rvt-mode` is on, and hides a block revealed at start.  NOT
+  confirmed live.  Also found: the reader's boundary-pixel read (the
+  position at the bottom of the last whole row) was refused next to hidden
+  lines (harness: nil reads right at a hidden block) and could land in the
+  last row on a 1 px error; it now samples the middle of the last row and
+  takes the start of the next screen row with `vertical-motion` (harness,
+  `org-block-appear-mode` on, 75 pages: slack reading equals the exact-fit
+  reading with a mode line, 0 mismatches, 0 nil reads).  Also: the
+  background work used to fall back to the narrowed fitter whenever the
+  frame could not answer (16 `unreadable` live); narrowed entries have row
+  counts the display does not give (34 against 37 in the trace), a source
+  of corrections: still open (retry instead of falling back).
+- **Slack reads vs exact reads (owner's report: valid 74 of 99, corrected
+  29, fitted 17, "no reveals in the pages I scrolled").**  There are two
+  ways the reader gets the end of the whole rows: with the rows filling the
+  text area exactly (`body <= last row`) it is `window-end`; with slack
+  below them it is inferred (sample the middle of the last row, then the
+  start of the next row by `vertical-motion`).  The report's `fitted` then
+  `corrected` pairs (p67 136408 -> 136544, p66 134487 -> 134681, p63
+  127971 -> 128069, p62 124996 -> 125103, p61 122912 -> 122985, p60 120669
+  -> 120758) are all the same shape: the OBSERVER fits the frontier page
+  from its page window while that still has the full body (`body=1032`,
+  slack path, `trows=0`), then `rvt--set-margins` sizes the window to the
+  fitted height and the exact read gives a LATER end (73 to 194 characters
+  later), with identical row count and height.  So the slack-path end was
+  wrong live, the exact one is the display's, and each pair cascaded
+  (frontier dropped, refit).  The measuring frame's own fits were not in
+  these pairs (stats fit=80 stale=5).  Not reproduced in the harness (slack
+  = exact, 0 mismatches), so the cause of the slack error is NOT known
+  (candidates: layout from the paragraph start by `vertical-motion` when the
+  page starts mid-paragraph; a y offset in live page windows).  Fix, which
+  does not depend on the cause: (a) `pagination--observe` no longer trusts
+  an end read from a window with slack (`body > rows height`, end before the
+  document end): a slack read of the frontier is `skipped` (the measuring
+  frame fits it), of an earlier page only updates row count and height
+  (`metrics`), the end kept from the table; the exact read after the page
+  window is resized decides the end.  Log entries carry `:slack t`.
+  (b) the measuring frame can read a fit a second time in a window sized to
+  the rows (`rvt--mf-exact`: the mode line is the bottom margin plus the
+  slack, as in page windows, so the frame and window keep their size;
+  `force-mode-line-update` is needed or the old mode line height stays,
+  measured 103 px instead of 96).  Every fit costs about four times as much
+  with it (harness 214 ms against 47 ms), so it is sampled:
+  `rvt-mf-exact-sample` (default 10); the report counts `exact-checked`,
+  `exact-end-moved` and `exact-differs`, which says live whether the slack
+  end of the frame is also wrong.  Harness: 8 sampled checks, none moved;
+  scroll over 77 frame-fitted pages: corrected 0, fitted 0.  NOT run live.
+- **Second live report (diagnostic, 18 sampled pages, every one differs from
+  the exact window): the pixel lookup is the fault.**  Candidates compared with
+  the end read from the exact-height window: the slack end (`posn-at-x-y` at
+  the middle of the last row, then `vertical-motion 1`) 0/18, the same with the
+  buffer narrowed to start at the page 0/18, the position drawn at the first
+  pixel below the last row 0/18; `vertical-motion N` from the page start (N =
+  the whole-row count), narrowed or not, 18/18.  So the paragraph-start layout
+  theory is refuted (narrowed = unnarrowed every time); `posn-at-x-y` lands
+  2-4 rows above the last whole row (about the header line's 115 px, a guess
+  from row counts, not confirmed; the harness has a 96 px header and does not
+  show it).  Row counts and heights from `window-lines-pixel-dimensions` were
+  right (n = n2, h = h2 on all 18).  Change: `rvt--mf-end` takes the end of a
+  measuring-frame fit as N rows down from the page start, narrowed (the
+  paragraph-start scan is skipped); the plain one runs too, on every fit, for
+  now: counters `rows-agree`/`rows-differ`, `rows-unusable`, `rows-past-window`,
+  per-fit timings and the differing cases in `rvt-report` ("rows-down end").
+  The sampled exact check stays (`rvt-mf-exact-sample`), its `exact-end-moved`
+  now measures the new end.  Risk: `window-lines-pixel-dimensions` can list a
+  buffer row twice (measured earlier), which would make N too large; the
+  sampled check would show it.  Harness: rows-agree 77/77.  NOT run live.
+  Idea, not done: loop `face-extra--line-end-from` (record hops) instead; needs
+  a window argument on `face-extra--vm1`, and the layout is probably a small
+  share of a fit next to the redisplays.
+- **Third live report: recalculate-on-scroll gone, but early pages were still
+  mid-row.**  Owner's check (`vertical-motion 0` from every table start, in a
+  page window) on the complete 95-page table: 10 of the first 31 starts were
+  44-93 characters into a row, none in pages 32-94 (0/64).  The early pages
+  (up to point, about page 32) had been fitted by the BLOCKING narrowed fitter
+  (`rvt--paginate-initial`, `rvt--paginate-to` in `rvt--start`), the later
+  ones by the frame.  The one-in-three rate matches the narrowed fitter's old
+  error rate.  Paging up to those pages corrected them when displayed (the
+  "recalculate").  Why a mid-row start is wrong at all (read in the Emacs 30.2
+  source, report from the owner): `set-window-start` marks the start as a
+  continuation, and when the start lies inside a changed span the redisplay
+  moves it to the nearest row start of the unnarrowed layout
+  (`compute_window_start_on_continuation_line`).  Invariant: every page start
+  must be a row start in the UNNARROWED layout.  No switch turns it off.
+- **Switch (owner's decision): every fit goes through the measuring frame.**
+  `rvt--advance` (background work, `rvt--paginate-initial`,
+  `rvt--paginate-to`, `rvt-goto-page`, `rvt--paginate-all`, the post-command
+  `rvt--ensure-exact`) tries `rvt--mf-fit` first and falls back to the
+  narrowed `rvt--fit-page` only when the frame cannot answer (outcome counted
+  in `rvt--mf-stats`: `no-frame`, `unreadable`, `interrupted`, ...).
+  `rvt--mf-end` now swaps the prefixes through `rvt--call-narrowed`.
+  Harness (scrooge.org, 1400x900, no config; `rvt-mode` started from a key
+  command with point at 33% of the buffer, 29 pages fitted at start):
+  frame: 11.4-11.8 s at start, 28-29 fits, no fall-back, `rows-agree` all,
+  `last-error` nil, mid-row starts nil, then the settle pass to 52 pages in
+  25 s with 0 stale/corrected/metrics; narrowed (same run, `rvt-measure-frame`
+  nil): 8.1 s, 4 mid-row starts of 31 and `corrected=1`.  So the frame costs
+  about 3 s more at start (cold text: fontification and pass 3 dominate, the
+  fit itself is in the same time), and the table is right.  Works inside a
+  command (`redisplay` is not suppressed).  A timer firing inside the fit's
+  redisplay can start a nested `rvt--work` (guarded by `rvt--advancing`).
+  NOT run live.
+- **Start-up cost: profile, and the changes made for it (owner's profile of
+  `rvt-mode` start, about 19,000 samples).**  Shares: the redisplay forced by
+  the final `message` (which fontifies the displayed pages) 52%; automatic
+  GC 21%; making frames about 14% (measuring frame 5%, header/footer strips
+  5%, page frames 3%); the initial fits 14%.  Inside the frame making:
+  `set-face-attribute` on `body` runs `variable-spacing--body-face-refresh`
+  (it also fires when a new frame recalculates its faces), which clears
+  every stamp (`variable-spacing-clear`, a buffer-wide scan), drops the
+  char-width cache and the justify stamps (`face-extra--invalidate-cache`)
+  and flushes font-lock.  Read: that undoes fontification done before a frame
+  exists, and re-warms the char-width cache (`window-text-pixel-size` under
+  `text-align--stamp`, 7%).  Also seen: `cconv-make-interpreted-closure` and
+  `macroexpand-all` (6%): code loaded by eval-buffer is interpreted.
+  Changes (not run live): (1) `variable-spacing--inhibit-face-refresh`
+  (variable-spacing.el) and `rvt--make-frame`, which binds it around every
+  `make-frame` of the prototype; (2) `rvt--start` binds `gc-cons-threshold` to
+  `rvt-start-gc-threshold` (256 MB) while it runs; (3) `rvt--prefontify`
+  (`rvt-prefontify`, default t): two sweeps over the whole document before
+  the first fit, passes 0-2 with `face-extra--pass3-skip` bound, then
+  `face-extra--dispatch-pass3` per chunk with the placeholder selected
+  (a single sweep left a pending flush: pass 3 measuring unfontified text
+  fontifies it inside the measurement and the nested walk is refused).
+  The start message now says how many seconds were the pre-pass.
+  Harness numbers (default GC, compiled copy, cold char-width cache; the
+  harness placeholder is the full 1400 px frame, so its justify stamps are not
+  those of the real layout and it cannot show the benefit of the pre-pass):
+  start with 29 fits 11.3 s before, 7.0 s after (1) and (2); with the
+  pre-pass 10.1 s (pre-pass 2.4-2.6 s, fits not faster).  Measured separately:
+  passes 0-2 plus Org keywords over the whole 195,000 characters take about
+  0.14 s; pass 3 is the cost, and about 7 s of its first 20,000 characters is
+  the char-width cache warming up (then 0.07 s for the same text again).
+  Decision to take from the owner's live comparison: `(setq rvt-prefontify
+  nil)` vs t.
+- NOT measured: typing latency (the fit runs only when idle, but the
+  redisplay it forces is not free), behaviour with the viewer scrolled far
+  from the frontier, a window narrower than a page.  Cold start (nothing
+  fontified) was part of the first run only (first fits 21..32 ms plus
+  152 ms for a page with cold pass 3).
+
 ### Step 6: layout-window hook
 
 `pagination-layout-window POS` returns the placeholder; pass-3
@@ -1357,3 +1551,455 @@ or batch numbers, *read* = from code, *inferred* = not checked.
 - Verifier observers (text-align overflow, spacing, row counts, flush
   right) and a `:verify` sugar are later work; healing is log-only first.
 - Next in the plan: step 3 (`^L` break events), only on the owner's go-ahead.
+
+## Measured row heights and the Emacs source (read; harness and live measured; not run live since)
+
+Labels: *measured* = `test/row-height-check.el` (`rhc-check`), *read* =
+Emacs 30.2 `src/xdisp.c`, *inferred* = reasoning.
+
+### The model that fits the data
+
+Row height H = max(SP, A+D), where SP is the pixel height inside the row's
+`line-prefix` (first row of a logical line) or `wrap-prefix` (continuation
+row), and A, D are the largest font ascent/descent of the row's text.
+*Measured:* text rows exact in 170–176 of 176 rows (real buffer), 139–140 of
+140 (harness).  Two exceptions, both on blank rows (a row holding only a
+newline): (a) a blank row ignores its prefix: height A+D; (b) a blank row
+that is the FIRST row of a window is taller: 28 (SP 30, A+D 22) and 24
+(SP 26, A+D 19).
+
+### Why (read; both exceptions explained, see numbers below)
+
+1. `produce_stretch_glyph` (`xdisp.c` ~32106) appends a glyph only when
+   `width > 0 && height > 0`.  The spacer `(space :width 0 :height (N))`
+   has width 0, so it appends NO glyph.  It still sets `it->ascent/descent`
+   and, at the end of `gui_produce_glyphs`, `it->max_ascent/max_descent`
+   (~33374), so on a text row the spacer's height survives into the row
+   height.
+2. On a blank row the next element is the newline.  At the end of the row
+   `display_line` calls `append_space_for_newline` (`xdisp.c` ~23587).  Its
+   block `if (n == 0)` (n = glyphs in the row so far; 0 here, because the
+   zero-width spacer added none) *assigns* `it->max_ascent = it->ascent;
+   it->max_descent = it->descent;` from the newline's font (plus any
+   `line-height` / `line-spacing` property) and sets `glyph_row->height = 0`
+   so `compute_line_metrics` recomputes it.  The spacer's contribution is
+   overwritten, so the blank row is A+D.  This is exception (a).
+3. That block does NOT reset `it->max_phys_ascent`, which still holds the
+   spacer's ascent.  The spacer's ascent is `SP * FONT_BASE / FONT_HEIGHT`
+   (integer division; `produce_stretch_glyph`, no `:ascent` given).
+   `compute_line_metrics` (`xdisp.c` ~23497) has: for the first text row of
+   the window's matrix, if `phys_ascent > ascent`, `height += phys_ascent -
+   ascent` ("makes accented characters fully visible").  So the first row
+   of a window, if blank, gets A+D plus `floor(SP*A/(A+D)) - A`.
+   Check: real 30*17/22 = 23.18 -> 23, 23-17 = 6, 22+6 = 28 (measured 28);
+   harness 26*15/19 = 20.5 -> 20, 20-15 = 5, 19+5 = 24 (measured 24).  This
+   is exception (b).  It applies only to the first text row of a window,
+   and only when that row is blank.  (Assumes FONT_HEIGHT = A+D, which fits
+   both fonts; not checked in the source for other fonts.)
+
+### Consequences
+
+- Row-height model for pagination: normal row max(SP, A+D); blank row A+D
+  (A+D plus the extra above when it is the first row of a window).
+- A page that starts on a blank row is the only place (b) matters.  Either
+  model it (formula above) or choose break positions that do not start a
+  page on a blank row.
+- If blank rows should keep the paragraph spacing, two ways, neither tried:
+  put a `line-height` text property equal to SP on the blank newline (the
+  `n == 0` block honours it: `ascent = height - descent` when larger), or
+  give the spacer `:width 1` so a glyph is appended (shifts text 1 px; the
+  exceptional first-row case then also goes away).  Not decided; changes
+  `variable-spacing`, so the owner's call.
+- Window-top clipping or `vscroll` was not involved (the first-row effect
+  was reproduced with `set-window-start` at a line start).
+
+### Blank-line option in `variable-spacing` (implemented; harness-checked, not run live)
+
+`variable-spacing-blank-line-spacing` (defcustom, default nil).  Blank-line
+newlines (a newline whose previous character is a newline) are split out of
+each span in `variable-spacing--apply-ratio` and never get the
+`line-prefix`/`wrap-prefix` spacer:
+
+- nil: the blank row is plain A+D everywhere, including as the first row of
+  a window (no stale spacer ascent, so the first-row extra is gone).
+- t: the newline gets `line-height` = the spacer's pixel height (integer =
+  pixels, `calc_line_height_property`), so the blank row is as tall as a
+  text row, also as the first row.
+- `variable-spacing-clear` now also removes `line-height` in sentinel spans.
+- After changing the option, `font-lock-flush` the buffer.
+
+Harness (measured, windows with `set-window-start` at a blank line, SP 26,
+A+D 19): nil: blank first row 19 (was 24), blank as second row 19; t: blank
+as first and second row 26; switching back to nil restores 19.  Unit tests
+`vs/blank-newlines/*`, `vs/apply-ratio/blank-*`, `vs/clear/removes-line-height`
+pass.  Consequence for pagination: with nil, blank rows are A+D (no
+first-row exception); with t, they are SP; either way rows are uniform per
+mode.  `rhc` models treat a blank row as SP=0, which fits nil.
+
+### `rhc-check-all` (test/row-height-check.el; harness-run, not run live)
+
+`M-x rhc-check-all` (needs `rvt-mode`; runs at the next idle moment) shows
+every fitted page of the page table in the measuring frame, reads its rows
+like `rhc-check`, and writes `/tmp/rhc-all-report.txt` (summary, row classes
+over the whole document, mismatches, special rows, page checks) and
+`/tmp/rhc-all-rows.tsv` (one line per row: page, start, end, measured, H1,
+SP, A, D, kind, special, face, text) for later comparisons (for example with
+pass-3 line records).
+
+Harness run (scrooge.org, 99 pages, B=859, SP 26, A+D 19, blank option nil,
+7.8 s after the table was complete): 3,450 whole rows, all plain (no special
+rows: the file has headings, footnotes, a table, blocks, drawers, but none
+used display strings/overlay strings in this setup); H1 exact on 3,441; the
+first row of every page exact (98/98); greedy fit of H1 reproduces the row
+count of every page; every page's rows end exactly at the table's next
+start; every slack is below the next row (0..24).  Row classes seen (all
+exact): body text 26 (line and wrap), blank 19, org-level-1/2/3/4 26,
+org-footnote 26, org-table 26, org-block 26, comment 26, block begin/end
+lines 10, meta line 10, drawer 10, keyword 10 or 19.
+Exceptions (not diagnosed): (1) page 97 (second last): 8 rows whose measured
+heights are the complement of the model (text 19 where 26, blank 26 where
+19), next to a 4-character row "Thus" before ", we do not necessarily
+keep": the rows `vertical-motion` found and the rows the window displayed
+seem to differ there, as if the layout changed between the redisplay and the
+read (inferred); (2) page 35 (start 64702) could not be shown: the window
+start moved off the table's start, so that start is not a row start in the
+layout seen now (inferred: stamps changed since the page was fitted); (3)
+the empty row at the end of the buffer reads 10 px (model 0), harmless.
+
+### First live `rhc-check-all` (owner's run, 92 pages) and the window-start snap (measured; cause not found)
+
+Live (blank option nil): 3,110 whole rows from 84 of 92 pages; plain rows
+exact on 3,023 of 3,026 (the three: the first `#+title:` row 30 vs 22, one
+list-bullet row 22 vs 30 on page 88, the empty last row).  First row of each
+page exact on 82 of 84.  Special rows (84) are the ones the model does not
+cover: `org-hide` heading rows with an overlay string 24 vs 22 (22 rows, the
+org-num overlay string, inferred), footnote rows with `display` 23 vs 15,
+quote/verse rows with `display` 24 or 27 vs 22, block begin lines with an
+overlay string 22 (match).  Not modelled yet: overlay-string and `display`
+rows.
+
+8 of 92 table pages (2, 10, 29, 32, 35, 39, 46, 47) could not be shown at
+their table start: after `set-window-start` + `redisplay` the window start is
+elsewhere ("not read: ... window start moved"), and 13 pages end somewhere
+other than the table's next start (by 1 to 134 characters).  In every case
+the table start is inside the last row of the previous page.
+
+Harness (99 pages) shows the same thing once, page 35: table start 64702.
+Measured there: 64702 IS a row start (rows of the previous page end at
+64702, `vertical-motion` from the paragraph start gives 64519 64607 64702
+64796), yet `set-window-start` at 64702 + `redisplay` leaves the window start
+at 64607 (the row before), on every try (4/4, also NOFORCE); it is the only
+one of 99 pages.  A second chain run reproduces the first exactly, so it is
+deterministic, not a transient.  Read (`xdisp.c` 19219):
+`compute_window_start_on_continuation_line` recomputes a window start that
+lies on a continuation line, using its own `move_it_to` scan from the
+logical line start and the screen line nearest the old start; it is called
+when `windows_or_buffers_changed` (~20069) or when text changed at or before
+the start (~20490).  Not established: whether this is the call that moves it
+here, and why its scan would not give 64702 as a row start.
+Consequence: a page whose table start is mid-paragraph may be displayed one
+row earlier than asked.  The fitter then reads rows from the wrong start (the
+`start-moved` outcome falls back to the narrowed fitter, counted in
+`rvt--mf-stats`).  `rhc-check-all` now also re-paginates in a chain (each
+page at the end of the previous one's rows) twice and compares with the
+table, to show this.
+
+#### Cause of the harness window-start snap (found; measured and read)
+
+Supersedes "cause not found" above.  Emacs 30.2 `redisplay_window`: when
+`windows_or_buffers_changed` is set it calls
+`compute_window_start_on_continuation_line` (`xdisp.c` ~20069), and that
+function limits its candidate row starts with `PT` (it will not choose a
+start after point: "if CHARPOS (pos) > PT pos = pos_before_pt", ~19290).
+For a window that is not the selected one, `PT` is only set to the window's
+own point later (~20085, "Point refers normally to the selected window").
+So at that moment `PT` is the BUFFER's point.  If the document's point lies in
+the same logical line as the window start, before it, the window start moves
+back to the last row start at or before the buffer's point.
+Measured in the harness (buffer point 64615, page start 64702 in the same
+paragraph, rows 64607 / 64702 / 64796): unselected window: start 64702 and
+64796 both become 64607 (every try); the same window selected
+(`with-selected-window`): holds; buffer point set to the page start (or
+`point-min`, or start+1) during the redisplay: holds; all 99 table starts hold
+with point at the start.  Not the stamps (removing the paragraph's `display`
+stamps changed nothing), not hooks, not `scroll-*` variables, not
+word-wrap.  This is the same effect `rvt--rewind-risk-p` and
+`rvt--heal-start-p` work around for the page windows.
+
+Fix applied to the measuring frame only (`rvt--mf-fit-1`): `(goto-char from)`
+inside its existing `save-excursion` before `set-window-start`, so a fit
+cannot be disturbed by where the user's point is.  `rhc-check-all` does the
+same.  Harness after the change: 0 start-moved fits (before: 1, which fell
+back to the narrowed fitter and put a wrong start in the table), the chain
+reproduces the table exactly (0 differences, twice), all 98 pages readable,
+the greedy fit gives every page's row count, every page ends at the table's
+next start.  Not run live.  The page windows (`rvt--place`) still rely on
+the heal logic; setting the window's point does not help, the BUFFER's point
+is what is used.
+
+Live report not explained by this: 8 of 92 pages unreadable and 13 with a
+different end.  One buffer point can move at most the pages starting in its
+own paragraph, so that is not 8 pages.  In those, the table start lay inside
+the previous page's last row (offsets 1 to 134 characters from the rows'
+end), i.e. not a row start of the layout seen then (harness: none).  Not
+diagnosed; needs the live report from the new `rhc-check-all` (chain
+section: what the window start became, and whether a second chain agrees).
+NOTE: my harness runs overwrote the owner's `/tmp/rhc-all-report.txt` and
+`/tmp/rhc-all-rows.tsv`; harness runs now write `/tmp/h-rhc-all-*`.
+
+### Second live `rhc-check-all` (owner, 92 pages): the narrowed end was wrong (measured; cause of the difference unknown)
+
+Live stats at the time: `fit` 87, `unreadable` 4, `rows-agree` 72, `rows-differ`
+15 (the narrowed N-rows-down end differed from the plain one in 17% of fits;
+harness: 0 of 98).  `rvt--mf-end` returned the narrowed end.  The chain
+(each page displayed at the end of the previous page's rows, read from the
+window itself) differs from the table on 85 of 92 pages, starting at page 2
+(table 3971, chain 4080: 3971 lies inside a row), growing to hundreds of
+characters; the second chain equals the first (stable), the window start
+never moved (the point fix works), and the plain N-rows-down end equals the
+window's own rows-end on 91 of 92 pages.  So the window and the plain layout
+agree with each other and the narrowed layout is the odd one out; the table
+built from narrowed ends has starts inside rows (14 pages unreadable at
+their table start, 17 pages ending elsewhere than the table's next start).
+Why narrowing changes the layout in the live buffer but not in the harness
+is not known (the harness has no quote/verse margins, no `org-block-appear`
+overlay strings; the first divergence is right after a verse block whose
+begin line is an overlay string; inferred, not tested).
+
+Change: `rvt--mf-end` now returns the plain end (the narrowed one is still
+computed for the `rows-agree`/`rows-differ` counters and `rvt--mf-rows-diffs`,
+which `rhc-check-all` now prints).  Harness unchanged (0 differences before and
+after).  To check live: eval `recycler-test.el` and `test/row-height-check.el`,
+toggle `rvt-mode` off and on (the old table keeps the bad starts), run
+`rhc-check-all`: expect 0 unreadable pages and 0 chain differences.  Cost:
+the plain call scans from the paragraph start (timed in `rvt--mf-rows-secs`).
+
+### Third live run (plain end): not fixed
+
+After the plain-end change (table 93 pages): 14 pages unreadable at their
+table start (window start moved), 19 pages whose rows end elsewhere than the
+table's next start, chain differs from table on 85 of 92 pages.  The plain
+`vertical-motion` end was now the one that disagreed with the window's own
+rows (the chain's rows-end, which is stable and self-consistent).  The bad
+starts are 1-21 characters before a real row end (measured in `scrooge.org`:
+table 4076, row end 4080, text "The |value"; 20736 vs 20740; 15727 vs 15748), i.e.
+a page that ended one word EARLY in the fit-time layout while the settled
+layout puts that word on the page's last row.  Narrowed vs plain
+differed in only 6 fits, so the first-fit end is wrong even where both
+agree (not caused by narrowing).
+
+Hypothesis (read in `face-extra--dispatch-pass3-walk`, not tested live):
+pass 3 (justify stamps) is window dependent and its multi-window guard
+(`run-p`) skips or defers the walk when the buffer is shown in several
+windows and the selected one is not the widest; pass 3 also measures with
+the selected window's width, not the measuring frame's.  So the stamps seen
+by the first fit differ from the settled ones, and wraps move by a word.
+Test: `M-x rvt-refresh` (repaginate with stamps now settled), then
+`M-x rhc-check-all`; if the differences drop to about 0 the cause is the
+unsettled stamps at the first fit.
+
+### After `rvt-refresh` (fourth live run)
+
+`rvt-refresh` then `rhc-check-all`: 92 pages, 0 unreadable, 0 window-start
+moves, 1 page whose rows end elsewhere than the table's next start (page 2:
+rows-end 5871, table 5894).  The table is right there: the page's last row is
+5871-5894 (one whole row) and N `vertical-motion`s give 5894; the window's
+rows-end (a slack reading) landed a row early.  The 89 chain differences
+were that one error carried forward (the chain started page 3 at 5871).  So
+the table made at start was bad and the one made after a moment was good.
+Changes: `rvt-verify-delay` (default 3 s): after the first complete
+pagination, one `rvt-refresh` when idle; `rhc--all-chain` now starts each
+page at the plain end like the table.  Not run live.  Open: why the first fits are
+wrong (unsettled pass-3 stamps is a guess).
+
+### Placeholder vs measuring window (`rvt-compare-windows`, live)
+
+Placeholder body 743 px (fringes 104/105), page window and measuring window
+both 757 px, margins 13/13: the measuring window equals a page window; the
+placeholder is narrower by the slack (14 px = one space), by design.  Rows
+break differently between placeholder and measuring window on 1 of 52 pages
+(page 8, row 34: 18657 vs 18667), the effect of that slack.
+Found in `rvt--start-1`: `rvt--prefontify` ran BEFORE `rvt--prepare-geometry`
+(which is what narrows the placeholder and calls `rvt--relayout`), so the
+pre-pass stamped the document for the placeholder's old width and the stamps
+were then discarded.  Now `rvt--prepare-geometry` runs first.  Not run live;
+check: `rhc-check-all` right after start (before `rvt-verify-delay` fires:
+set it to nil to test) should show 0 unreadable pages.
+
+### Fifth live run (prepare-geometry before prefontify): first table still bad
+
+20:39, `rvt-verify-delay` not fired (table 93 pages = the first-pass table; the
+refreshed one has 92): 13 unreadable pages, 19 rows-end mismatches, same
+kind as before (page 1 ends at 4068, real row end 4080; "voice.  The" moved
+to the next row).  The chain (rows N down, plain end) gives exactly the
+starts of the refreshed table (4080, 5894, 7738, 10029, ...), and the second
+chain is identical to the first.  The settled layout is stable; the first-pass
+table differs from run to run for the same page (4076, 3971, 4068), so the
+fits of the first pass see a transient layout (stamps made on first
+fontification, "one-word overflow" family) and the reorder did not change it.
+`rvt-verify-delay` repairs it.  Harness never shows the first-pass error.
+
+### Start trace (`rvt-trace`)
+
+`(setq rvt-trace t)`, toggle `rvt-mode` off/on, `M-x rvt-trace-show`: the number
+of justified spaces in the document at key points (before/after
+`rvt--prepare-geometry`, after each prefontify sweep, creation and resizing of the
+measuring frame, every few fits) and each call of `font-lock-flush`,
+`face-extra--invalidate-cache`, `face-extra-bump-layout-gen`,
+`face-extra-vline-invalidate`, `face-extra--schedule-pass3-flush`, `rvt--relayout`
+with the functions that called it.  Question it answers: are the stamps made by
+the prefontify still there when the first fits run, and what discards or
+reschedules them.  Read in the code: `horizontal-layout--window-size-change`
+keeps ONE `horizontal-layout--last-avail` per buffer but looks at the first window
+of each frame (placeholder 743 px, pages and measuring window 757 px), so size
+events of different frames alternate it, bump the layout generation and schedule
+a pass-3 flush over that window's range.  Not run live.
+
+### Why an exactly-full justified line overflows (Emacs 30.2 `xdisp.c`, read)
+
+Two rules, both in the line-fitting code (`display_line` ~25526,
+`move_it_in_display_line_to` ~10166, which `vertical-motion` uses):
+
+A. **Window with a right fringe (the placeholder, Olivetti windows):** a glyph
+   that ends EXACTLY at the right edge (`new_x == last_visible_x`) does not
+   fit on a window system frame; it is wrapped ("we can't draw the cursor
+   after the glyph").  So a line stamped to exactly the window's pixel width
+   (`window-body-width`) is one pixel too wide there, and `vertical-motion`
+   wraps its last word: the "one-word overflow".  Needs 1 px.
+
+B. **Window without a right fringe (page windows, fringes 0 0):** in
+   `init_iterator` (~3396) `last_visible_x -= continuation_pixel_width`, the
+   width of the continuation glyph `\` (`produce_special_glyphs`, face id 0, the
+   frame's default font, not the buffer's remapped default: about one frame
+   column, 9 px here) is reserved at the right edge.  The usable text width is
+   body width minus that glyph; an exactly-fitting glyph is allowed there.
+
+So the placeholder (fringed) and a page window (not) wrap at different
+widths for the same `window-body-width`, which is what `rvt--slack` papers
+over (measured earlier: 1, 2, 4 px slack changed nothing, 8 px worked).  Exact
+values: page limit = page body - c (c = width of `\`); placeholder limit =
+body - 1 (strictly less than body).  Stamps made to the placeholder's zone `Z`
+fit the page iff Z <= page body - c and break like the placeholder iff
+Z <= body_ph - 1.
+
+Proposed fix (not applied): (1) `text-align` avail = `window-body-width` - 1
+when the window has a right fringe (all the `avail` sites in
+`horizontal-layout.el` 1200, 1484, 1538, 1602 and `face-extra.el` 1564, 2489);
+(2) `rvt--slack` = c (measure `\` in the frame's default face) instead of one space.
+
+### Applied: no-special-glyphs and 1 px for fringed windows (harness only)
+
+- Test frame (b17, pgtk): with frame parameter `no-special-glyphs` t, the same
+  text in the same-size fringe-less window broke differently in 58 of 200
+  rows (first row ends at 128 instead of 123); `\` is 8 px there.  Rule B
+  confirmed, and the parameter removes it without a display table.
+- `rvt-no-special-glyphs` (default t): page frames and the measuring frame get
+  the parameter; `rvt--slack` is then 0 (placeholder = page width).
+- `face-extra-window-text-width` (face-extra.el): body width minus 1 px with a
+  right fringe (rule A), minus a frame column without a fringe and without
+  the parameter (rule B); used for `avail` in `horizontal-layout.el` (4 sites) and
+  the line context in `face-extra.el`.  Tests `fe-text-width/*`.
+- Harness `rhc-check-all` (97 pages): 0 unreadable, 0 rows-end mismatches, 0 chain
+  differences, 0 greedy mismatches, every fit rows-agree.  Not run live.
+
+### Sixth live run (restart, new geometry, refresh off), 21:18
+
+First-pass table (92 pages): 14 unreadable, 18 rows-end mismatches, 89 chain
+differences.  The table's early starts (4080, 5894, 7738) are the OLD settled
+values (reserve in the page windows); the chain now gives 4093, 5907, 7751
+(+13 chars, as `no-special-glyphs` should).  So the first-pass fits still
+see the old layout while the same window shows the new one afterwards.
+Added: `rvt-stamps-compare` (with `rvt-trace` on when the mode starts, a
+snapshot of all justified spaces is taken at the first complete pagination;
+the command compares it with the stamps now: counts, pages, examples).
+
+### First trace + stamp comparison (live, restart, refresh off)
+
+`rvt-stamps-compare`: first pagination 18,580 justified spaces, later 18,605;
+18,539 identical, 25 differ by 1 px (6 -> 7, pages 47-48), 16 only in the first,
+41 only in the later.  So the stamps made during the first pagination are
+essentially the settled ones: unsettled stamps are NOT the main cause.
+Trace timeline: `rvt--relayout` (placeholder width changed) at 2.05 s
+(`prepare-geometry`), fits from 7.4 s (50 pages valid at 17.2 s), then a SECOND
+`rvt--relayout` + `font-lock-flush` at 18.41 s, right after the 50th page, i.e. the
+placeholder width changed again (all stamps invalid, restamped for the new
+width during the remaining fits).  The 14 unreadable pages of the same
+session's `rhc-check-all` were all <= 49: the pages fitted before the second
+relayout.  During `rhc-check-all` (111-144 s) `rvt--relayout` ran about 50 more
+times in bursts (placeholder width flipping, or something resetting its
+fringes).  The trace now logs placeholder width changes with the page
+window's body, margins, fringes and slack, and the caller lists skip
+macro/trace frames.
+
+## First-pagination error: root cause (trace, 2026-12-19)
+
+*Measured* (rvt-trace on, restart): the placeholder was matched to the
+first POOL frame's window.  That frame is invisible until a page is placed
+in it, so its margin columns (13+13) were still taken at the frame font's
+width: body 741 px.  The first ~50 pages were fitted under a 741-based
+placeholder.  At 15.95 s, in a redisplay (`rvt--pre-redisplay` ->
+`rvt--sync-viewer` -> `rvt--match-placeholder`), the pool window had
+become 757 px; the placeholder was changed, `rvt--relayout` flushed
+everything and the other pages were fitted at 757.  The measuring frame
+(visible, redisplayed) was 757 from the start.  Stamps compared equal
+(0 differences) once finished, so it was never "unsettled stamps".
+
+Fix (not run live yet): `rvt--reference-window` returns the measuring
+frame's window when shown; `rvt--prepare-geometry` shows it and
+`redisplay`s once before `rvt--match-placeholder`.
+
+Window jank (minibuffer, debugger/report buffers): NOT reproduced.
+Hypothesis (unverified): a window-configuration change makes
+`rvt--on-window-change` -> `rvt--sync-viewer` -> `rvt--match-placeholder`
+see another width, and `rvt--relayout` flushes the whole document, each
+way.  Fix only after it is reproduced: no relayout while another window
+shares the frame; debounce sync behind an idle timer.
+
+### Result of the placeholder fix, and window jank (2026-12-19, later)
+
+*Measured* (trace, restart, verify on): one "placeholder width" change, at
+the start (936 -> 757, before the pre-pass), no relayout at 16 s.  The
+first pagination's page starts at 10, 20 ... 90 pages (16038, 38028, 58391,
+80233, 102630, 126504, 148137, 167209, 188798, 193828) are identical to
+the verify refresh's.  The "restart from zero when nearly done" was the
+verify refresh (`rvt-verify-delay`), which starts right after completion.
+The run took 83 s against 61 s earlier: the owner had switched to another
+application (inferred: redisplay of the invisible frames is slower then).
+`rhc-check-all` not run on this table yet.
+
+Jank: the owner sees the minibuffer or a tool window inside a page frame,
+dividing it.  *Read*: `rvt-trace-show` opened its buffer in the selected
+page frame; popup rules use `display-buffer-in-side-window`, which ignores
+`unsplittable`.  Why a page frame is selected is not known.  Changes (not
+run live): `rvt--heal-foreign-windows` (called from `rvt--on-window-change`)
+deletes extra windows in a page frame and restores the document;
+`display-buffer-alist` entry `rvt--display-entry` redirects to the main
+frame while one of our frames is selected; `rvt--on-select` returns the
+selection to the placeholder (idle 0); the measuring frame's key no longer
+contains the viewer height (a popup changing it caused the "measuring
+frame: resizing" lines at 125 s and 136 s), its position is set apart.
+Trace lines: "foreign window in a page frame", "display-buffer ... redirected",
+"selection was on frame ...".
+
+### Stale table after a display-only change (2026-12-19, owner's live run)
+
+`rhc-check-all` found the table at 92 pages with starts 3787, 5683, 7178 ...
+while a fresh chain gave 91 pages with the earlier starts (4093, 5907,
+7751 ...).  Cause (the owner's account, consistent with the numbers; not
+yet confirmed by a refresh): `org-block-appear-mode` was toggled off and on.
+Off, every `#+begin_`/`#+end_` line is a visible row, so pages hold fewer
+rows and the table was refitted shorter; on again, only display properties
+changed, so nothing refitted it.  The page table is invalidated by buffer
+text changes only.  Display-only changes (org-block-appear reveal near
+point, org-cite-appear, folds, overlays) do not reach it.  Idea, not
+designed: have pagination observe the layout generation
+(`face-extra-bump-layout-gen`) or an observation-core event for rows whose
+height changed.  The owner also expects block-appear to be replaced, as it
+changes layouts constantly; modelling its rows is not worth it for now.
+
+Row model (probe `test/row-height-check.el`, not yet confirmed live):
+`rhc--face-ad` now uses `font-at` on a string, since `face-font` ignores
+buffer face remaps (heading number strings measured 24 against 22);
+overlay strings, display strings and `(raise N)` are counted;
+`rhc-explain-line` dumps a line's pieces.  The first raise model gave 27
+for footnote rows measured 23.
