@@ -165,7 +165,8 @@ when called interactively."
           (remove-text-properties pos next
                                   (list variable-spacing--prop nil
                                         'line-prefix nil
-                                        'wrap-prefix nil)))
+                                        'wrap-prefix nil
+                                        'line-height nil)))
         (setq pos next)))))
 
 ;; Body remaps, stamp function, and Org backend are in body-face.el.
@@ -193,12 +194,21 @@ new scale."
     (face-extra--invalidate-cache)
     (font-lock-flush)))
 
+(defvar variable-spacing--inhibit-face-refresh nil
+  "Non-nil: `variable-spacing--body-face-refresh' does nothing.
+Creating a frame recalculates its faces through `set-face-attribute',
+`body' included, without changing `body'.  Code that creates frames
+while spacing is stamped (a page viewer, for example) binds this around
+`make-frame', or every new frame would clear the stamps of every
+`variable-spacing-mode' buffer and flush font-lock.")
+
 (defun variable-spacing--body-face-refresh (face &rest _)
   "Flush spacing in `variable-spacing-mode' buffers when FACE is `body'.
 Advises `set-face-attribute' with :after.
 Spacers are pixel values baked at fontification time; changing `body'
-height leaves them stale unless we flush."
-  (when (eq face 'body)
+height leaves them stale unless we flush.  Does nothing while
+`variable-spacing--inhibit-face-refresh' is non-nil."
+  (when (and (eq face 'body) (not variable-spacing--inhibit-face-refresh))
     (dolist (buf (buffer-list))
       (with-current-buffer buf
         (when (bound-and-true-p variable-spacing-mode)
@@ -304,6 +314,81 @@ stamped in this sense, so it is rewritten and the margin re-composed."
        (not (text-property-not-all beg end 'wrap-prefix spacer))
        (not (text-property-not-all beg end variable-spacing--prop t))))
 
+(defcustom variable-spacing-blank-line-spacing nil
+  "Whether a blank line (a row holding only a newline) gets line spacing.
+Redisplay ignores a zero-width `line-prefix' spacer on such a row
+\(`xdisp.c', `append_space_for_newline'), so the stamp used for text rows
+has no effect there, and when the row is the first row of a window it makes
+the row taller by an amount that depends on the spacer.  Blank-line
+newlines are therefore never given the `line-prefix'/`wrap-prefix' spacer.
+
+nil  The blank row is one plain glyph height (the default; what it was
+     displayed as before, without the first-row effect).
+t    The blank row is as tall as a text row: its newline gets a
+     `line-height' property equal to the spacer height in pixels.
+
+After changing the value, refontify the buffer (for example
+`font-lock-flush') so the stamps are redone."
+  :type 'boolean
+  :group 'variable-spacing)
+
+(defun variable-spacing--blank-newlines (beg end)
+  "Return the positions in BEG..END of newlines that end a blank line.
+A blank line's newline is a newline whose previous character is also a
+newline (or that is at the start of the buffer).  Positions are in
+ascending order."
+  (save-match-data
+    (save-excursion
+      (let (found)
+        (goto-char beg)
+        (when (and (< beg end)
+                   (eq (char-after) ?\n)
+                   (or (bobp) (eq (char-before) ?\n)))
+          (push beg found))
+        (while (search-forward "\n\n" end t)
+          (push (1- (point)) found)
+          ;; Back over the second newline so "\n\n\n" yields both.
+          (backward-char 1))
+        (nreverse found)))))
+
+(defun variable-spacing--stamp-range (beg end spacer)
+  "Stamp SPACER on BEG..END unless it already carries exactly that stamp."
+  (if (variable-spacing--stamped-p beg end spacer)
+      (setq variable-spacing--stamp-skips
+            (1+ variable-spacing--stamp-skips))
+    (setq variable-spacing--stamp-writes
+          (1+ variable-spacing--stamp-writes))
+    (with-silent-modifications
+      (variable-spacing-clear beg end)
+      (put-text-property beg end 'line-prefix spacer)
+      (put-text-property beg end 'wrap-prefix spacer)
+      (put-text-property beg end variable-spacing--prop t))))
+
+(defun variable-spacing--stamp-blank (pos spacer)
+  "Stamp the blank-line newline at POS according to the spacing option.
+With `variable-spacing-blank-line-spacing' nil the newline carries no
+spacing; otherwise it carries `line-height' equal to the height in SPACER."
+  (let ((px (and variable-spacing-blank-line-spacing
+                 (car-safe (plist-get (cdr spacer) :height)))))
+    (if (integerp px)
+        (unless (and (eql (get-text-property pos 'line-height) px)
+                     (null (get-text-property pos 'line-prefix))
+                     (null (get-text-property pos 'wrap-prefix))
+                     (get-text-property pos variable-spacing--prop))
+          (with-silent-modifications
+            (variable-spacing-clear pos (1+ pos))
+            (put-text-property pos (1+ pos) 'line-height px)
+            (put-text-property pos (1+ pos) variable-spacing--prop t)))
+      (when (or (get-text-property pos variable-spacing--prop)
+                (get-text-property pos 'line-prefix)
+                (get-text-property pos 'wrap-prefix)
+                (get-text-property pos 'line-height))
+        (with-silent-modifications
+          (variable-spacing-clear pos (1+ pos))
+          (remove-text-properties pos (1+ pos)
+                                  '(line-prefix nil wrap-prefix nil
+                                    line-height nil)))))))
+
 (defun variable-spacing--apply-ratio (beg end value)
   "Stamp a line-spacing pixel spacer for VALUE on BEG..END.
 
@@ -356,16 +441,19 @@ most once per unique pair per cache-invalidation cycle."
                                        value measure-face)))
                                (puthash cache-key s cache)
                                s))))
-      (if (variable-spacing--stamped-p beg end spacer)
-          (setq variable-spacing--stamp-skips
-                (1+ variable-spacing--stamp-skips))
-        (setq variable-spacing--stamp-writes
-              (1+ variable-spacing--stamp-writes))
-        (with-silent-modifications
-          (variable-spacing-clear beg end)
-          (put-text-property beg end 'line-prefix spacer)
-          (put-text-property beg end 'wrap-prefix spacer)
-          (put-text-property beg end variable-spacing--prop t))))))
+      (let ((blanks (variable-spacing--blank-newlines beg end))
+            (start beg))
+        (if (null blanks)
+            (variable-spacing--stamp-range beg end spacer)
+          ;; Blank-line newlines are handled apart from the text around
+          ;; them; see `variable-spacing-blank-line-spacing'.
+          (dolist (pos blanks)
+            (when (< start pos)
+              (variable-spacing--stamp-range start pos spacer))
+            (variable-spacing--stamp-blank pos spacer)
+            (setq start (1+ pos)))
+          (when (< start end)
+            (variable-spacing--stamp-range start end spacer)))))))
 
 (defun variable-spacing--clear-ratio (_cookie)
   "No-op :clear function for `variable-spacing-ratio' registration.

@@ -501,6 +501,84 @@ calls."
     (should-not (get-text-property 1 'line-prefix))))
 
 ;;; -----------------------------------------------------------------------
+;;; Blank lines
+;;; -----------------------------------------------------------------------
+
+(defmacro vs-test--with-blank-lines (&rest body)
+  "Run BODY in a buffer \"aaaa\\n\\nbbbb\\n\\n\\ncccc\" with a stubbed spacer.
+Positions: blank-line newlines are 6, 12 and 13."
+  (declare (indent 0))
+  `(vs-test--with-buffer
+     (insert "aaaa\n\nbbbb\n\n\ncccc")
+     (setq variable-spacing--spacer-cache nil
+           variable-spacing--stamp-skips 0
+           variable-spacing--stamp-writes 0)
+     (cl-letf (((symbol-function 'variable-spacing--spacer)
+                (lambda (_ratio _face) (list 'space :width 0 :height '(30)))))
+       ,@body)))
+
+(ert-deftest vs/blank-newlines/found ()
+  (vs-test--with-blank-lines
+    (should (equal '(6 12 13)
+                   (variable-spacing--blank-newlines (point-min) (point-max))))
+    ;; A range starting on a blank newline includes it.
+    (should (equal '(12 13) (variable-spacing--blank-newlines 12 15)))
+    (should (null (variable-spacing--blank-newlines 1 6)))))
+
+(ert-deftest vs/apply-ratio/blank-lines-plain-by-default ()
+  (vs-test--with-blank-lines
+    (let ((variable-spacing-blank-line-spacing nil))
+      (variable-spacing--apply-ratio 1 (point-max) 1.6)
+      ;; Text and the newline ending a text line are stamped.
+      (dolist (p '(1 5 7 11 14 17))
+        (should (get-text-property p 'line-prefix)))
+      ;; Blank-line newlines carry nothing.
+      (dolist (p '(6 12 13))
+        (should-not (get-text-property p 'line-prefix))
+        (should-not (get-text-property p 'wrap-prefix))
+        (should-not (get-text-property p 'line-height))
+        (should-not (get-text-property p variable-spacing--prop))))))
+
+(ert-deftest vs/apply-ratio/blank-lines-spaced-uses-line-height ()
+  (vs-test--with-blank-lines
+    (let ((variable-spacing-blank-line-spacing t))
+      (variable-spacing--apply-ratio 1 (point-max) 1.6)
+      (dolist (p '(6 12 13))
+        (should (eql 30 (get-text-property p 'line-height)))
+        (should-not (get-text-property p 'line-prefix))
+        (should (get-text-property p variable-spacing--prop)))
+      (should (get-text-property 5 'line-prefix))
+      (should-not (get-text-property 5 'line-height)))))
+
+(ert-deftest vs/apply-ratio/blank-line-option-switches-both-ways ()
+  (vs-test--with-blank-lines
+    (let ((variable-spacing-blank-line-spacing t))
+      (variable-spacing--apply-ratio 1 (point-max) 1.6))
+    (let ((variable-spacing-blank-line-spacing nil))
+      (variable-spacing--apply-ratio 1 (point-max) 1.6)
+      (should-not (get-text-property 6 'line-height))
+      (should-not (get-text-property 6 variable-spacing--prop)))
+    (let ((variable-spacing-blank-line-spacing t))
+      (variable-spacing--apply-ratio 1 (point-max) 1.6)
+      (should (eql 30 (get-text-property 6 'line-height))))))
+
+(ert-deftest vs/apply-ratio/blank-line-text-stamps-are-skipped-when-unchanged ()
+  (vs-test--with-blank-lines
+    (let ((variable-spacing-blank-line-spacing nil))
+      (variable-spacing--apply-ratio 1 (point-max) 1.6)
+      (let ((writes variable-spacing--stamp-writes))
+        (variable-spacing--apply-ratio 1 (point-max) 1.6)
+        (should (= writes variable-spacing--stamp-writes))))))
+
+(ert-deftest vs/clear/removes-line-height ()
+  (vs-test--with-blank-lines
+    (let ((variable-spacing-blank-line-spacing t))
+      (variable-spacing--apply-ratio 1 (point-max) 1.6)
+      (variable-spacing-clear)
+      (should-not (get-text-property 6 'line-height))
+      (should-not (get-text-property 6 variable-spacing--prop)))))
+
+;;; -----------------------------------------------------------------------
 ;;; Run
 ;;; -----------------------------------------------------------------------
 
