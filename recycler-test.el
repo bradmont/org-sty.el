@@ -428,6 +428,11 @@ undoes fontification done before the frame existed)."
                (visibility . nil)
                (undecorated . t)
                (no-other-frame . t)
+               ;; Keep window-system focus off the page frames: a page
+               ;; frame that holds focus draws a cursor in its own
+               ;; window even when that window's cursor type is nil, and
+               ;; its `switch-frame' events clobber point.
+               (no-accept-focus . t)
                (skip-taskbar . t)
                (unsplittable . t)
                (menu-bar-lines . 0)
@@ -897,18 +902,106 @@ Return the window, or nil to let `display-buffer' try its other actions."
   "Schedule moving the selection off our frames (see `rvt--reclaim-selection')."
   (when (and (not (timerp rvt--reclaim-timer)) (rvt--selected-frame-ours-p))
     (setq rvt--reclaim-timer
-          (run-at-time 0 nil #'rvt--reclaim-selection))))
+          ;; No focus request (NO-FOCUS t): asking the window system to
+          ;; move the focus sends focus events, which select a page frame
+          ;; again; the selection was seen going back and forth about six
+          ;; times a second that way, with point stuck.
+          (run-at-time 0 nil #'rvt--reclaim-selection t))))
 
-(defun rvt--reclaim-selection ()
-  "If a page frame (or another of ours) is selected, select the placeholder."
+(defun rvt--reclaim-selection (&optional no-focus carry)
+  "If a page frame (or another of ours) is selected, select the placeholder.
+With NO-FOCUS the window system is not asked to move the input focus (only
+Emacs's own selection changes): asking from a command hook can make the
+window system send focus events, each of which runs another command.
+`select-window' restores the point the placeholder was left with.  With
+CARRY (a command has just run in the page window) the point of the
+document is carried across instead; without it, the point is the page
+window's own, which selecting its frame has just stored in the buffer: a
+page window not holding point has its point parked at its page's start,
+and carrying that is the snap-back to the page start."
   (setq rvt--reclaim-timer nil)
   (when (and (rvt--selected-frame-ours-p)
              (window-live-p rvt--placeholder)
              (not (active-minibuffer-window)))
-    (rvt--tr (format "selection was on frame %S; back to the placeholder"
-                     (frame-parameter (selected-frame) 'name)))
-    (select-frame-set-input-focus (window-frame rvt--placeholder))
-    (select-window rvt--placeholder)))
+    (let ((pt (and carry
+                   (eq (window-buffer (selected-window)) rvt--doc)
+                   (with-current-buffer rvt--doc (point)))))
+      (rvt--note "reclaim: selected %S (frame %S) this-command=%S no-focus=%S pt=%S; placeholder window-point %S"
+                 (selected-window) (frame-parameter (selected-frame) 'name)
+                 this-command no-focus pt (window-point rvt--placeholder))
+      (rvt--tr (format "selection was on frame %S window %S; back to the placeholder (point %S, placeholder had %S)"
+                       (frame-parameter (selected-frame) 'name)
+                       (selected-window) pt (window-point rvt--placeholder)))
+      (if no-focus
+          (select-frame (window-frame rvt--placeholder) t)
+        (select-frame-set-input-focus (window-frame rvt--placeholder)))
+      (select-window rvt--placeholder)
+      (when (and pt (eq (current-buffer) rvt--doc))
+        (goto-char pt)))))
+
+(defvar rvt--on-command-times nil
+  "Times of the recent reclaims from `rvt--on-command', newest first.")
+
+(defvar rvt--switches-ignored 0
+  "How many switch-frame events to one of our frames were ignored.")
+
+(defun rvt--ignore-switch-to-ours (orig event &rest args)
+  "Around advice of `handle-switch-frame': ignore a switch to one of our frames.
+The window system sends a switch-frame event whenever its focus, or the
+frame a key came from, is a page frame (child frames take the focus when
+clicked, and `select-frame-set-input-focus' cannot take it back on
+Wayland).  Selecting the page frame restores the point of its window, a
+parked one, in the document, which snapped the cursor back to the page
+start.  The event is dropped here rather than turned into another
+command, because other commands call `handle-switch-frame' themselves:
+the prefix-argument map does (a count such as `6j' ended on the page
+frame), and replacing the command would lose the pending prefix."
+  (if (and rvt--pool (eq (car-safe event) 'switch-frame)
+           (memq (cadr event) (rvt--our-frames)))
+      (cl-incf rvt--switches-ignored)
+    (apply orig event args)))
+
+(defun rvt--on-pre-command ()
+  "Before every command: keep the commands in the placeholder."
+  (when rvt--pool
+    ;; An error in a command hook makes Emacs clear the whole hook, so
+    ;; none escapes from here.
+    (condition-case err
+        (rvt--on-command nil)
+      (error (rvt--note "rvt--on-pre-command failed: %S" err)))))
+
+(defun rvt--on-post-command ()
+  "After every command: put the selection back on the placeholder.
+The point is carried over only if a command (not a frame switch) ran in
+the page window."
+  (condition-case err
+      (rvt--on-command (not (memq this-command
+                                  '(nil handle-switch-frame ignore))))
+    (error (rvt--note "rvt--on-post-command failed: %S" err))))
+
+(defvar rvt--reclaim-paused-until 0.0
+  "Time until which `rvt--on-command' does nothing (after a reclaim loop).")
+
+(defun rvt--on-command (carry)
+  "Select the placeholder if one of our frames is selected; CARRY: keep point.
+`window-selection-change-functions' and the timer are too late: with the
+focus in a page frame, a command ran in the page window, which scrolled
+itself when point left the page and then moved point back."
+  (when (and rvt--pool (rvt--selected-frame-ours-p))
+    ;; Circuit breaker: more than 30 reclaims in a second means a loop
+    ;; (the selection keeps coming back).  Pause for two seconds, then
+    ;; try again; never remove the hooks (without them the point sticks).
+    (let ((now (float-time)))
+      (unless (< now rvt--reclaim-paused-until)
+        (setq rvt--on-command-times
+              (cons now (cl-remove-if (lambda (tm) (> (- now tm) 1.0))
+                                      rvt--on-command-times)))
+        (if (> (length rvt--on-command-times) 30)
+            (progn
+              (setq rvt--reclaim-paused-until (+ now 2.0)
+                    rvt--on-command-times nil)
+              (rvt--note "rvt--on-command: reclaim loop, paused 2 s"))
+          (rvt--reclaim-selection t carry))))))
 
 (defun rvt--make-top-level-viewer ()
   "Create the viewer as a separate top-level frame and show the host in it."
@@ -2300,7 +2393,10 @@ revert at once), and not twice in a second with the same result."
                      (pagination-start rvt--table (1+ page))
                    (rvt--doc-end)))
             (pt (window-point win)))
-        (unless (and (>= pt start) (< pt end))
+        ;; Never the selected window: its point is the document's point,
+        ;; and moving it here is a visible snap-back.
+        (unless (or (and (>= pt start) (< pt end))
+                    (eq win (selected-window)))
           (set-window-point win start))))
     (unless (and (eql (aref slot 3) x) (eql (aref slot 4) y))
       (aset slot 3 x)
@@ -2349,38 +2445,110 @@ Return non-nil if its frame was just made visible."
 (defvar rvt--cursor-was nil
   "(LOCAL-P . VALUE) of `cursor-in-non-selected-windows' in the document.")
 
+(defcustom rvt-solid-box-cursor t
+  "Non-nil means draw a filled box cursor solid in the holder page window.
+Emacs draws a filled box as a hollow box in a window that is not selected,
+and the page windows never are.  The cursor is drawn instead as the
+character at point in the cursor colours, by an overlay that shows in the
+holder window only (the character stays readable, as with a real box).
+Where there is no visible character to colour (end of line, invisible or
+display text) a bar cursor `(bar . 1000)' is used: its width is clamped to
+the glyph under it, so it is a solid rectangle one character wide, as tall
+as the row like the insert-state bar."
+  :type 'boolean
+  :group 'rvt)
+
+(defvar rvt--cursor-ov nil
+  "Overlay that draws the solid box cursor in the holder window, or nil.")
+
+(defun rvt--cursor-ov-delete ()
+  "Remove the solid box cursor overlay."
+  (when (overlayp rvt--cursor-ov)
+    (delete-overlay rvt--cursor-ov))
+  (setq rvt--cursor-ov nil))
+
+(defun rvt--holder-cursor-type (w pt)
+  "The window cursor type for page window W, which holds point PT.
+Current buffer is the document.  Returns t (use the buffer's
+`cursor-type'), nil (the solid box overlay draws the cursor) or a wide
+bar, and keeps the overlay in step: a filled box becomes solid when
+`rvt-solid-box-cursor' is set."
+  (let* ((bct cursor-type)
+         ;; t in the buffer means the frame's cursor type.
+         (ct (if (eq bct t) (frame-parameter nil 'cursor-type) bct))
+         (box (and rvt-solid-box-cursor
+                   bct
+                   (or (memq ct '(box t))
+                       (and (consp ct) (eq (car ct) 'box))))))
+    (cond
+     ((not box)
+      (rvt--cursor-ov-delete)
+      t)
+     ((and (< pt (point-max))
+           (not (eq (char-after pt) ?\n))
+           (not (invisible-p pt))
+           (not (get-text-property pt 'display)))
+      (let* ((f (window-frame w))
+             (bg (or (frame-parameter f 'cursor-color)
+                     (face-background 'cursor nil t)))
+             (fg (frame-parameter f 'background-color)))
+        (if (overlayp rvt--cursor-ov)
+            (move-overlay rvt--cursor-ov pt (1+ pt) (current-buffer))
+          (setq rvt--cursor-ov (make-overlay pt (1+ pt) (current-buffer)))
+          (overlay-put rvt--cursor-ov 'rvt-cursor t)
+          (overlay-put rvt--cursor-ov 'priority 10000))
+        (overlay-put rvt--cursor-ov 'window w)
+        (overlay-put rvt--cursor-ov 'face `(:background ,bg :foreground ,fg)))
+      nil)
+     (t
+      (rvt--cursor-ov-delete)
+      '(bar . 1000)))))
+
 (defun rvt--sync-cursor ()
   "Draw the cursor in the page window that holds point, and in no other.
 The selected window is normally the placeholder, hidden under the viewer,
 so a page window is a non-selected window and shows a cursor only if the
 buffer's `cursor-in-non-selected-windows' allows it (Doom sets it to nil
-globally).  It is set here, buffer-locally, to the buffer's `cursor-type'
-so the cursor looks as it would in the selected window (evil's state
-cursors included); a window's own cursor type of nil hides it in the
-pages that do not hold point (checked: the window setting overrides the
-buffer's).  A page window gets point set to the document's point."
+globally).  It is set here, buffer-locally, to t.  Read in xdisp.c
+(`get_window_cursor_type'): for a non-selected window, any value other
+than t is returned as the cursor type and the window's own cursor type is
+never consulted, so a `box' there drew a cursor in every page window (the
+phantom cursor at the first character of the page below the holder).  With
+t the window's own type decides: nil hides the cursor in the pages that do
+not hold point, t (use the buffer's `cursor-type', evil's state cursors
+included) shows it in the holder, with a filled box drawn hollow (t
+\"modifies\" the normal type).  A page window gets point set to the
+document's point."
   (when (buffer-live-p rvt--doc)
     (with-current-buffer rvt--doc
       (let* ((pt (point))
              (page (pagination-page-at rvt--table pt))
-             (sel (selected-window)))
-        (setq-local cursor-in-non-selected-windows
-                    (cond ((null cursor-type) nil)
-                          ((eq cursor-type t) 'box)
-                          (t cursor-type)))
+             (sel (selected-window))
+             (holder nil))
+        (setq-local cursor-in-non-selected-windows t)
         (dolist (s rvt--pool)
           (let ((w (frame-root-window (aref s 0)))
                 (p (aref s 1)))
             (cond ((eq w sel) (set-window-cursor-type w t))
                   ((eql p page)
+                   (setq holder t)
                    ;; Turning the cursor on does not redraw the window
                    ;; either, when its point is already where it was.
-                   (unless (eq (window-cursor-type w) t)
-                     (set-window-cursor-type w t)
-                     (force-window-update w))
+                   (let ((want (rvt--holder-cursor-type w pt)))
+                     (unless (equal (window-cursor-type w) want)
+                       (set-window-cursor-type w want)
+                       (force-window-update w)))
                    (unless (eql (window-point w) pt)
+                     (rvt--note "sync-cursor: page %S window point %S -> %S (selected %S)"
+                                p (window-point w) pt
+                                (if (eq sel rvt--placeholder) "placeholder" sel))
                      (set-window-point w pt)))
                   (t
+                   ;; A cursor at the page's first character is not moved
+                   ;; by parking point there: redraw the window.
+                   (when (window-cursor-type w)
+                     (set-window-cursor-type w nil)
+                     (force-window-update w))
                    (set-window-cursor-type w nil)
                    ;; Changing the cursor type does not make Emacs redraw
                    ;; the window, so the cursor point has just left stayed
@@ -2388,7 +2556,11 @@ buffer's).  A page window gets point set to the document's point."
                    ;; at the page's start, where no cursor is drawn.
                    (let ((start (aref s 2)))
                      (when (and start (not (eql (window-point w) start)))
-                       (set-window-point w start)))))))))))
+                       (set-window-point w start)))))))
+        ;; No page window holds point (or a page window is selected and
+        ;; draws its own cursor): no overlay cursor.
+        (unless holder
+          (rvt--cursor-ov-delete))))))
 
 (defun rvt--update (&optional win)
   "Recycle and position page frames for the host window WIN's scroll state.
@@ -2487,6 +2659,8 @@ coordinate of the window top: the scroll offset less the header height."
     (let ((root (frame-root-window rvt--viewer))
           (ph rvt--placeholder))
       (when (or (eq win root) (and ph (eq win ph))
+                ;; t: all windows are to be redisplayed.
+                (eq win t)
                 (and (consp win) (or (memq root win)
                                      (and ph (memq ph win)))))
         (condition-case err
@@ -3158,12 +3332,12 @@ moment.  For finding out why `posn-at-x-y' and `vertical-motion' disagree."
               (let* ((p (aref s 1))
                      (rows (ignore-errors (face-extra--observe-read-window w))))
                 (insert
-                 (format "         table start=%S next=%S | window start=%S end=%S point=%S vscroll=%S | whole rows read=%S end=%S bottom=%S\n"
+                 (format "         table start=%S next=%S | window start=%S end=%S point=%S vscroll=%S cursor-type=%S | whole rows read=%S end=%S bottom=%S\n"
                          (pagination-start rvt--table p)
                          (and (< (1+ p) (pagination-count rvt--table))
                               (pagination-start rvt--table (1+ p)))
                          (window-start w) (window-end w) (window-point w)
-                         (window-vscroll w t)
+                         (window-vscroll w t) (window-cursor-type w)
                          (and rows (face-extra-rows-count rows))
                          (and rows (face-extra-rows-end rows))
                          (and rows (face-extra-rows-height rows)))))
@@ -3846,6 +4020,14 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
   (add-hook 'window-size-change-functions #'rvt--on-window-change)
   (add-hook 'window-configuration-change-hook #'rvt--on-window-change)
   (add-hook 'window-selection-change-functions #'rvt--on-select)
+  ;; First in the lists: before `rvt--follow' reads the selection.
+  (setq rvt--switches-ignored 0 rvt--on-command-times nil
+        rvt--reclaim-paused-until 0.0)
+  (advice-add 'handle-switch-frame :around #'rvt--ignore-switch-to-ours)
+  (add-hook 'pre-command-hook #'rvt--on-pre-command -90)
+  (add-hook 'post-command-hook #'rvt--on-post-command -90)
+  (with-current-buffer rvt--doc
+    (add-hook 'post-command-hook #'rvt--on-post-command -90 t))
   (add-to-list 'display-buffer-alist rvt--display-entry)
   (make-frame-visible rvt--viewer)
   (rvt--show-point rvt--start-pos)
@@ -3880,6 +4062,9 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
   (remove-hook 'window-size-change-functions #'rvt--on-window-change)
   (remove-hook 'window-configuration-change-hook #'rvt--on-window-change)
   (remove-hook 'window-selection-change-functions #'rvt--on-select)
+  (advice-remove 'handle-switch-frame #'rvt--ignore-switch-to-ours)
+  (remove-hook 'pre-command-hook #'rvt--on-pre-command)
+  (remove-hook 'post-command-hook #'rvt--on-post-command)
   (setq display-buffer-alist (delete rvt--display-entry display-buffer-alist))
   (when (timerp rvt--reclaim-timer) (cancel-timer rvt--reclaim-timer))
   (setq rvt--reclaim-timer nil)
@@ -3910,11 +4095,13 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
       (remove-hook 'after-change-functions #'rvt--after-change t)
       (remove-hook 'kill-buffer-hook #'rvt--on-kill-buffer t)
       (remove-hook 'post-command-hook #'rvt--follow t)
+      (remove-hook 'post-command-hook #'rvt--on-post-command t)
       (when rvt--cursor-was
         (if (car rvt--cursor-was)
             (setq-local cursor-in-non-selected-windows (cdr rvt--cursor-was))
           (kill-local-variable 'cursor-in-non-selected-windows)))
       (setq rvt--cursor-was nil)
+      (rvt--cursor-ov-delete)
       (setq rvt-mode nil)
       (rvt-doc-mode -1)))
   (dolist (s rvt--pool)
@@ -3932,6 +4119,17 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
     (set-window-fringes rvt--placeholder nil nil)
     (set-window-margins rvt--placeholder nil nil))
   (rvt--restore-olivetti)
+  ;; The frames that had the input focus are gone; give it to the user's
+  ;; window, now and once more when the window system has settled (without
+  ;; this Emacs was seen to ignore keys until a motion key was pressed).
+  (when (window-live-p rvt--placeholder)
+    (let ((main (window-frame rvt--placeholder)))
+      (select-frame-set-input-focus main)
+      (select-window rvt--placeholder)
+      (run-with-timer 0.1 nil
+                      (lambda ()
+                        (when (frame-live-p main)
+                          (select-frame-set-input-focus main))))))
   (setq rvt--pool nil rvt--viewer nil rvt--host nil
         rvt--header nil rvt--footer nil
         rvt--placeholder nil rvt--viewer-geom nil rvt--margins nil
