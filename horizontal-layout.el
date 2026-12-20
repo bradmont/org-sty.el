@@ -1179,7 +1179,7 @@ given, is such a stored value and is used as is."
   (unless (and (eq value 'justify)
                (eq (char-after (1- lend)) ?\n))
   (let* ((win   (get-buffer-window (current-buffer)))
-         (avail (and win (window-body-width win t))))
+         (avail (and win (face-extra-window-text-width win))))
     (when avail
       (let* (;; line-prefix fires at logical BOL; wrap-prefix fires at
              ;; continuation visual-line starts.
@@ -1467,7 +1467,7 @@ difference on every word would mean the measurement includes a line prefix.
 Also prints the stored `next-word' property.  Needs a live window."
   (interactive)
   (let* ((win   (get-buffer-window (current-buffer)))
-         (avail (and win (window-body-width win t))))
+         (avail (and win (face-extra-window-text-width win))))
     (unless avail
       (user-error "Buffer is not displayed in a window"))
     (let* ((para (face-extra--paragraph-bounds (point) (point)))
@@ -1521,7 +1521,7 @@ cold cache.  Lines are located via `text-align--line-length-prop', so a
 stale length from an earlier layout gives a stale word position."
   (interactive "P")
   (let* ((win   (get-buffer-window (current-buffer)))
-         (avail (and win (window-body-width win t))))
+         (avail (and win (face-extra-window-text-width win))))
     (unless avail
       (user-error "Buffer is not displayed in a window"))
     (let* ((para   (face-extra--paragraph-bounds (point) (point)))
@@ -1585,7 +1585,7 @@ Fires only when point is at visual-line beginning position."
   (when (and (bound-and-true-p text-align-justify-debug-mode)
              (= (point) (save-excursion (beginning-of-visual-line) (point))))
     (let* ((win   (get-buffer-window (current-buffer)))
-           (avail (and win (window-body-width win t))))
+           (avail (and win (face-extra-window-text-width win))))
       (when avail
         (let* ((lbeg (point))
                (lend (save-excursion (vertical-motion 1)
