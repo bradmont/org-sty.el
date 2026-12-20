@@ -449,29 +449,73 @@ SUB is whitespace (or SUB is at the start of the buffer)."
         (or (<= beg (point-min))
             (memq (char-before beg) '(?\s ?\t ?\n)))))))
 
+(defconst org-cite-appear--text-prop 'org-cite-appear--text
+  "Overlay property holding the string a sub-overlay stands for.
+Kept apart from `display'/`before-string' because a sub may show
+nothing itself while its neighbour shows its text (see
+`org-cite-appear--sub-show').")
+
+(defun org-cite-appear--adjacent-sub (pos type &optional ends-at)
+  "Return the sub-overlay of TYPE that starts at POS, or ends at POS.
+ENDS-AT non-nil selects the overlay that ends at POS."
+  (cl-find-if
+   (lambda (o)
+     (and (overlay-get o org-cite-appear--hidden-prop)
+          (eq (overlay-get o org-cite-appear--type-prop) type)
+          (= pos (if ends-at (overlay-end o) (overlay-start o)))))
+   (overlays-in (max (point-min) (1- pos)) (min (point-max) (1+ pos)))))
+
 (defun org-cite-appear--sub-show (sub string)
   "Make sub-overlay SUB display STRING in place of its buffer text.
+
 Emacs ignores `wrap-prefix' (the margin and hanging indent) on a
 continuation line whose first character carries a `display'
-replacement, but not when the line starts with an invisible character
-followed by a `before-string'; the two render identically.  So a sub
-that can begin a wrapped line (`org-cite-appear--can-start-line-p':
-the open overlay after a space, a key after a prefix or `; ') uses
-`invisible' plus `before-string'.  The others use `display'.  The split
-matters: when invisible overlays touch (`[cite:@key', `@key]'), Emacs
-shows only the `before-string' of the last one of the run, and subs that
-can start a line are never adjacent to another sub."
-  (if (org-cite-appear--can-start-line-p sub)
-      (progn (overlay-put sub 'display nil)
-             (overlay-put sub 'invisible t)
-             (overlay-put sub 'before-string string))
-    (overlay-put sub 'invisible nil)
-    (overlay-put sub 'before-string nil)
-    (overlay-put sub 'display string)))
+replacement, and also on the continuation made inside a `display'
+string (so a multi-author name could not wrap).  It keeps the prefix
+when the buffer text is `invisible' and the string is a
+`before-string'; the two render identically.  So a key sub always uses
+`invisible' plus `before-string', and so do the open and close subs
+when they can begin a wrapped line (`org-cite-appear--can-start-line-p').
+The others use `display'.
+
+When invisible overlays touch (`[cite:@key', `@key]'), Emacs shows only
+the `before-string' of the last one of the run.  So a key sub that
+directly follows the open sub shows the open sub's string as well
+\(\"(\" and the key as one string), and the open sub then shows nothing.
+Such a string can wrap at its spaces."
+  (overlay-put sub org-cite-appear--text-prop string)
+  (with-current-buffer (overlay-buffer sub)
+    (pcase (overlay-get sub org-cite-appear--type-prop)
+      ('key
+       (let ((open (org-cite-appear--adjacent-sub (overlay-start sub) 'open t)))
+	 (when open
+           (overlay-put open 'display nil)
+           (overlay-put open 'before-string nil)
+           (overlay-put open 'invisible t)
+           (setq string (concat (overlay-get open org-cite-appear--text-prop)
+				string)))
+	 (overlay-put sub 'display nil)
+	 (overlay-put sub 'invisible t)
+	 (overlay-put sub 'before-string string)))
+      (type
+       (cond
+	((and (eq type 'open)
+              (org-cite-appear--adjacent-sub (overlay-end sub) 'key))
+	 (overlay-put sub 'display nil)
+	 (overlay-put sub 'before-string nil)
+	 (overlay-put sub 'invisible t))
+	((org-cite-appear--can-start-line-p sub)
+	 (overlay-put sub 'display nil)
+	 (overlay-put sub 'invisible t)
+	 (overlay-put sub 'before-string string))
+	(t
+	 (overlay-put sub 'invisible nil)
+	 (overlay-put sub 'before-string nil)
+	 (overlay-put sub 'display string)))))))
 
 (defun org-cite-appear--sub-string (sub)
-  "Return the string SUB currently displays, or nil when it is revealed."
-  (or (overlay-get sub 'before-string) (overlay-get sub 'display)))
+  "Return the string SUB stands for, or nil when it is revealed."
+  (overlay-get sub org-cite-appear--text-prop))
 
 (defun org-cite-appear--make-overlay (beg end)
   "Create a sentinel overlay at BEG..END and immediately build sub-overlays.
@@ -908,7 +952,8 @@ while the raw markup is visible.  Positions point just before the closing `]'
   (dolist (sub (overlay-get sentinel org-cite-appear--subs-prop))
     (overlay-put sub 'display nil)
     (overlay-put sub 'invisible nil)
-    (overlay-put sub 'before-string nil))
+    (overlay-put sub 'before-string nil)
+    (overlay-put sub org-cite-appear--text-prop nil))
   ;; Remove keymap/mouse-face from sentinel so normal Org bindings fire.
   (overlay-put sentinel 'keymap     nil)
   (overlay-put sentinel 'mouse-face nil)
@@ -1128,7 +1173,7 @@ ORIG is `citar-org-cite-basic-activate'; CITATION is the org-element."
 
 
 ;;; ----------------------------------------------------------------
-;;; Bibliography preload
+;;; Lazy bibliography load
 ;;; ----------------------------------------------------------------
 
 ;; The "Updating bibliography FILE...done (N seconds)" message comes from
@@ -1138,55 +1183,26 @@ ORIG is `citar-org-cite-basic-activate'; CITATION is the org-element."
 ;; `citar-cache--get-bibliographies' -> `citar-cache--get-bibliography').
 ;; `org-cite-insert' triggers it because it loads citar and asks for the
 ;; entries.  Because citar's own activation function is suppressed in
-;; this mode, on a fresh session nothing else does, and citar may not
-;; even be loaded (`--do-format' only forces the load when
-;; `citar-get-entry' is already `fboundp').
+;; this mode, nothing else does.
+;;
+;; The load is deferred to the first citation that is actually formatted:
+;; `org-cite-appear--do-format' calls `org-cite-appear--citar-available-p',
+;; which requires citar, and then asks it for the entries.  A buffer with
+;; no citations never gets there, so enabling the mode costs nothing for
+;; it.
 
 (declare-function citar-get-entries "citar")
 (defvar face-extra-reset-paragraph-functions)
 
 (defcustom org-cite-appear-preload-bibliography t
-  "When non-nil, load citar's bibliography cache when the mode is enabled.
-The load runs once in an idle timer, requires `citar' and `citar-org'
-if needed, and does nothing when citar is not installed.  Without it
-the cache is not populated until the first `org-cite-insert'."
+  "When non-nil, load citar the first time a citation is formatted.
+`citar' and `citar-org' are required (and the bibliography parsed) by
+the idle formatter when it meets the first citation, so that the
+author and year are known instead of showing \"?\".  Nothing is loaded
+while the buffer has no citation.  When nil, citar's data is only used
+when something else has already loaded it."
   :group 'org-cite-appear
   :type 'boolean)
-
-(defun org-cite-appear--requeue-all ()
-  "Queue every citation overlay in the buffer for formatting again.
-The currently revealed citation is left alone."
-  (let ((revealed-ov (plist-get org-cite-appear--revealed :ov)))
-    (save-restriction
-      (widen)
-      (dolist (ov (overlays-in (point-min) (point-max)))
-        (when (and (eq (overlay-get ov 'keymap) org-cite-appear--overlay-map)
-                   (not (eq ov revealed-ov)))
-          (overlay-put ov org-cite-appear--needs-format-prop t)
-          (cl-pushnew ov org-cite-appear--pending)))))
-  (when org-cite-appear--pending
-    (org-cite-appear--schedule-format)))
-
-(defun org-cite-appear--preload-bibliography (buf)
-  "Populate citar's bibliography cache from BUF, if citar is available.
-Calls `citar-get-entries' in BUF, which parses the bibliography files
-\(printing \"Updating bibliography ...\").  When citar was not loaded
-before, citations already rendered without bibliographic data are
-queued for formatting again.  Errors are reported, never signalled."
-  (when (and (buffer-live-p buf) (require 'citar nil t))
-    (with-current-buffer buf
-      (when org-cite-appear-mode
-        (let ((was-loaded (featurep 'citar-org)))
-          (condition-case err
-              (progn
-                (require 'citar-org nil t)
-                (citar-get-entries)
-                (unless was-loaded
-                  (org-cite-appear--requeue-all)))
-            (error
-             (message "org-cite-appear: bibliography preload failed: %s"
-                      (error-message-string err)))))))))
-
 
 ;;;###autoload
 (defun org-cite-appear-refresh ()
@@ -1254,11 +1270,6 @@ available; falls back to the raw key when citar is not loaded."
           (org-cite-appear--scan-and-create (point-min) (point-max)))
         ;; Kick off idle formatting.
         (org-cite-appear--schedule-format)
-        ;; Load citar's bibliography cache once, off the critical path.
-        (when org-cite-appear-preload-bibliography
-          (run-with-idle-timer 0.1 nil
-                               #'org-cite-appear--preload-bibliography
-                               (current-buffer)))
         ;; Rebuild overlays when `face-extra-reset-paragraph' deletes them.
         (add-hook 'face-extra-reset-paragraph-functions
                   #'org-cite-appear--after-paragraph-reset nil t)
