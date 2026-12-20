@@ -2122,6 +2122,46 @@ Requires: pagination as a prerequisite, a custom scroll-event model
 for near-term implementation; noted here so the architecture is not designed
 in a way that forecloses it.
 
+**Recycler-view pagination — recalled design sketch (from the owner's
+memory, 2026-12-12; no earlier chat or file records it; NOT designed, NOT
+implemented).**  The child-frame idea above, fleshed out:
+
+- *Host buffer + position-relative child frames.*  The document buffer is
+  shown in a "host" window.  Page frames are child frames positioned
+  relative to host-buffer positions, not independent top-level windows.
+- *One very tall line per page in the host.*  The host buffer displays one
+  very tall display line per page, so the host window's scroll bar (and
+  scroll position) represents the whole document at the right scale.  The
+  child frames sit over those tall lines and show the real content.
+- *Pool of ~3 frames, recycled.*  Only the pages at or near the viewport
+  have a live frame; as the user scrolls a frame is re-pointed at the next
+  page (as in Android's RecyclerView), so cost is bounded by the pool, not
+  the page count.
+- *Buffer narrowing per page.*  Each page frame shows its page's range of
+  the document via narrowing (indirect buffers or per-window narrowing;
+  the choice is open).  Consequence to work out: `face-extra` state is
+  per buffer (jit-lock, line records, char-width cache, justify ring, pass-3
+  pending region, `face-extra--vline-*`), so the choice between one buffer
+  narrowed per frame and an indirect buffer per frame decides what is
+  shared.
+- *Footnotes stay inline in the body text.*  Footnotes are rendered inside
+  the page body by `org-footnote-extra` (as today); they are NOT moved to a
+  separate footnote window or a footnote zone.  This is a deliberate
+  decision: the current inline rendering works well.  It makes the
+  "Footnote side window" fallback above and a per-page footnote window
+  unwanted for this design.  The page's height accounting (Pass 4) must
+  therefore include footnote lines as ordinary body lines.  Editing helpers
+  for the `[fn:...]` tags are a separate item; see "Footnote editing and
+  consistency helpers" below.
+- *Still open (not discussed or not remembered):* scroll-event model
+  (host scroll vs frame scroll, wheel/touchpad, `pixel-scroll-precision`),
+  point and selection crossing page boundaries, focus routing between
+  frames, how frame size/position tracks the host's tall line (including
+  during text-scale and window resize), how a page-height change while
+  typing moves later page boundaries (re-narrow, re-flow), and how
+  `face-extra`'s per-keystroke machinery behaves when the edited line is in
+  a recycled frame's window.
+
 ### Print correspondence (long-term goal)
 
 The ultimate goal of the page layout system is **pixel-perfect
@@ -2671,3 +2711,15 @@ feature.
 
 No implementation is planned yet.  Record this section so the design space
 is not re-explored from scratch when the time comes.
+
+### Footnote editing and consistency helpers (TODO, not designed)
+
+Footnotes are rendered inline in the body text (`org-footnote-extra`), and
+this is the intended long-term presentation, including under pagination
+(see "Recycler-view pagination" above: no separate footnote window).  Since
+the user works with the rendered form, helpers will eventually be needed to
+create, edit and maintain consistency with the underlying Org `[fn:...]`
+tags: references and definitions in step (no orphan or duplicate keys),
+renumbering, jumping between reference and definition, safe
+delete/move of a reference together with its definition, and the
+copy/cut handling described above.  Scope and UI undecided.
