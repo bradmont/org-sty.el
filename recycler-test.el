@@ -2686,18 +2686,18 @@ coordinate of the window top: the scroll offset less the header height."
                  (inset rvt-badge-inset-px)
                  (maxw (max 1 (- r l (* 2 inset))))
                  (title (buffer-name rvt--doc))
-                 ;; While the pagination is unfinished the total is an
-                 ;; estimate; the number in parentheses is the frontier
-                 ;; page (1-based): the first page not fitted yet.
-                 (num (format "Page %d of %s%d%s" page
-                              (if (pagination-complete-p rvt--table) "" "~")
+                 ;; The total is not marked while it is an estimate (it
+                 ;; nearly always is); a check mark says it is exact.  For
+                 ;; an eager table the number in parentheses is the
+                 ;; frontier page (1-based): the first page not fitted yet.
+                 (num (format "Page %d of %d%s" page
                               (pagination-count rvt--table)
-                              (if (and (not (pagination-complete-p rvt--table))
-                                       (not (rvt--lazy-p))
-                                       (< (pagination-valid rvt--table)
-                                          (pagination-count rvt--table)))
-                                  (format " (%d)" (pagination-valid rvt--table))
-                                ""))))
+                              (cond ((pagination-complete-p rvt--table) " ✓")
+                                    ((and (not (rvt--lazy-p))
+                                          (< (pagination-valid rvt--table)
+                                             (pagination-count rvt--table)))
+                                     (format " (%d)" (pagination-valid rvt--table)))
+                                    (t "")))))
             (when (rvt--chrome-place rvt--header
                                      (+ l inset) (+ top inset)
                                      (min maxw (rvt--text-width title))

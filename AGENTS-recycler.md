@@ -412,8 +412,10 @@ it is here).
   ripple); the work then stops at the lookahead and the tail stays stale.
 - The viewport is chased only when it is within the lookahead of the
   frontier (`rvt--vis-hi`, set by `rvt--update`, which also schedules the
-  work).  Further away, page starts are approximate and the footer reads
-  "Page X of ~N" until the pagination is complete.
+  work).  Further away, page starts are approximate; the footer reads
+  "Page X of N", with " ✓" added once the pagination is complete (the
+  count is exact).  (It used to read "~N" while unfinished; changed
+  because an estimate is the normal case.)
 - `rvt-lookahead-pages`: 5 by default; 0 = only what is in view or edited
   (battery); t = the whole document in the background (mains).
   `rvt-initial-pages` (8) pages are fitted synchronously at start.
