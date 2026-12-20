@@ -2321,5 +2321,16 @@ are in `vm-calls' (newest first), each as (LINES WINDOW CUR-COL)."
   (should-not (face-extra--observe-read-window (selected-window)))
   (should-not (face-extra--observe-read-window nil)))
 
+(ert-deftest fe-text-width/plain-body-width-without-a-graphic-frame ()
+  ;; Batch has no window system: nothing is held back.
+  (with-temp-buffer
+    (set-window-buffer (selected-window) (current-buffer))
+    (should (= (window-body-width (selected-window) t)
+               (face-extra-window-text-width (selected-window))))))
+
+(ert-deftest fe-text-width/not-a-window-gives-the-body-width ()
+  (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) 800)))
+    (should (= 800 (face-extra-window-text-width 'fake-win)))))
+
 (provide 'test-face-extra)
 ;;; test-face-extra.el ends here

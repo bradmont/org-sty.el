@@ -676,6 +676,30 @@ Call when something other than the text changes where lines wrap: the
 window width, the font, the scale, a face's size."
   (setq face-extra--layout-gen (1+ face-extra--layout-gen)))
 
+(defun face-extra-window-text-width (win)
+  "Return the pixels of text a line in WIN can hold without wrapping.
+This is `window-body-width' (pixelwise) less what the display engine
+keeps back at the right edge (Emacs 30.2 `xdisp.c', read, and measured
+for the second case in a test frame):
+- a window with a right fringe wraps a glyph that ends exactly at the edge
+  (`display_line', `move_it_in_display_line_to': \"fits exactly\"), so a
+  line must end at least 1 px short: 1 px is left;
+- a window with no right fringe reserves the width of the continuation
+  glyph `\\' (`init_iterator': `last_visible_x -= continuation_pixel_width'),
+  unless its frame has the parameter `no-special-glyphs': one frame column
+  is left (the width of `\\' in the frame's default font, approximated by
+  `frame-char-width').
+A text terminal frame gets the plain body width.  A line stamped to
+exactly `window-body-width' used to be wrapped by `vertical-motion' one
+word early (the \"one-word overflow\")."
+  (let ((w (window-body-width win t))
+        (f (and (window-live-p win) (window-frame win))))
+    (cond
+     ((not (and f (display-graphic-p f))) w)
+     ((> (nth 1 (window-fringes win)) 0) (1- w))
+     ((frame-parameter f 'no-special-glyphs) w)
+     (t (- w (frame-char-width f))))))
+
 (defun face-extra--invalidate-cache ()
   "Clear the per-face cache for the current buffer.
 Also runs `face-extra-invalidate-cache-functions' so secondary caches
@@ -2486,7 +2510,7 @@ single-character edit its pixel width:
           (face-extra-line-right ctx)
           (cdr res)
           (face-extra-line-avail ctx)
-          (and res (- (window-body-width win t) (car res) (cdr res)))
+          (and res (- (face-extra-window-text-width win) (car res) (cdr res)))
           (face-extra-line-natural ctx)
           (get-text-property beg face-extra-line-natural-prop)
           (face-extra-line-next-word ctx)
