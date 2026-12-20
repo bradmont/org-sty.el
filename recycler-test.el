@@ -2328,11 +2328,12 @@ this (for a battery)."
 (defvar rvt--heals nil
   "Hash table (PAGE START WINDOW-START) -> time of the last heal, or nil.")
 
-(defun rvt--rewind-risk-p (start)
-  "Non-nil if a window starting at START would be moved back by Emacs.
-That happens (measured) when the document's point lies in the same
-logical line as START but before it: redisplay then starts the window at
-the beginning of that line, a row or more above where it was put."
+(defun rvt--rewind-bol (start)
+  "Start of START's logical line if a window at START would be rewound, else nil.
+That happens (read in `compute_window_start_on_continuation_line', and
+measured) when the document's point lies in the same logical line as
+START but before it: redisplay then starts the window at the row holding
+point, a row or more above where it was put."
   (with-current-buffer rvt--doc
     (let ((pt (point)))
       (save-excursion
@@ -2340,7 +2341,67 @@ the beginning of that line, a row or more above where it was put."
           (widen)
           (goto-char start)
           (let ((bol (line-beginning-position)))
-            (and (< bol start) (>= pt bol) (< pt start))))))))
+            (and (< bol start) (>= pt bol) (< pt start) bol)))))))
+
+(defun rvt--rewind-risk-p (start)
+  "Non-nil if a window starting at START would be moved back by Emacs.
+See `rvt--rewind-bol'."
+  (and (rvt--rewind-bol start) t))
+
+;; Redisplay cannot be stopped from rewinding such a window (it does it
+;; whenever any window of the buffer is flagged for redisplay, and an
+;; overlay move or a `force-window-update' flags them all, so that is
+;; every point move).  So the rows it brings back are hidden instead: the
+;; text from the start of the line up to the page's start is made
+;; invisible in that window only (an overlay with a `window' property),
+;; for as long as point is in that stretch.  The page's first visible row
+;; is then the same whatever row the window starts at.
+
+(defvar rvt--masks nil
+  "Alist (WINDOW . OVERLAY): the overlays hiding rewound rows in page windows.")
+
+(defun rvt--mask-clear ()
+  "Delete every mask overlay and the invisibility spec element they use."
+  (dolist (m rvt--masks)
+    (when (overlayp (cdr m)) (delete-overlay (cdr m))))
+  (setq rvt--masks nil)
+  (when (buffer-live-p rvt--doc)
+    (with-current-buffer rvt--doc
+      (remove-from-invisibility-spec 'rvt-hidden))))
+
+(defun rvt--mask-sync ()
+  "Hide, in each page window at risk of a rewind, the rows before its page.
+Called before every redisplay of the viewer, after the starts are set."
+  (when (and rvt--table rvt--pool (buffer-live-p rvt--doc))
+    (progn
+      (dolist (s rvt--pool)
+        (let ((p (aref s 1)) (st (aref s 2)) (f (aref s 0)))
+          (when (and p st (frame-live-p f) (frame-visible-p f))
+            (let* ((w (frame-root-window f))
+                   (bol (rvt--rewind-bol st))
+                   (cell (assq w rvt--masks)))
+              (if (not bol)
+                  (when cell
+                    (when (overlayp (cdr cell)) (delete-overlay (cdr cell)))
+                    (setq rvt--masks (delq cell rvt--masks))
+                    (rvt--note "mask page %d: removed" p))
+                (let ((ov (cdr cell)))
+                  (if (overlayp ov)
+                      (unless (and (eql (overlay-start ov) bol) (eql (overlay-end ov) st))
+                        (move-overlay ov bol st rvt--doc))
+                    (with-current-buffer rvt--doc
+                      (add-to-invisibility-spec 'rvt-hidden))
+                    (setq ov (make-overlay bol st rvt--doc))
+                    (overlay-put ov 'invisible 'rvt-hidden)
+                    (overlay-put ov 'window w)
+                    (overlay-put ov 'priority 10000)
+                    (push (cons w ov) rvt--masks)
+                    (rvt--note "mask page %d: [%d,%d) hidden in its window" p bol st))))))))
+      ;; Masks of windows that are no longer in the pool.
+      (dolist (m (copy-sequence rvt--masks))
+        (unless (window-live-p (car m))
+          (when (overlayp (cdr m)) (delete-overlay (cdr m)))
+          (setq rvt--masks (delq m rvt--masks)))))))
 
 (defun rvt--heal-start-p (win page start)
   "Non-nil if WIN, showing PAGE, should have its start set to START again.
@@ -2653,8 +2714,53 @@ coordinate of the window top: the scroll offset less the header height."
         ;; Scrolling towards the frontier asks for more exact pages.
         (when (rvt--more-work-p) (rvt--schedule 0.3))))))
 
+(defvar rvt-debug-page-points t
+  "Non-nil: note page windows found displaced just before a redisplay.
+TEMPORARY, for finding what moves a page window's start (a page that
+shows the previous page's rows at its top).")
+
+(defvar rvt--debug-last-note nil
+  "The last line `rvt--debug-page-points' noted, to avoid repeating it.")
+
+(defun rvt--debug-page-points (arg)
+  "Note any page window whose point or start is not what the table says.
+Called at the start of `rvt--pre-redisplay' (ARG is its argument), before
+anything here moves a window.  Only the page after point's page and the
+one holding point are looked at."
+  (when (and rvt-debug-page-points rvt--table rvt--pool (buffer-live-p rvt--doc))
+    (let* ((pt (with-current-buffer rvt--doc (point)))
+           (page (pagination-page-at rvt--table pt))
+           (lines nil))
+      (dolist (s rvt--pool)
+        (let ((p (aref s 1)))
+          (when (and p (memq p (list page (1+ page))) (aref s 2)
+                     (frame-live-p (aref s 0)))
+            (let* ((w (frame-root-window (aref s 0)))
+                   (end (if (< (1+ p) (pagination-count rvt--table))
+                            (pagination-start rvt--table (1+ p))
+                          (rvt--doc-end)))
+                   (wpt (window-point w)) (ws (window-start w)))
+              (when (or (/= ws (aref s 2))
+                        (and (not (eql p page)) (or (< wpt (aref s 2)) (>= wpt end))))
+                (push (format "p%d ws=%d rec=%d wpt=%d [%d,%d)" p ws (aref s 2)
+                              wpt (aref s 2) end)
+                      lines))))))
+      (when lines
+        (let ((msg (format "pre-redisplay(%s): pt=%d page=%d sel=%s | %s"
+                           (cond ((eq arg t) "t") ((windowp arg) "win") (t "list"))
+                           pt page
+                           (if (eq (selected-window) rvt--placeholder)
+                               "placeholder" (selected-window))
+                           (mapconcat #'identity (nreverse lines) " | "))))
+          (unless (equal msg rvt--debug-last-note)
+            (setq rvt--debug-last-note msg)
+            (rvt--note "%s" msg)))))))
+
 (defun rvt--pre-redisplay (win)
   "Reposition page frames just before the host window WIN is redisplayed."
+  (condition-case err
+      (rvt--debug-page-points win)
+    (error (rvt--note "rvt--debug-page-points failed: %S" err)))
   (when (and (frame-live-p rvt--viewer) (buffer-live-p rvt--doc))
     (let ((root (frame-root-window rvt--viewer))
           (ph rvt--placeholder))
@@ -2665,7 +2771,8 @@ coordinate of the window top: the scroll offset less the header height."
                                      (and ph (memq ph win)))))
         (condition-case err
             (progn (rvt--sync-viewer)
-                   (rvt--update root))
+                   (rvt--update root)
+                   (rvt--mask-sync))
           (error (message "rvt: update failed: %S" err)))))))
 
 ;;;; Input
@@ -4102,6 +4209,7 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
           (kill-local-variable 'cursor-in-non-selected-windows)))
       (setq rvt--cursor-was nil)
       (rvt--cursor-ov-delete)
+      (rvt--mask-clear)
       (setq rvt-mode nil)
       (rvt-doc-mode -1)))
   (dolist (s rvt--pool)

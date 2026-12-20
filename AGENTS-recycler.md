@@ -2182,3 +2182,73 @@ in one run and 20 s in another), so compare within a run.
 - `rvt-refresh` still fits every page exactly (blocking).
 - `face-extra-render-ahead-mode` (the owner's config) is separate and
   untouched; it fontifies ahead, it does not paginate.
+
+## Point, focus, cursor and the window-start rewind (2026-12-20; owner-checked live except where noted)
+
+### Point and focus model
+
+- The document's point is the buffer's point, held by the selected
+  *placeholder* window.  Page frames are `no-accept-focus`;
+  `handle-switch-frame` is advised to drop switches to our frames;
+  pre/post-command hooks reclaim the selection (with a circuit breaker).
+  Focus goes back to the main frame in `rvt--stop`.
+- The page that holds point has its window point set to point
+  (`rvt--sync-cursor`); other pages park theirs at their start.
+
+### Cursor
+
+- Phantom box on the first character of the page below the holder: for a
+  non-selected window, `get_window_cursor_type` (`xdisp.c`) returns any
+  `cursor-in-non-selected-windows` value other than `t` without looking at
+  the window's own cursor type.  Fix: that variable is set buffer-locally
+  to `t`, and the window's own `cursor-type` does the choosing.
+- `rvt-solid-box-cursor` (default t): an overlay (`rvt--cursor-ov`,
+  limited to the holder window) paints the character at point in the
+  cursor colours; a `(bar . 1000)` cursor at EOL / invisible / display
+  text; hollow box otherwise.  The cursor is full row height (glyph strings
+  are `row->height` tall); that cannot be shortened.
+
+### Window-start rewind (read in `xdisp.c`; workaround live-checked)
+
+- Symptom: a page that starts in the middle of a paragraph shows the
+  previous page's last rows at its top.  The first row is the row holding
+  point on the previous page and follows point up and down; once point
+  passes the paragraph's first character the page snaps back.
+- Cause (read): `redisplay_window` calls
+  `compute_window_start_on_continuation_line` whenever
+  `windows_or_buffers_changed` is non-zero (before the force-start check,
+  so forcing the start does not help).  For a window whose start is
+  mid-line it picks the row start closest to the old start that is not
+  after PT, and PT there is the *buffer's* point (the document's point),
+  not the window's.  Point earlier in the same logical line therefore
+  moves the start to point's row; point before the line leaves it alone.
+- What flags the windows: `wset_redisplay` on a non-selected window,
+  `bset_redisplay` (overlay moves in a buffer shown in two windows),
+  `force-window-update`, `select-window` without norecord, and others.  In
+  practice every point move.  Not preventable here.
+- Tried and failed: re-setting the start with force before every redisplay
+  (it is rewound again at the next one).
+- Workaround (`rvt--mask-sync`, `rvt--rewind-bol`): while point is in a
+  page's first paragraph before the page's start, an overlay with the
+  `window` property (`invisible` `rvt-hidden`, added to
+  `buffer-invisibility-spec`) hides the text from the paragraph start to
+  the page start in that window only.  Whatever row Emacs starts the
+  window at, the first visible row is the page's.  Removed when point
+  leaves; `mask page N` lines in the trace.  The existing heal
+  (`rvt--heal-start-p`) restores the start afterwards.
+- Known artefacts (owner accepts for now, as a reminder it is a
+  workaround): a one-space indentation before the first displayed row
+  (the row begins in the hidden text and the line-prefix / wrap-prefix
+  logic at the start of the row; cause not examined); with fast point
+  movement the hidden rows show briefly before the mask catches up
+  (the mask is updated in `pre-redisplay`, so a redisplay that does not
+  reach it, or point moving between it and the rewind, shows them);
+  hanging-indent paragraphs may use the first-line indent for the first
+  row while the mask is on.
+- Ideas for removing it: find why the first row is indented and fix the
+  mask; or keep point out of the rewind by not setting the holder's
+  window point (overlay cursor only); or start such pages at the
+  paragraph start and hide the earlier rows with a mask permanently.
+- `rvt-debug-page-points` (TEMPORARY, default t) traces page windows whose
+  start or point differs from the table, as `pre-redisplay(...)` lines in
+  `rvt-report`; remove it when the rewind is settled.
