@@ -3124,8 +3124,10 @@ Called with the window.  Replaced by tests, which have no display.")
   end                                   ; `window-end': end of the last whole row
   bottoms                               ; vector: bottom y of each whole row,
                                         ; from the top of the text area
-  exact-last)                           ; non-nil if a row ending exactly at
+  exact-last                            ; non-nil if a row ending exactly at
                                         ; the bottom of the text is counted
+  trace)                                ; plist of how a slack end was read
+                                        ; (see `face-extra--observe-last-trace')
 
 (defun face-extra-rows-count (rows)
   "Return the number of whole rows in ROWS."
@@ -3136,13 +3138,35 @@ Called with the window.  Replaced by tests, which have no display.")
   (let ((b (face-extra-rows-bottoms rows)))
     (if (zerop (length b)) 0 (aref b (1- (length b))))))
 
+(defvar face-extra--observe-refusals nil
+  "The last few reads `face-extra--observe-whole-end' refused, newest first.
+Each is a plist: :time :window :n (rows counted) :y :we (`window-end')
+:start :posn (position shown at Y) :vm (the start of the screen row that
+holds :posn).  For finding out why an observer cannot read a window.")
+
+(defvar face-extra--observe-refusal-count 0
+  "Number of reads `face-extra--observe-whole-end' has refused.")
+
+(defvar face-extra--observe-last-trace nil
+  "What the last slack-path end read of `face-extra--observe-whole-end' saw.
+A plist: :y :posn (position shown at Y) :vm (start of the screen row after
+it) :we (`window-end') :start :n.  Copied into the `trace' slot of the
+rows, for finding out why such an end disagrees with the window's own.")
+
 (defun face-extra--observe-whole-end (window n y)
   "Return the end of the N whole rows of WINDOW, or nil if it is doubtful.
-Y is the pixel y, from the top of the window, of the top of the row after
-them.  `window-end' is that end only when the rows fill the text area
-exactly: with slack below them it includes the partly visible row after
-them (measured).  Then the end is the position shown at Y, and it is
-returned only if laying N rows out from the window start agrees."
+Y is a pixel y inside the last whole row (its middle), counted from the
+top of the window's rows including any tab or header line (that is what
+`posn-at-x-y' counts from; measured with a 115 px header line).
+`window-end' is the end of the whole rows only when they fill the text
+area exactly: with slack below them it includes the partly visible row
+after them (measured).  Then the end is where the screen row after the
+one holding the position shown at Y starts (`vertical-motion' 1).  A
+pixel at the boundary of two rows was tried first: a pixel of error put
+it in the last row, and next to hidden (`invisible') lines the position
+shown there is not the start of a row, which refused the read.  N is not
+used to lay rows out: `window-lines-pixel-dimensions' can list one
+buffer row twice (measured), so N is not a row count of the buffer."
   (let* ((we (window-end window))
          (start (window-start window))
          (buf (window-buffer window)))
@@ -3152,13 +3176,27 @@ returned only if laying N rows out from the window start agrees."
      (t
       (let* ((posn (posn-at-x-y 0 y window))
              (p (and posn (posn-point posn)))
-             (p (and (integerp p) (> p start) (<= p we) p))
-             (q (with-current-buffer buf
-                  (save-excursion
-                    (goto-char start)
-                    (vertical-motion n window)
-                    (point)))))
-        (and p (= p q) p))))))
+             (p (and (integerp p) (>= p start) (<= p we) p))
+             (q (and p (with-current-buffer buf
+                         (save-excursion
+                           (goto-char p)
+                           (and (> (vertical-motion 1 window) 0)
+                                (point)))))))
+        (setq face-extra--observe-last-trace
+              (list :y y :posn p :vm q :we we :start start :n n))
+        (or (and q (> q p) (<= q we) q)
+            (progn
+              (cl-incf face-extra--observe-refusal-count)
+              (push (list :time (float-time) :window window :n n :y y
+                          :we we :start start
+                          :posn (let ((x (posn-at-x-y 0 y window)))
+                                  (and x (posn-point x)))
+                          :vm q)
+                    face-extra--observe-refusals)
+              (when (> (length face-extra--observe-refusals) 20)
+                (setq face-extra--observe-refusals
+                      (cl-subseq face-extra--observe-refusals 0 20)))
+              nil)))))))
 
 (defun face-extra--observe-read-window (window)
   "Read WINDOW's rows after a redisplay as a `face-extra-rows', or nil.
@@ -3191,17 +3229,23 @@ that holds.  `end' is the end of the last whole row, which is
           (setq bottoms (vconcat (nreverse bottoms)))
           (let* ((n (length bottoms))
                  (last (if (zerop n) 0 (aref bottoms (1- n))))
+                 (prev (if (< n 2) 0 (aref bottoms (- n 2))))
+                 (_ (setq face-extra--observe-last-trace nil))
                  (end (if (<= body last)
                           (window-end window)
                         (face-extra--observe-whole-end
-                         window n (+ top last)))))
+                         window n (+ top (/ (+ prev last) 2))))))
             (when end
               (face-extra--make-rows
                :window window
                :start (window-start window)
                :end end
                :bottoms bottoms
-               :exact-last (< limit (window-pixel-height window))))))))))
+               :exact-last (< limit (window-pixel-height window))
+               :trace (and face-extra--observe-last-trace
+                           (append face-extra--observe-last-trace
+                                   (list :top top :body body :last last
+                                         :prev prev)))))))))))
 
 ;;;; Observers
 
