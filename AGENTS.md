@@ -579,7 +579,25 @@ making slack negative (justify thinks the line overflows). The right margin
 was removed from `org-quote`/`org-verse` as a workaround. The fix requires
 measuring text-px BEFORE applying or excluding the right-margin after-string.
 
-**Justify stamps cause one-word overflow (CONFIRMED, unfix'd)**:
+**Justify stamps cause one-word overflow (FIXED for footnote definition rows, 2026-12-21, commit `11a6f05`; multi-window-width case still open)**:
+
+*Cause found (measured in a throw-away harness, footnote-rich copy of
+`test/scrooge.org`):* every mismatching row was the first row of a footnote
+definition.  `[fn:` is invisible, so redisplay starts the row at the first
+visible character, the label digit, and takes `line-prefix` from there; only
+the `[` carried `horizontal-layout-suppress-line-prefix`, so the margin
+prefix showed on the label row (body text at x=41, `window-text-pixel-size`
+says 32).  The stamp measured without it, over-distributed 8 to 9 px, and
+the last word wrapped.  Fix: the suppress mark now covers the whole
+`[fn:N]` label.  0 of 167 rows differ afterwards (9 of 157 before);
+test `test/test-org-footnote-extra.el`.  Ordinary body rows never
+mismatched in a single window (924 lines, widths 640 to 840 px).  The
+description below is the older, partly wrong picture ("occasionally",
+"1 px at the threshold"), kept for the record.  Still open: stamps are text
+properties shared by windows of different widths (752 vs 736 px reproduced:
+stamps made for one width show a word early in the other); `text-align--line-hash`
+uses only `get-buffer-window`'s width.
+
 `text-align--stamp` occasionally computes space widths that make the
 stamped line fractionally too wide, pushing the last word onto the next
 visual line.  Confirmed via `face-extra-vline-debug-mode`: the unstamped

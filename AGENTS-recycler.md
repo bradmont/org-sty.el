@@ -1019,6 +1019,8 @@ a measurement of the read's cost during typing.
 
 ### Step 3: `^L` as a break event (narrowed fitter)
 
+**FUTURE FEATURE** (owner, 2026-12-21: not needed yet; nothing implemented).
+
 `pagination-break-sources` and a `^L` source scanning with
 `page-delimiter`; `rvt--fit-page` re-fits with the event position as the
 limit when an event lies in the fitted page; the delimiter line is hidden
@@ -1029,6 +1031,8 @@ the delimiter line, never an empty page, and agrees with step 2's reading.
 Edits that insert or delete a `^L` repaginate from that page.
 
 ### Step 4: `break-before` / `break-after`
+
+**FUTURE FEATURE**, with step 3 (nothing implemented).
 
 Register both with `face-extra-define-property` (`:pass 1`, `:mode
 pagination-mode`, `:apply` stamps `pagination--break`,
@@ -2393,3 +2397,79 @@ one-word overflow") is diagnosed.
   label rows).  Owner confirmed the look.
 - The margin-prefix-face change (prefix strings wearing the text's face) was
   tried and reverted; it did not affect the spacing.
+
+### One-word overflow on footnote definition rows: FIXED (2026-12-21; measured, harness; thesis run measured; commit `11a6f05`)
+
+The row-pairing errors above came from this.  Cause: `[fn:` is invisible,
+so redisplay starts a definition row at the first VISIBLE character (the
+label digit) and takes `line-prefix` from there.  Only the `[` carried
+`horizontal-layout-suppress-line-prefix`, so the margin prefix showed on the
+label row: body text started 9 px further right than
+`window-text-pixel-size` says (x 41 against 32), the justify stamp
+over-distributed slack, and the last word wrapped down.  Fix: mark the whole
+`[fn:N]` label (`org-footnote-extra--fontify-definitions`).  Reproduced on a
+footnote-rich copy of `test/scrooge.org` (9 of 157 justified rows differed,
+all first rows of definitions; 0 of 167 after).  Test:
+`test/test-org-footnote-extra.el`.  Not fixed: stamps are shared by windows
+of different widths (separate limitation, see `AGENTS.md`).  The recycler
+harness (`/tmp/oneword-rvt.el`) spins at 100% CPU on the footnote-rich
+document and never finished; cause unknown, the real thesis run is fine.
+
+## Status: estimation-based pagination called stable (2026-12-21; owner's decision)
+
+Thesis tour after the fix (`rvt-accuracy-run`, 108 screens, 69 s): 32/32
+pages ended as predicted, 0 corrected, 0 page misses, rows 1367/1387 exact
+(98.6%).  Remaining 20 row misses, parked:
+- 9 rows: the first row after a `#+end_quote` (est 30, measured 22, always
+  +8).  The row starts on the hidden end line, the paragraph's spacer is on
+  the first VISIBLE character.  *Inferred:* the hidden text includes a
+  newline, so redisplay does not use the prefix of a character reached
+  mid-row; unlike the footnote label case, where it did.  Owner's decision:
+  refactor `org-block-appear` first, then look again.
+- 5 rows: footnote label rows / footnote text with a citation overlay string
+  (est 18 vs 15, 3 px), `(display)` rows 15 vs 16, 1 px footnote-final rows.
+- 1 candidate pairing shift (page 43, rows 151422 and 151477: each measured
+  value equals the estimate of the row after it); not confirmed, the
+  row-alignment section only runs for pages with a miss.
+- Ignored by decision: the "【Annotation】#[[id:" rows.
+
+### Where the `pagination` plan stands
+
+| Step | State |
+|---|---|
+| 1 page table (`pagination.el`) | done |
+| 2 observation core, pagination as first observer | done |
+| (added) estimates for the tail, lazy pagination near point, `pagination-heights.el` | done, now called stable |
+| 3 `^L` as a break event (`pagination-break-sources`, `page-delimiter`, hidden delimiter line) | FUTURE FEATURE (owner, 2026-12-21: not needed yet; no code) |
+| 4 `break-before` / `break-after` synthetic properties (pass 1, stamps `pagination--break`; level-1 headings in the style plist) | FUTURE FEATURE, same mechanism as step 3; do together (no code) |
+| 5 measuring frame as the fitter | done (`rvt-measure-frame`, default t) |
+| 6 layout-window hook (several widths) | not needed until a second width exists |
+
+Not modelled by the estimator either: forced breaks, widow/orphan, keep
+together (listed under "Height estimates ... Known gaps").  The estimator
+must learn the forced-break events too (an estimated page that contains a
+`^L` or a `break-before` ends there).
+
+Other open items, from the TODO list and this session:
+- Per-page headers and footers as real content (TODO 1).
+- `rvt-scroll-style` `wp` unfinished (phantom cursor at the start of each
+  page that scrolls in), TODO 2.
+- Window narrower than the page / split windows / several documents (7);
+  `face-extra` with several windows on one buffer (8): stamps shared by
+  windows of different widths is a real, unfixed limitation.
+- Robustness: text-scale, theme change, monitor change, non-pgtk (9);
+  desktop colour following the theme (11).
+- Pixel-accurate page margins (6; also owner's TODO: margins in pixels, not
+  columns).  Today the page windows' left/right margins are WINDOW MARGINS
+  in whole columns (`rvt--margin-cols`, `rvt--apply-window-margins`), each
+  off by up to half a column of the frame font (about 4 px); only the
+  hidden placeholder uses fringes (pixel-exact).  Read in the code.
+- Promote `recycler-test.el` out of the `rvt-` prototype (10); the recycler
+  has no ERT tests, only throw-away harnesses.
+- Learner: one vote per row position (first-sample pollution); title rows
+  not centred / too small (owner's list).
+- Page-bottom footnotes: not designed for the recycler (footnotes render
+  inline, `org-footnote-extra`); the old overlay "footnote zone" design in
+  `AGENTS.md` is superseded (*inferred*, confirm).
+- Performance work is deferred by the owner until the module is functionally
+  stable.
