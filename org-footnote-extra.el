@@ -372,7 +372,16 @@ following `]' in the buffer acts as the label/body separator."
           ;; from justify and the alignment never varies.
           ;; Suppress line-prefix on this line so pass-2 margin-left only
           ;; applies wrap-prefix here; the gap ensures body text aligns.
-          (put-text-property mbeg (1+ mbeg)
+          ;; The whole label `[fn:N]' is marked, not just its first
+          ;; character: `[fn:' is invisible, so redisplay starts the row at
+          ;; the first VISIBLE character and takes `line-prefix' from
+          ;; there.  With only the `[' suppressed the margin prefix on the
+          ;; label's digits was displayed (measured: the label row started
+          ;; one margin to the right and its text 9 px further than
+          ;; `window-text-pixel-size' says), so the justify stamp, which
+          ;; measures without it, left the row too wide and the last word
+          ;; wrapped down (the one-word overflow on definition rows).
+          (put-text-property mbeg sfx-end
                              horizontal-layout-suppress-line-prefix t)
           (put-text-property mbeg (1+ mbeg) org-footnote-extra--ref-prop t)
           ;; The gap is `(space :align-to COL)', COL being the column the
