@@ -84,6 +84,25 @@ attribute; see AGENTS.md for planned face-extra support.)
 Inherits color, weight, and family from `org-footnote'."
   :group 'org-footnote-extra)
 
+(defface org-footnote-extra-definition-label
+  '((t :height 0.8))
+  "Face for the number that starts a footnote definition.
+Smaller than `org-footnote-extra-reference' on purpose: a raised glyph
+adds its raise to the ascent of its row, so a number at 1.2x size raised
+0.3 makes the first row of every definition taller than the rest and
+shows as a gap between consecutive footnotes.  At this size and
+`org-footnote-extra-definition-raise' the number stays within the ascent
+of the text beside it."
+  :group 'org-footnote-extra)
+
+(defcustom org-footnote-extra-definition-raise 0.2
+  "Raise of the definition label, as a fraction of its own font height.
+Passed as `(raise N)' in the `display' property of the label.  The
+raise is added to the ascent of the row, so keep it small enough that
+the label does not extend above the text beside it."
+  :type 'number
+  :group 'org-footnote-extra)
+
 ;;;; ----------------------------------------------------------------
 ;;;; Paragraph insertion point helpers
 ;;;; ----------------------------------------------------------------
@@ -324,8 +343,10 @@ so font-lock leaves the face property untouched).")
 Searches forward to LIMIT for `org-footnote-extra--ref-re', firing only
 when the match is at the beginning of a line (definition label, not an
 inline reference).  Hides `[fn:' and `]' via `display' \"\"; applies
-`org-footnote-extra-reference' face and `display' \\='(raise 0.3) to
-the label — matching inline reference rendering.  The space character
+`org-footnote-extra-definition-label' face and `display' (raise
+`org-footnote-extra-definition-raise') to the label: smaller than an
+inline reference, so the first row of a definition is not taller than
+the others.  The space character
 following `]' in the buffer acts as the label/body separator."
   (catch 'found
     (while (re-search-forward org-footnote-extra--ref-re limit t)
@@ -338,8 +359,10 @@ following `]' in the buffer acts as the label/body separator."
           (put-text-property pfx-beg pfx-end 'invisible t)
           (put-text-property pfx-beg pfx-end org-footnote-extra--ref-prop t)
           ;; Raise and shrink the label.
-          (add-face-text-property lbl-beg lbl-end 'org-footnote-extra-reference)
-          (put-text-property lbl-beg lbl-end 'display '(raise 0.3))
+          (add-face-text-property lbl-beg lbl-end
+                                  'org-footnote-extra-definition-label)
+          (put-text-property lbl-beg lbl-end 'display
+                             `(raise ,org-footnote-extra-definition-raise))
           (put-text-property lbl-beg lbl-end org-footnote-extra--ref-prop t)
           ;; Replace ] with a stretch gap so body text always aligns
           ;; with the left-margin column regardless of label width.
