@@ -89,6 +89,57 @@ Binds `win' to the selected window."
       (should (memq 'overlay-string
                     (nth 4 (pagination-heights--features win 1 7)))))))
 
+(ert-deftest ph/features/raise-keeps-descent-and-lowering-keeps-ascent ()
+  ;; Emacs adds a raise to the ascent only and a lowering to the descent only.
+  (ph-test-with-doc '("h")
+    (put-text-property 1 2 'display '(raise 0.5))
+    (let ((sig (pagination-heights--features win 1 2)))
+      (should (= (nth 2 sig) 17))       ; 10 + 7
+      (should (= (nth 3 sig) 4))))      ; not 4 - 7
+  (ph-test-with-doc '("h")
+    (put-text-property 1 2 'display '(raise -0.5))
+    (let ((sig (pagination-heights--features win 1 2)))
+      (should (= (nth 2 sig) 10))
+      (should (= (nth 3 sig) 11)))))    ; 4 + 7
+
+(defface ph-test-overlined '((t :overline "#888888")) "Test face with an overline.")
+
+(ert-deftest ph/features/overline-adds-the-margin-to-the-ascent ()
+  ;; xdisp.c: a face with an overline gets `overline-margin' more ascent.
+  (ph-test-with-doc '("hello")
+    (put-text-property 1 6 'face 'ph-test-overlined)
+    (let ((sig (pagination-heights--features win 1 7))
+          (margin overline-margin))
+      (should (= (nth 2 sig) (+ 10 margin)))   ; the newline run has no face
+      (should (= (nth 3 sig) 4))))
+  (ph-test-with-doc '("hello")
+    (put-text-property 1 6 'face 'bold)
+    (should (= (nth 2 (pagination-heights--features win 1 7)) 10)))
+  ;; a plist face and a list of faces
+  (should (pagination-heights--overline-p '(:overline t)))
+  (should (pagination-heights--overline-p '(bold ph-test-overlined)))
+  (should-not (pagination-heights--overline-p '(bold italic))))
+
+(ert-deftest ph/features/width-only-prefix-adds-no-height ()
+  ;; Measured live: a `(space :width N)' prefix with a face does not make
+  ;; its row taller (estimating its face's font gave 18 for rows of 15).
+  (ph-test-with-doc '("hello")
+    (setq pagination-heights-face-ad-function
+          (lambda (f _w) (if (eq f 'ph-test-big) (cons 17 5) (cons 10 4))))
+    (put-text-property
+     1 2 'line-prefix
+     (propertize " " 'display '(space :width 4) 'face 'ph-test-big))
+    (should (equal (pagination-heights--features win 1 7) '(0 nil 10 4 nil)))))
+
+(ert-deftest ph/features/prefix-is-read-at-the-first-visible-character ()
+  ;; xdisp.c skips invisible text at a row start before the line-prefix
+  ;; lookup, so a hidden start reads the prefix of the first visible char.
+  (ph-test-with-doc '("#+title: Ch1")
+    (put-text-property 1 10 'invisible t)
+    (put-text-property 10 11 'line-prefix
+                       (propertize " " 'display '(space :height (30))))
+    (should (= (car (pagination-heights--features win 1 14)) 30))))
+
 ;;; Units
 
 (ert-deftest ph/unit/rows-and-heights ()
@@ -295,6 +346,35 @@ Binds `win' to the selected window."
         (should (= (plist-get e :page) 7))
         (should (= (plist-get e :start) 7))
         (should (equal (plist-get e :text) "bbbbb\n"))))))
+
+(ert-deftest ph/learn/miss-function-explains-a-logged-row ()
+  (ph-test-with-doc (ph-test--lines 3)
+    (let ((pagination-heights-debug t)
+          (pagination-heights-miss-function
+           (lambda (_w s e sig est h) (format "%d-%d %S %d %d" s e sig est h))))
+      (pagination-heights-learn-rows win (ph-test--rows 1 '(14 16 14)) 7)
+      (let ((e (car pagination-heights-log)))
+        (should (equal (plist-get e :explain) "7-13 (0 nil 10 4 nil) 14 16"))
+        (should (= (plist-get e :bottom) 30))))
+    nil)
+  ;; an erroring function is caught
+  (ph-test-with-doc (ph-test--lines 3)
+    (let ((pagination-heights-debug t)
+          (pagination-heights-miss-function (lambda (&rest _) (error "boom"))))
+      (pagination-heights-learn-rows win (ph-test--rows 1 '(14 16 14)) 7)
+      (should (string-match-p "explain failed"
+                              (plist-get (car pagination-heights-log) :explain))))))
+
+(ert-deftest ph/learn/hit-function-logs-right-rows-of_chosen_signatures ()
+  (ph-test-with-doc (ph-test--lines 3)
+    (let ((pagination-heights-debug t)
+          (pagination-heights-log-hit-p (lambda (sig) (equal (nth 2 sig) 10)))
+          (pagination-heights-miss-function (lambda (&rest _) "why")))
+      (pagination-heights-learn-rows win (ph-test--rows 1 '(14 14 14)) 3)
+      (should (= (length pagination-heights-log) 3))
+      (should (cl-every (lambda (e) (eq (plist-get e :kind) 'hit))
+                        pagination-heights-log))
+      (should (equal (plist-get (car pagination-heights-log) :explain) "why")))))
 
 (ert-deftest ph/learn/debug-off-logs-nothing-but-counts ()
   (ph-test-with-doc (ph-test--lines 3)

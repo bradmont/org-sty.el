@@ -86,6 +86,27 @@ Units whose estimated total differed from the measured one are logged too.
 `pagination-heights-report' summarises the log."
   :type 'boolean)
 
+(defvar pagination-heights-miss-function nil
+  "If non-nil, called for each logged mis-estimated row, to describe it.
+Called with (WIN START END SIG ESTIMATE MEASURED) while the row is still
+displayed as it was measured, in the document buffer widened.  A string
+it returns is stored in the log entry as `:explain'; errors are caught.
+Only used with `pagination-heights-debug'.")
+
+(defvar pagination-heights-log-hit-p nil
+  "If non-nil, a function of a row signature.
+With `pagination-heights-debug', rows of signatures for which it returns
+non-nil are logged (kind `hit') also when their estimate was right, with the
+same `:explain', so that they can be compared with the misses.")
+
+(defvar pagination-heights-page-check-function nil
+  "If non-nil, called once for each read of rows that had a mis-estimate.
+Called with (WIN ROWS PAGE STARTS ENDS): ROWS is the `face-extra-rows'
+read, STARTS and ENDS vectors with the start and the end this module
+gave each row (the Nth is paired with the Nth bottom of ROWS).  For
+checking that the rows of the layout and the rows of the window are the
+same rows.  Only used with `pagination-heights-debug'; errors are caught.")
+
 (defcustom pagination-heights-log-max 300
   "Number of log entries `pagination-heights-log' keeps."
   :type 'integer)
@@ -108,8 +129,10 @@ lines computed so far are kept for the next call."
 (defvar pagination-heights-log nil
   "Logged mis-estimates, newest first; plists.  See `pagination-heights-debug'.
 Keys: :time :kind (`row' or `unit') :page :start :end :text :sig :est
-:measured :diff :source (`learned' or `seed') and, for units, :rows
-\(estimated and measured).")
+:measured :diff :source (`learned' or `seed'), :point (point when read),
+for rows :bottom (the row's measured bottom, px) and :explain (see
+`pagination-heights-miss-function'), and for units :rows (estimated and
+measured).")
 
 (defvar-local pagination-heights--face-cache nil
   "Hash table: `face' value -> (ASCENT . DESCENT) of its font, in this buffer.")
@@ -193,12 +216,39 @@ honours the buffer's face remaps (`face-font' does not)."
     (and (vectorp fi) (aref fi 8) (aref fi 9)
          (cons (aref fi 8) (aref fi 9)))))
 
+(defun pagination-heights--overline-p (face &optional seen)
+  "Non-nil if FACE (a face, a list of faces or a plist face) has an overline.
+Looks through inheritance and the buffer's `face-remapping-alist'.  SEEN
+guards against remap cycles."
+  (cond
+   ((null face) nil)
+   ((and (consp face) (keywordp (car face)))
+    (let ((o (plist-get face :overline)))
+      (or (and o (not (eq o 'unspecified)))
+          (let ((inh (plist-get face :inherit)))
+            (and inh (pagination-heights--overline-p inh seen))))))
+   ((consp face)
+    (cl-some (lambda (f) (pagination-heights--overline-p f seen)) face))
+   ((symbolp face)
+    (unless (memq face seen)
+      (let ((seen (cons face seen)))
+        (or (let ((v (ignore-errors (face-attribute face :overline nil t))))
+              (and v (not (eq v 'unspecified))))
+            (cl-some (lambda (f) (pagination-heights--overline-p f seen))
+                     (cdr (assq face face-remapping-alist)))))))))
+
 (defun pagination-heights--ad (face win)
-  "Cached (ASCENT . DESCENT) for FACE in WIN; (0 . 0) if unknown."
+  "Cached (ASCENT . DESCENT) for FACE in WIN; (0 . 0) if unknown.
+A face with an overline gets `overline-margin' more ascent, as in
+`gui_produce_glyphs' (xdisp.c)."
   (pagination-heights--tables)
   (let ((hit (gethash face pagination-heights--face-cache 'none)))
     (when (eq hit 'none)
       (setq hit (funcall pagination-heights-face-ad-function face win))
+      (when (and hit (pagination-heights--overline-p face))
+        (setq hit (cons (+ (car hit) (max 0 (if (integerp overline-margin)
+                                                overline-margin 2)))
+                        (cdr hit))))
       (puthash face hit pagination-heights--face-cache))
     (or hit '(0 . 0))))
 
@@ -226,10 +276,19 @@ DESCENT.  Must run with the buffer widened."
              (not (get-text-property s 'fontified)))
     (jit-lock-fontify-now s (min (point-max) (max e (1+ s)))))
   (let* ((cont (and (> s (point-min)) (not (eq (char-before s) ?\n))))
-         (sp (pagination-heights--prefix-px
-              (get-text-property s (if cont 'wrap-prefix 'line-prefix))))
-         (blank (and (< s (point-max)) (eq (char-after s) ?\n)))
          (limit (min (point-max) (max e (1+ s))))
+         ;; The display engine skips invisible text at the start of a row
+         ;; before it looks up the prefix (`handle_line_prefix' in
+         ;; xdisp.c), so the prefix and the blank test belong to the first
+         ;; visible character, not to S.
+         (p0 (let ((p s))
+               (while (and (< p limit) (invisible-p p))
+                 (setq p (next-single-char-property-change p 'invisible nil limit)))
+               (if (< p limit) p s)))
+         (prefix (and (< p0 (point-max))
+                      (get-char-property p0 (if cont 'wrap-prefix 'line-prefix))))
+         (sp (pagination-heights--prefix-px prefix))
+         (blank (and (< p0 (point-max)) (eq (char-after p0) ?\n)))
          (pos s) (a 0) (d 0) (special nil))
     (while (< pos limit)
       (let* ((next (min limit
@@ -247,10 +306,14 @@ DESCENT.  Must run with the buffer widened."
               (let ((ad (pagination-heights--string-ad disp win base)))
                 (setq a (max a (car ad)) d (max d (cdr ad)))))
              ((and (consp disp) (eq (car disp) 'raise) (numberp (cadr disp)))
-              ;; The glyph's own font moved up by N times its height.
+              ;; xdisp.c (`take_vertical_position_into_account'): the
+              ;; shift is N times the glyph's font height, truncated; a
+              ;; raise adds to the ascent and leaves the descent alone, a
+              ;; lowering adds to the descent and leaves the ascent.
               (let* ((ad (pagination-heights--ad base win))
-                     (r (round (* (cadr disp) (+ (car ad) (cdr ad))))))
-                (setq a (max a (+ (car ad) r)) d (max d (- (cdr ad) r)))))
+                     (r (truncate (* (cadr disp) (+ (car ad) (cdr ad))))))
+                (setq a (max a (+ (car ad) (max r 0)))
+                      d (max d (+ (cdr ad) (max (- r) 0))))))
              (t (let ((ad (pagination-heights--ad base win)))
                   (setq a (max a (car ad)) d (max d (cdr ad))))))))
          (t (let ((ad (pagination-heights--ad (get-char-property pos 'face) win)))
@@ -302,9 +365,14 @@ DESCENT.  Must run with the buffer widened."
 
 ;;;; Rows of a layout window
 
+(defvar pagination-heights--fresh-ends nil
+  "Non-nil: `pagination-heights--row-end' ignores stored line records.")
+
 (defun pagination-heights--row-end (win pos)
-  "End of the row starting at POS in WIN: a stored record, else a layout."
-  (or (face-extra--intact-line-end pos)
+  "End of the row starting at POS in WIN: a stored record, else a layout.
+With `pagination-heights--fresh-ends' always a layout."
+  (or (and (not pagination-heights--fresh-ends)
+           (face-extra--intact-line-end pos))
       (save-excursion (goto-char pos) (vertical-motion 1 win) (point))))
 
 (defun pagination-heights--unit-end-p (pos)
@@ -567,7 +635,12 @@ layout and signatures unchanged is skipped.  The buffer is WIN's."
 
 (defun pagination-heights--learn-rows-1 (win rows page bottoms n)
   "Do the work of `pagination-heights-learn-rows' for N rows with BOTTOMS."
-  (let ((wrong 0))
+  ;; The row ends must be the window's own: a stored record can be stale
+  ;; (a citation overlay changes where a row wraps and the record does not
+  ;; know), and a measured height paired with the wrong row teaches the
+  ;; wrong signature and, for every row after it, a neighbour's height.
+  (let ((wrong 0) (pt (point)) (pagination-heights--fresh-ends t)
+        (starts (make-vector n nil)) (ends (make-vector n nil)))
     (save-excursion
       (save-restriction
         (widen)
@@ -576,6 +649,7 @@ layout and signatures unchanged is skipped.  The buffer is WIN's."
               (i 0))
           (while (and (< i n) (< pos (point-max)))
             (let* ((e (funcall pagination-heights-row-end-function win pos))
+                   (_ (progn (aset starts i pos) (aset ends i e)))
                    (h (- (aref bottoms i) (if (> i 0) (aref bottoms (1- i)) 0)))
                    (sig (and (> e pos) (pagination-heights--features win pos e))))
               (when (<= e pos) (setq i n))
@@ -591,7 +665,29 @@ layout and signatures unchanged is skipped.  The buffer is WIN's."
                        (list :kind 'row :page page :start pos :end e
                              :text (pagination-heights--excerpt pos e)
                              :sig sig :est est :measured h :diff (- est h)
+                             :point pt
+                             :bottom (aref bottoms i)
+                             :explain (and pagination-heights-miss-function
+                                           (condition-case err
+                                               (funcall pagination-heights-miss-function
+                                                        win pos e sig est h)
+                                             (error (format "(explain failed: %S)" err))))
                              :source (if known 'learned 'seed)))))
+                  ;; Rows of a chosen signature that were estimated right,
+                  ;; logged (kind `hit') for comparison with the misses.
+                  (when (and (= est h) pagination-heights-debug
+                             pagination-heights-log-hit-p
+                             (funcall pagination-heights-log-hit-p sig))
+                    (pagination-heights--log
+                     (list :kind 'hit :page page :start pos :end e
+                           :text (pagination-heights--excerpt pos e)
+                           :sig sig :est est :measured h :point pt
+                           :bottom (aref bottoms i)
+                           :explain (and pagination-heights-miss-function
+                                         (condition-case err
+                                             (funcall pagination-heights-miss-function
+                                                      win pos e sig est h)
+                                           (error (format "(explain failed: %S)" err)))))))
                   (pagination-heights--sig-learn sig h))
                 ;; Group the rows into units; one that starts above the
                 ;; page's first row, or has not ended, is not stored.
@@ -607,7 +703,13 @@ layout and signatures unchanged is skipped.  The buffer is WIN's."
                      (mapcar (lambda (p) (- p unit-bol)) (cdr (nreverse unit-starts)))
                      page)
                     (setq unit-bol nil))))
-              (setq pos e i (1+ i)))))))
+              (setq pos e i (1+ i))))
+          (when (and (> wrong 0) pagination-heights-debug
+                     pagination-heights-page-check-function)
+            (condition-case err
+                (funcall pagination-heights-page-check-function
+                         win rows page starts ends)
+              (error (message "pagination-heights: page check failed: %S" err)))))))
     wrong))
 
 (defun pagination-heights--store-measured (win bol len sigs-hs offs page)
@@ -632,7 +734,7 @@ Logs the unit when an estimate stored earlier gave another total."
              :measured (pagination-heights--hs-total hs rows)
              :diff (- (pagination-heights--hs-total (cadr old) (car old))
                       (pagination-heights--hs-total hs rows))
-             :rows (cons (car old) rows) :source 'unit)))
+             :rows (cons (car old) rows) :point (point) :source 'unit)))
     (pagination-heights--bump :units-written)
     (pagination-heights--write bol win len t rows hs offs)))
 
