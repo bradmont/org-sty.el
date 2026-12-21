@@ -2254,3 +2254,142 @@ in one run and 20 s in another), so compare within a run.
 - `rvt-debug-page-points` (TEMPORARY, default t) traces page windows whose
   start or point differs from the table, as `pre-redisplay(...)` lines in
   `rvt-report`; remove it when the rewind is settled.
+
+## Row-height estimator accuracy (2026-12-21; read in `xdisp.c`; measured in the owner's live runs; fixes batch-tested only)
+
+Goal: the estimator should hit each row the first time (cold start).  Page
+misses are the result of row misses, so only rows are tracked.
+
+### Tooling (`recycler-test.el`)
+
+- `rvt-accuracy-run` (from the document's Org buffer): stops the viewer,
+  resets the learned table and font cache (`rvt--reset-learning`;
+  restarting `rvt-mode` does NOT clear them), turns the debug log on, tours
+  the document with an idle-timer chain (`rvt-tour`), and writes
+  `/tmp/rvt-run-YYYYmmdd-HHMMSS.txt` (`rvt-run-directory`).  The report has
+  accuracy, page misses, per-signature row misses, an `rvt-explain-row`
+  breakdown of the worst row of the three worst signatures, the learned
+  table, and the log.  Log entries carry `:point` (the document's point
+  during the read).
+- `rvt-explain-row` shows the row as it is NOW, not as it was when measured.
+  Cursor and reveal modes can make the two differ.
+
+### What the display engine does (read, `xdisp.c`, Emacs 30.2)
+
+- Row height = max ascent + max descent over the glyphs, separately.
+- `(raise F)`: shift = truncated F x the glyph's font height; a raise adds
+  to the ASCENT only, a lowering to the DESCENT only.
+- A face with `:overline` adds `overline-margin` (default 2) to the ascent.
+  `:box` adds its thickness to both (not handled; no theme face uses it).
+- `handle_line_prefix` runs at the start of a row after the iterator has
+  skipped invisible text, so the prefix is that of the FIRST VISIBLE
+  character, not of the row's first character.  It is `wrap-prefix` only
+  when the iterator has `continuation_lines_width > 0`, else `line-prefix`.
+- A prefix string is drawn on the (remapped) default face plus its own
+  `face` (`push_prefix_prop`, `base_face_id`).  A width-only
+  `(space :width N)` glyph takes the HEIGHT OF THAT FONT; so a prefix with
+  a taller face makes the row taller than its text.
+
+### Fixed in the estimator (batch-tested; not yet run live)
+
+- Raise/lowering: ascent only / descent only (footnote labels).
+- Overline margin on the ascent (org-level headings measured 24, were 22).
+- Prefix looked up at the first visible character (a row that starts with
+  hidden text, e.g. the title row at position 1, was read as having no
+  prefix; the spacer at the first visible character made it 30).
+  The title row stopped missing after this (run 073741).
+
+### Tried and refuted: width-only prefix glyphs take their face's font
+
+Read in `produce_stretch_glyph`: a `(space :width N)` glyph is as tall as
+its face's font, and a prefix string is drawn on the remapped default plus
+its own face.  I added that to the estimator.  Run 073741 refuted it:
+footnote rows with the prefix `(space :width 4)` on
+`horizontal-layout-margin-face` were estimated 18 (the face's font as
+`font-at` reports it, 14/4) and measure 15, 154 times.  Removed again
+(test `ph/features/width-only-prefix-adds-no-height`).  Probable reason
+(inferred): `font-at` on a bare face symbol gives the global default
+font, not the buffer's remapped one (floor size), so the estimate for a
+face that sets no font attributes of its own is wrong for any glyph whose
+real base face is the remapped default.  The estimator uses one font per
+face symbol and ignores what it is merged onto; see "Open".
+
+### Formatting bugs (TO FIX in the formatting code)
+
+1. **Prefix strings carry `horizontal-layout-margin-face`** rather than
+   the face of the line they are on.  No measured effect on row height (see
+   above), but it is the wrong face; change it (footnotes certainly,
+   probably everywhere) so a prefix glyph can never differ from its text.
+2. **Titles do not render as intended** (owner): they are not centred and
+   are probably smaller than they should be.  Not examined yet.  Related:
+   the title row (`#+title:` line, hidden start) gets a `line-prefix`
+   spacer (30) on its first visible character, so it is 30 px high.
+
+### Open (not fixed)
+
+- Learner counts the same row once per read: page 0 is read several times,
+  so one row (the title row) can cast several votes and a first-seen
+  outlier needs as many later samples to be outvoted.  Idea: one vote per
+  row position (or per read generation).  Inferred, not verified.
+- Run 073741 (1632/1663 rows, 98.1%; 34/34 pages): the remaining
+  misses are mostly one pattern around footnotes that follow a quote:
+  the last (short) row of a footnote measures 23 (est 15), the next
+  footnote's first row 22 (est 23) and the blank row after it 30 (est 22),
+  e.g. rows 23941 / 23963 / 24036.  +8, -1, +8: the 8 px is the paragraph
+  spacer minus body height, so something adds ~8 px to ascent on those
+  rows.  Not explained; `rvt-explain-row` shows the row after the fact and
+  nothing odd.  Next step: capture the explanation at the moment of a miss
+  (a hook in `pagination-heights--learn-rows-1`) instead of afterwards.
+- Blank row 30 vs 22: 6 of 185 blank rows; same pattern as above.
+- Footnote first rows with a cite overlay: 23 estimated, 22 measured (2 of
+  ~50); not explained.
+- Cursor face (colour-only plist) makes the estimator use the default font
+  for that run (transient).
+- Hypothesis "misses are rows near the cursor (reveal modes)": checked in
+  run 070248 with `:point` in the log; refuted (14 of 15 misses are
+  700-7000 characters from point).
+- Results: cold run after overline+raise fixes 2178/2232 rows exact
+  (97.6%); next run (shorter tour, 29 pages) 1355/1370 (98.9%).
+
+### Row-height misses: cause found, session stopped (2026-12-21; measured in the owner's runs; read in `xdisp.c`/`window.c`)
+
+Parked until the one-word-overflow bug (AGENTS.md "Justify stamps cause
+one-word overflow") is diagnosed.
+
+- Most remaining row misses were NOT height errors.  `pagination-heights`
+  paired the Nth row of its own list with the Nth bottom of
+  `window-lines-pixel-dimensions`; where its row list differed from the
+  window's rows (an end one word off) every row after got its neighbour's
+  height, so misses showed only where heights change (30 px blank rows
+  before body text, footnote label rows, the row before a label).  Measured
+  on the page-7 trio: each measured height equals the estimate for the row
+  below.
+- Fix made (estimator side): `pagination-heights-learn-rows` takes row ends
+  from a fresh `vertical-motion` (`pagination-heights--fresh-ends`), not
+  from face-extra's stored line records.  The estimating path still uses the
+  records.  Batch tests pass; the long tour after it was not completed
+  cleanly (short runs: 0 page misses, 98.6% rows).
+- Why the ends differed: the stored record (`text-align--intact-end`) is
+  one word longer than a fresh layout in the same window (e.g. dropped text
+  "l'Ancien ", "and ", "spectacle, "), on ordinary justified lines with no
+  overlay string; 9 of 42 rows on page 2.  Stamps are all inside the shorter
+  row.  That is the one-word-overflow bug, not citation-overlay staleness
+  (which I first inferred; refuted: `org-cite-appear` already requests a
+  reflow and the line hash already covers overlay before-strings).
+- Open: why the stamped line wraps a word early in the measuring window.
+  Windows on the buffer in that run have two widths, 757 px and 741 px
+  (`rvt--page-check` prints them), and stamps are text properties shared by
+  every window; the hash uses only `get-buffer-window`'s width.  Not
+  established as the cause.  The other candidate is the 1 px at the wrap
+  threshold.
+- Tooling left in place: `pagination-heights-page-check-function` and
+  `rvt--page-check` (section "row alignment of the pages that had a miss"
+  in the run report): for each page with a miss, whether the window's rows
+  are our rows, and each row whose stored record differs from a fresh layout.
+- Footnote definition label: new face `org-footnote-extra-definition-label`
+  (0.8) and `org-footnote-extra-definition-raise` (0.2), because the number
+  at 1.2 / raise 0.3 made the first row of every footnote taller (visible gap
+  between consecutive footnotes).  The estimator read it correctly (65 of 66
+  label rows).  Owner confirmed the look.
+- The margin-prefix-face change (prefix strings wearing the text's face) was
+  tried and reverted; it did not affect the spacing.

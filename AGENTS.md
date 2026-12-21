@@ -597,6 +597,29 @@ imperceptible.  Deeper fix: ensure stamps are only computed after display
 has fully settled (the idle-flush path is supposed to guarantee this —
 investigate why the first-pass measurement differs).
 
+*New leads (2026-12-21, from the recycler row-height work; details in
+`AGENTS-recycler.md`, "Row-height misses: cause found, session stopped").*
+Labels: *measured* = from a live run; *inferred* = not established.
+- *Measured:* it is common, not occasional.  In a thesis tour, 9 of 42
+  rows on one page had a stored line end (`text-align--intact-end`) one word
+  longer than a fresh `vertical-motion` in the same window; others (page 1,
+  page 6) too.  Dropped text was a plain word ("l'Ancien ", "and ",
+  "spectacle, ") on ordinary justified lines, no overlay string in most; all
+  the justify stamps lay inside the shorter row.  It is not the citation
+  overlay: `org-cite-appear` already requests a reflow and the line hash
+  covers overlay before-strings.
+- *Measured:* the windows showing the buffer had two text widths in that
+  run, 757 px and 741 px.  Justify stamps and line records are text
+  properties shared by every window, and `text-align--line-hash` uses only
+  `get-buffer-window`'s width.  *Inferred:* stamps made for one width are
+  displayed in the other.  Not established; it does not obviously explain a
+  line that wraps SHORTER in a 757 px window.  The other candidate stays the
+  1 px at the wrap threshold above.
+- Check next: print the widths at the moment a stamp is computed (which
+  window `text-align--stamp` measures in) against the width of the window
+  whose layout disagrees; `rvt--page-check` (recycler-test.el) already
+  prints both lists and the rows that disagree.
+
 **Right-margin double-subtract** (UNFIXED):
 Intermittent: pass-3 re-fires on positions it already restored, causing
 `combined - right` double-subtraction that collapses the left margin to zero.
