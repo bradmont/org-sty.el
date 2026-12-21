@@ -24,6 +24,9 @@
 (require 'page-metrics)
 (require 'org-footnote-extra)
 (require 'variable-spacing)
+;; The recycler-view prototype.  Only loaded: `rvt-mode' is started by hand
+;; (`M-x rvt-mode', or `M-x rvt-accuracy-run' for a measured run).
+(require 'recycler-test)
 
 ;; TEMPORARY (step 8 line-record check): where `face-extra-chain-sample'
 ;; appends its mismatches and counter summaries.  Remove this, the two

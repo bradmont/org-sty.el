@@ -2272,11 +2272,20 @@ placed and read again by the usual cascade.  Run from an idle timer
                (not (eql rvt--lazy-sig-gen pagination-heights--sig-gen))))
     (with-current-buffer rvt--doc
       (setq rvt--lazy-sig-gen pagination-heights--sig-gen)
-      (let ((rvt--heights-budget (max 3.0 rvt-lazy-estimate-seconds))
-            (old-n (pagination-count rvt--table)) (old-k (rvt--k)))
-        (pagination-extend-estimates rvt--table)
-        (rvt--note "model changed: table estimated again, %d -> %d pages"
-                   old-n (pagination-count rvt--table))
+      (let* ((rvt--heights-budget (max 3.0 rvt-lazy-estimate-seconds))
+             (old-n (pagination-count rvt--table)) (old-k (rvt--k))
+             ;; The last page that has been displayed and read: its end is
+             ;; the start of the next page, as seen, and must not be
+             ;; replaced by an estimate (that undid every correction made
+             ;; so far, and the pages in view were corrected again, one
+             ;; after another, each time the model changed).  Estimate
+             ;; from that start on.  None read yet: from the frontier.
+             (seen (cl-loop for i from (1- (pagination-count rvt--table)) downto 0
+                            when (pagination-height rvt--table i) return i))
+             (from (and seen (min (1+ seen) (1- (pagination-count rvt--table))))))
+        (pagination-extend-estimates rvt--table from)
+        (rvt--note "model changed: table estimated again from page %s, %d -> %d pages"
+                   (or from "the frontier") old-n (pagination-count rvt--table))
         (rvt--sync-pages old-n old-k)))))
 
 (defun rvt--lazy-refresh ()
@@ -2330,6 +2339,486 @@ in 5 seconds, so that a window that never settles cannot loop."
              (not (eql rvt--lazy-sig-gen
                        (buffer-local-value 'pagination-heights--sig-gen rvt--doc))))
     (setq rvt--lazy-timer (run-with-idle-timer 0 nil #'rvt--lazy-reestimate))))
+
+(defvar rvt--clear-log nil
+  "TEMPORARY: the last 40 clears of the learned heights, newest first.")
+
+(defvar rvt--first-seen (make-hash-table :test #'eql)
+  "Page start -> (PREDICTED . ACTUAL) end of its first observation.
+PREDICTED is the next start the table had before the page was read (nil if
+there was none), ACTUAL where the page really ended.")
+
+(defun rvt--note-prediction (table page _lines end &rest _)
+  "Record what TABLE predicted for PAGE's end against END (before the fit).
+Before-advice on `pagination-observe-fit', which runs for every page
+read, the frontier page (about to be fitted) included."
+  (when (and (integerp end) (< page (pagination-count table)))
+    (let ((s (pagination-start table page)))
+      (unless (gethash s rvt--first-seen)
+        (puthash s (cons (and (< (1+ page) (pagination-count table))
+                              (pagination-start table (1+ page)))
+                         end)
+                 rvt--first-seen)))))
+
+(defun rvt-accuracy (&optional reset)
+  "Say how well the page ends and row heights were predicted.
+Pages: of the pages observed so far (each counted once, at its first
+observation), how many ended where the table said; a page counts as a
+miss when it ended elsewhere, whatever made it (a wrong row height, or a
+start that was itself an estimate).  Rows: how many rows the height
+model got right when it learned from the rows read.  With prefix arg
+RESET, zero both counts."
+  (interactive "P")
+  (if reset
+      (progn (clrhash rvt--first-seen)
+             (when (buffer-live-p rvt--doc)
+               (with-current-buffer rvt--doc
+                 (setq pagination-heights--stats nil)))
+             (message "rvt accuracy: counts reset"))
+    (let ((msg (rvt-accuracy-string)))
+      (rvt--note "accuracy: %s" msg)
+      (message "rvt accuracy: %s" msg)
+      msg)))
+
+(defun rvt-accuracy-misses ()
+  "Show the pages whose first read ended elsewhere than predicted."
+  (interactive)
+  (let ((txt (rvt--accuracy-misses-text)))
+    (rvt--note "prediction misses:\n%s" txt)
+    (message "%s" txt)))
+
+(defun rvt--accuracy-misses-text ()
+  "Return the text of `rvt-accuracy-misses'."
+  (let (l)
+    (maphash (lambda (s r)
+               (unless (eql (car r) (cdr r))
+                 (let ((ex (lambda (p)
+                             (if (and p (buffer-live-p rvt--doc))
+                                 (with-current-buffer rvt--doc
+                                   (save-restriction
+                                     (widen)
+                                     (let ((p (min (max p (point-min)) (point-max))))
+                                       (format "%S" (buffer-substring-no-properties
+                                                     (max (point-min) (- p 25))
+                                                     (min (point-max) (+ p 25)))))))
+                               "-"))))
+                   (push (format "page start %d: predicted end %S, ended %d (%s chars)\n    predicted at: %s\n    ended at:     %s"
+                                 s (car r) (cdr r)
+                                 (if (car r) (- (cdr r) (car r)) "?")
+                                 (funcall ex (car r)) (funcall ex (cdr r)))
+                         l))))
+             rvt--first-seen)
+    (format "%d misses\n%s" (length l)
+            (mapconcat #'identity (sort l #'string<) "\n"))))
+
+(defun rvt-accuracy-string ()
+  "The text of `rvt-accuracy'."
+  (let ((hit 0) (miss 0))
+    (maphash (lambda (_s r) (if (eql (car r) (cdr r)) (cl-incf hit) (cl-incf miss)))
+             rvt--first-seen)
+    (let* ((rows (if (buffer-live-p rvt--doc)
+                     (with-current-buffer rvt--doc
+                       (pagination-heights-stat :rows-learned))
+                   0))
+           (off (if (buffer-live-p rvt--doc)
+                    (with-current-buffer rvt--doc
+                      (pagination-heights-stat :rows-off))
+                  0)))
+      (format "pages %d/%d ended as predicted (%.1f%%), %d corrected; rows %d/%d exact (%.1f%%), %d off"
+              hit (+ hit miss)
+              (if (> (+ hit miss) 0) (* 100.0 (/ hit (float (+ hit miss)))) 0.0)
+              miss (- rows off) rows
+              (if (> rows 0) (* 100.0 (/ (- rows off) (float rows))) 0.0)
+              off))))
+
+;;;; A complete accuracy run, from scratch
+
+(defcustom rvt-run-directory "/tmp"
+  "Directory where `rvt-accuracy-run' writes its report."
+  :type 'directory
+  :group 'rvt)
+
+(defun rvt--reset-learning ()
+  "Forget everything the height model learned, in the current buffer.
+Starting the viewer again does not do this: the learned signatures and
+the font cache survive `rvt-mode' off and on."
+  (pagination-heights-disable)          ; also removes the stored units
+  (setq pagination-heights--face-cache nil
+        pagination-heights--sigs nil
+        pagination-heights--learned nil
+        pagination-heights--stats nil))
+
+(defun rvt--explain-fi (face win)
+  "(HEIGHT ASCENT DESCENT) of the primary font of FACE in WIN, or nil."
+  (let* ((f (ignore-errors (font-at 0 win (propertize "a" 'face face))))
+         (fi (and f (font-info f))))
+    (and (vectorp fi) (list (aref fi 3) (aref fi 8) (aref fi 9)))))
+
+(defun rvt--explain-row-text (s e &optional win)
+  "Break down the height the estimator gives the row S..E of the document.
+Consecutive runs that count the same are merged.  Lists each run with the
+ascent and descent `pagination-heights--features' counts for it, any real
+font that differs from its face's primary font, the overlay strings, and
+the signature with its estimate.  Read-only."
+  (with-current-buffer rvt--doc
+    (save-restriction
+      (widen)
+      (let* ((win (or win (get-buffer-window rvt--doc t)
+                      (error "No window shows the document")))
+             (out nil) (runs nil) (p s) (ma 0) (md 0))
+        (cl-flet ((say (fmt &rest a) (push (apply #'format fmt a) out)))
+          (say "row %d..%d: %S" s e
+               (buffer-substring-no-properties s (min e (+ s 60))))
+          (let ((p0 s))
+            (while (and (< p0 e) (invisible-p p0))
+              (setq p0 (next-single-char-property-change p0 'invisible nil e)))
+            (when (>= p0 e) (setq p0 s))
+            (say "first visible %d: line-prefix px %S, wrap-prefix px %S; line-height %S, line-spacing %S (buffer %S); at line start %S, blank %S"
+                 p0
+                 (pagination-heights--prefix-px (get-char-property p0 'line-prefix))
+                 (pagination-heights--prefix-px (get-char-property p0 'wrap-prefix))
+                 (get-char-property p0 'line-height)
+                 (get-char-property p0 'line-spacing) line-spacing
+                 (or (= s (point-min)) (eq (char-before s) ?\n))
+                 (and (< p0 (point-max)) (eq (char-after p0) ?\n)))
+            ;; The row as the display engine lays it out now, against the
+            ;; row the learner was given (a stored record or a layout).
+            (let* ((rs (ignore-errors
+                         (save-excursion (goto-char s) (vertical-motion 0 win) (point))))
+                   (re (ignore-errors
+                         (save-excursion (goto-char (or rs s)) (vertical-motion 1 win) (point)))))
+              (say "layout now: row %S..%S%s" rs re
+                   (if (and (eql rs s) (eql re e)) " (same)" "  <== DIFFERS from the given row")))
+            ;; Everything that sits on the first visible character, raw
+            ;; (a prefix with no :height prints as 0 px above).
+            (let ((print-length 20) (print-level 6))
+              (say "raw text properties at %d: %s" p0
+                   (truncate-string-to-width
+                    (format "%S" (text-properties-at p0)) 600 nil nil "…"))
+              (when (> p0 (point-min))
+                (say "raw text properties at %d: %s" (1- p0)
+                     (truncate-string-to-width
+                      (format "%S" (text-properties-at (1- p0))) 400 nil nil "…")))
+              (dolist (o (overlays-at p0 t))
+                (say "overlay %d-%d at first visible: %s" (overlay-start o)
+                     (overlay-end o)
+                     (truncate-string-to-width
+                      (format "%S" (overlay-properties o)) 300 nil nil "…")))))
+          (while (< p e)
+            (let* ((next (max (1+ p)
+                              (min e
+                                   (next-single-char-property-change p 'face nil e)
+                                   (next-single-char-property-change p 'display nil e)
+                                   (next-single-char-property-change p 'invisible nil e))))
+                   (disp (get-char-property p 'display))
+                   (face (get-char-property p 'face))
+                   (inv (invisible-p p))
+                   (a 0) (d 0) (note "") (fonts nil))
+              (cond
+               (inv (setq note "invisible"))
+               ((and disp (not (pagination-heights--plain-space-p disp)))
+                (cond
+                 ((stringp disp)
+                  (let ((ad (pagination-heights--string-ad disp win face)))
+                    (setq a (car ad) d (cdr ad)
+                          note (format "display string %S" disp))))
+                 ((and (consp disp) (eq (car disp) 'raise) (numberp (cadr disp)))
+                  (let* ((ad (pagination-heights--ad face win))
+                         (r (truncate (* (cadr disp) (+ (car ad) (cdr ad))))))
+                    (setq a (+ (car ad) (max r 0)) d (+ (cdr ad) (max (- r) 0))
+                          note (format "raise %S (shift %d)" (cadr disp) r))))
+                 (t (let ((ad (pagination-heights--ad face win)))
+                      (setq a (car ad) d (cdr ad)
+                            note (format "display %S" disp))))))
+               (t (let ((ad (pagination-heights--ad face win)))
+                    (setq a (car ad) d (cdr ad)
+                          note (if disp "width stamp" "")))))
+              (unless inv
+                (setq ma (max ma a) md (max md d))
+                ;; fonts Emacs really uses that differ from the face's own
+                (let ((prim (rvt--explain-fi face win)) (q p))
+                  (while (< q (min next (+ p 300)))
+                    (let* ((f (ignore-errors (font-at q win)))
+                           (fi (and f (font-info f)))
+                           (had (and (vectorp fi)
+                                     (list (aref fi 3) (aref fi 8) (aref fi 9)))))
+                      (when (and had (not (equal had prim)))
+                        (cl-pushnew (format "real font H/A/D %S at %c" had (char-after q))
+                                    fonts :test #'equal)))
+                    (setq q (1+ q)))))
+              (let ((prev (car runs))
+                    (key (list face a d note fonts)))
+                (if (and prev (equal (nthcdr 2 prev) key))
+                    (setcar (cdr prev) next)
+                  (push (cons p (cons next key)) runs)))
+              (setq p next)))
+          (dolist (r (reverse runs))
+            (pcase-let ((`(,b ,en ,face ,a ,d ,note ,fonts) r))
+              (say "  %d-%d %-16S face=%S fi(H A D)=%S  a=%d d=%d %s%s"
+                   b en (buffer-substring-no-properties b (min en (+ b 14)))
+                   face (rvt--explain-fi face win) a d note
+                   (if fonts (format "  [%s]" (mapconcat #'identity fonts "; ")) ""))))
+          (dolist (o (overlays-in s (max e (1+ s))))
+            (dolist (x (list (cons 'before (overlay-get o 'before-string))
+                             (cons 'after (overlay-get o 'after-string))))
+              (when (stringp (cdr x))
+                (let ((ad (pagination-heights--string-ad
+                           (cdr x) win (get-char-property s 'face))))
+                  (setq ma (max ma (car ad)) md (max md (cdr ad)))
+                  (say "  overlay %d-%d %s-string %S  a=%d d=%d"
+                       (overlay-start o) (overlay-end o) (car x) (cdr x)
+                       (car ad) (cdr ad))))))
+          (let ((sig (pagination-heights--features win s e)))
+            (say "  => max ascent %d + max descent %d = %d; signature %S, estimate %d, learned %S"
+                 ma md (+ ma md) sig (pagination-heights--sig-h sig)
+                 (gethash sig pagination-heights--sigs))))
+        (mapconcat #'identity (nreverse out) "\n")))))
+
+(defun rvt-explain-row (&optional pos)
+  "Explain the height of the display row holding POS (default point)."
+  (interactive)
+  (with-current-buffer rvt--doc
+    (let* ((win (or (get-buffer-window rvt--doc t) (error "No window shows the document")))
+           (pos (or pos (point)))
+           (s (save-excursion (goto-char pos) (vertical-motion 0 win) (point)))
+           (e (save-excursion (goto-char s) (vertical-motion 1 win) (point)))
+           (txt (rvt--explain-row-text s e win)))
+      (with-current-buffer (get-buffer-create "*row-explain*")
+        (erase-buffer) (insert txt "\n") (goto-char (point-min))
+        (display-buffer (current-buffer))))))
+
+(defun rvt--run-explained (&optional n)
+  "Explain one row of each of the N (default 3) signatures with most misses.
+Takes the logged mis-estimated rows, groups them by signature, and for each
+of the biggest groups explains the row with the largest error."
+  (with-current-buffer rvt--doc
+    (let ((by (make-hash-table :test #'equal)) groups out)
+      (dolist (e pagination-heights-log)
+        (when (and (eq (plist-get e :kind) 'row) (plist-get e :sig))
+          (push e (gethash (plist-get e :sig) by))))
+      (maphash (lambda (sig es) (push (cons sig es) groups)) by)
+      (setq groups (sort groups (lambda (a b) (> (length (cdr a)) (length (cdr b))))))
+      (dolist (g (cl-subseq groups 0 (min (or n 3) (length groups))))
+        (let ((w (car (sort (copy-sequence (cdr g))
+                            (lambda (a b) (> (abs (plist-get a :diff))
+                                             (abs (plist-get b :diff))))))))
+          (push (format "--- signature %S: %d misses; worst: estimated %d, measured %d (page %S, bottom %S, point %S)\nat the miss:\n%s\nnow:\n%s"
+                        (car g) (length (cdr g))
+                        (plist-get w :est) (plist-get w :measured)
+                        (plist-get w :page) (plist-get w :bottom)
+                        (plist-get w :point)
+                        (or (plist-get w :explain) "(not recorded)")
+                        (condition-case err
+                            (rvt--explain-row-text (plist-get w :start)
+                                                   (plist-get w :end))
+                          (error (format "(explain failed: %S)" err))))
+                out)))
+      (if out (mapconcat #'identity (nreverse out) "\n\n") "(no mis-estimated rows logged)"))))
+
+(defun rvt--explain-miss (win s e _sig _est _measured)
+  "`pagination-heights-miss-function': explain the row S..E as it is measured."
+  (rvt--explain-row-text s e win))
+
+(defvar rvt--align-log nil
+  "Results of `rvt--page-check', newest first (strings).")
+
+(defun rvt--page-check (win rows page starts ends)
+  "`pagination-heights-page-check-function': are the rows the window's rows?
+For each row I of ROWS (bottoms from the window), take the position the
+window shows at the middle of that row and check that it lies in the row
+the estimator gave (STARTS[I]..ENDS[I]); report the first row where it does
+not, and the rows whose end differs from a fresh `vertical-motion' (a stale
+stored end).  A row paired with the wrong window row has the height of
+its neighbour."
+  (let* ((bottoms (face-extra-rows-bottoms rows))
+         (n (length bottoms))
+         (top (+ (window-tab-line-height win) (window-header-line-height win)))
+         (first-bad nil) (bad 0) (stale nil))
+    (dotimes (i n)
+      (let ((s (aref starts i)) (e (aref ends i)))
+        (when (and s e)
+          (let* ((y (+ top (/ (+ (if (> i 0) (aref bottoms (1- i)) 0)
+                                 (aref bottoms i))
+                              2)))
+                 (posn (posn-at-x-y 0 y win))
+                 (p (and posn (posn-point posn)))
+                 (fresh (save-excursion (goto-char s) (vertical-motion 1 win)
+                                        (point))))
+            (unless (and (integerp p) (>= p s) (<= p e))
+              (cl-incf bad)
+              (unless first-bad (setq first-bad (list i s e p))))
+            ;; `e' is a fresh layout now (the learner ignores records), so
+            ;; compare the stored record with it.
+            (when-let* ((rec (face-extra--intact-line-end s))
+                        ((/= rec fresh)))
+              (setq e rec)
+              (push (list i s e fresh
+                          (format "text between the two ends %S; justify stamps in the row %d, in the part past the fresh end %d; stored length %S, justified mark %S, overlays with a before-string in the row %d; invisible at fresh end %S"
+                                  (buffer-substring-no-properties
+                                   (min fresh e) (min (max fresh e) (+ (min fresh e) 40)))
+                                  (cl-loop for p from s below e
+                                           count (get-text-property p 'text-align--justify-space))
+                                  (cl-loop for p from (min fresh e) below (max fresh e)
+                                           count (get-text-property p 'text-align--justify-space))
+                                  (get-text-property s 'text-align--line-length)
+                                  (get-text-property s 'text-align--line-justified)
+                                  (cl-count-if (lambda (o) (stringp (overlay-get o 'before-string)))
+                                               (overlays-in s e))
+                                  (and (invisible-p (min fresh e)) t)))
+                    stale))))))
+    (push (format "page %S: %d rows, window start %S, this window %d px (text width %S), windows on the buffer %S, selected %S; %d rows where the window shows another position%s; %d rows whose end differs from a fresh layout%s"
+                  page n (face-extra-rows-start rows)
+                  (window-body-width win t) (face-extra-window-text-width win)
+                  (mapcar (lambda (w) (list (window-body-width w t)
+                                            (frame-parameter (window-frame w) 'name)))
+                          (get-buffer-window-list (current-buffer) nil t))
+                  (window-body-width (selected-window) t)
+                  bad
+                  (if first-bad
+                      (format " (first: row %d %d..%d, window shows %S)"
+                              (nth 0 first-bad) (nth 1 first-bad)
+                              (nth 2 first-bad) (nth 3 first-bad))
+                    "")
+                  (length stale)
+                  (mapconcat
+                   (lambda (r)
+                     (format "\n    row %d %d..%d, fresh end %d; %s"
+                             (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r)))
+                   (cl-subseq (reverse stale) 0 (min 3 (length stale))) ""))
+          rvt--align-log)
+    (when (> (length rvt--align-log) 40)
+      (setq rvt--align-log (cl-subseq rvt--align-log 0 40)))))
+
+(defun rvt--run-footnote-tails ()
+  "Explain, as recorded at the miss, rows that start a run of 3+ missed rows.
+Looks for consecutive logged rows (by start position) so a pattern such as
+\"last row of a footnote, next footnote, blank row\" is shown whole.  At
+most 4 runs, the first ones in the document."
+  (with-current-buffer rvt--doc
+    (let* ((rows (sort (cl-remove-if-not
+                        (lambda (e) (and (eq (plist-get e :kind) 'row)
+                                         (plist-get e :explain)))
+                        (copy-sequence pagination-heights-log))
+                       (lambda (a b) (< (plist-get a :start) (plist-get b :start)))))
+           (runs nil) (cur nil))
+      (dolist (r rows)
+        (if (and cur (<= (- (plist-get r :start) (plist-get (car cur) :end)) 1))
+            (push r cur)
+          (when (>= (length cur) 3) (push (nreverse cur) runs))
+          (setq cur (list r))))
+      (when (>= (length cur) 3) (push (nreverse cur) runs))
+      (setq runs (cl-subseq (nreverse runs) 0 (min 4 (length runs))))
+      (if (null runs) "(no run of 3 consecutive missed rows)"
+        (mapconcat
+         (lambda (run)
+           (mapconcat
+            (lambda (e)
+              (format "--- row %d..%d est %d measured %d bottom %S point %S\n%s"
+                      (plist-get e :start) (plist-get e :end)
+                      (plist-get e :est) (plist-get e :measured)
+                      (plist-get e :bottom) (plist-get e :point)
+                      (plist-get e :explain)))
+            run "\n"))
+         runs "\n\n=====\n")))))
+
+(defun rvt--run-section (title thunk)
+  "Return \"== TITLE ==\" and the string THUNK returns (or its error)."
+  (format "\n== %s ==\n%s\n" title
+          (condition-case err (funcall thunk)
+            (error (format "(failed: %S)" err)))))
+
+(defun rvt--run-text (screens secs)
+  "Return the whole report text of a finished run."
+  (let ((doc rvt--doc))
+    (concat
+     (format "rvt-accuracy-run  %s\nbuffer %s (%s)\ntour: %d screens in %.0f s\n"
+             (format-time-string "%Y-%m-%d %H:%M:%S")
+             (buffer-name doc) (buffer-file-name doc) screens secs)
+     (rvt--run-section "accuracy" #'rvt-accuracy-string)
+     (rvt--run-section "page misses" #'rvt--accuracy-misses-text)
+     (rvt--run-section "pagination-heights-report"
+                       (lambda () (with-current-buffer doc
+                                    (pagination-heights-report))))
+     (rvt--run-section "explained rows (the 3 signatures with most misses)"
+                       #'rvt--run-explained)
+     (rvt--run-section "row alignment of the pages that had a miss (layout rows vs window rows)"
+                       (lambda () (mapconcat #'identity (reverse rvt--align-log) "\n")))
+     (rvt--run-section "runs of consecutive missed rows, explained at the miss"
+                       #'rvt--run-footnote-tails)
+     (rvt--run-section
+      "learned signatures: (SIG (MODE (HEIGHT . COUNT) ...))"
+      (lambda ()
+        (with-current-buffer doc
+          (let (r)
+            (when pagination-heights--sigs
+              (maphash (lambda (k v) (push (list k v) r))
+                       pagination-heights--sigs))
+            (pp-to-string (sort r (lambda (a b)
+                                    (string< (format "%S" (car a))
+                                             (format "%S" (car b))))))))))
+     (rvt--run-section "learned-height clears, newest first"
+                       (lambda ()
+                         (mapconcat #'cdr rvt--clear-log "\n")))
+     (rvt--run-section
+      "rvt-report"
+      (lambda ()
+        (let ((display-buffer-overriding-action
+               '(display-buffer-no-window (allow-no-window . t))))
+          (rvt-report))
+        (with-current-buffer "*rvt-report*" (buffer-string))))
+     (rvt--run-section "pagination-heights-log, newest first"
+                       (lambda () (pp-to-string pagination-heights-log))))))
+
+(defun rvt--run-finish (screens t0 file)
+  "Write the report of a finished run to FILE."
+  (let ((txt (rvt--run-text screens (- (float-time) t0))))
+    (write-region txt nil file)
+    (message "rvt-accuracy-run: %s -- %s" (rvt-accuracy-string) file)))
+
+(defun rvt--run-tour (secs t0 file)
+  "Idle-timer function of `rvt-accuracy-run': tour, then write the report."
+  (when (buffer-live-p rvt--doc)
+    (rvt-tour secs
+              (lambda (n)
+                (run-with-idle-timer 2 nil #'rvt--run-finish n t0 file)))))
+
+(defun rvt-accuracy-run (&optional secs)
+  "Measure the estimators from scratch and write a report.
+In the current Org buffer: stop the viewer if it runs, forget what the
+height model learned, turn the debug log on and empty it, go to the top,
+start `rvt-mode', reset the counts, then (after a short idle) run
+`rvt-tour' with SECS (default 0.4) of idle between screens.  When the
+tour ends the report goes to a new file in `rvt-run-directory': the
+accuracy line, missed pages, `pagination-heights-report', the learned
+signatures, the clears of the learned heights, `rvt-report' and the raw
+log.  The viewer is left running."
+  (interactive)
+  (unless (derived-mode-p 'org-mode)
+    (user-error "Run it in the Org buffer"))
+  (let ((buf (current-buffer))
+        (file (expand-file-name
+               (format "rvt-run-%s.txt" (format-time-string "%Y%m%d-%H%M%S"))
+               rvt-run-directory)))
+    (rvt-tour-stop)
+    (when (and rvt--doc (buffer-live-p rvt--doc)) (rvt-stop))
+    (set-buffer buf)
+    (rvt--reset-learning)
+    (setq pagination-heights-debug t
+          pagination-heights-miss-function #'rvt--explain-miss
+          pagination-heights-page-check-function #'rvt--page-check
+          rvt--align-log nil
+          ;; also log the blank rows and the footnote text rows that were
+          ;; right, to compare with the ones that were not
+          pagination-heights-log-hit-p
+          (lambda (sig) (or (nth 1 sig) (equal (list (nth 2 sig) (nth 3 sig)) '(12 3))))
+          pagination-heights-log nil
+          pagination-heights-log-max (max pagination-heights-log-max 6000)
+          rvt--clear-log nil)
+    (goto-char (point-min))
+    (rvt-mode 1)
+    (rvt-accuracy t)
+    (message "rvt-accuracy-run: started, the tour begins when Emacs is idle; report: %s" file)
+    (run-with-idle-timer 3 nil #'rvt--run-tour (or secs 0.4) (float-time) file)))
 
 (defun rvt--on-observed (table page result)
   "Follow a page table change made by an observation (`pagination-observed-hook').
@@ -2969,6 +3458,69 @@ Shown by `rvt-report'; for finding out why point or the view moved.")
   (when (> (length rvt--trace) rvt--trace-max)
     (setq rvt--trace (cl-subseq rvt--trace 0 rvt--trace-max))))
 
+(defun rvt--note-cache-clear (&rest _)
+  "TEMPORARY: record who clears the learned heights (before-advice).
+Notes the buffer, the learned-table size and the calling functions, in
+`rvt--clear-log' (shown by `rvt-report') and in the trace."
+  (let ((callers nil) (i 0))
+    (cl-loop for fr in (backtrace-frames 3)
+             for fn = (nth 1 fr)
+             while (< i 8)
+             when (symbolp fn) do (push fn callers) and do (cl-incf i))
+    (let ((msg (format "heights cleared in %s: %d learned, gen %s, via %s"
+                       (buffer-name)
+                       (if pagination-heights--sigs
+                           (hash-table-count pagination-heights--sigs) 0)
+                       pagination-heights--sig-gen
+                       (mapconcat #'symbol-name (nreverse callers) " < "))))
+      (rvt--note "%s" msg)
+      (push (cons (float-time) msg) rvt--clear-log)
+      (when (> (length rvt--clear-log) 40)
+        (setq rvt--clear-log (cl-subseq rvt--clear-log 0 40))))))
+
+(defvar rvt--tour-timer nil "Timer of the running `rvt-tour', or nil.")
+
+(defvar rvt--tour-done nil
+  "Function called with the number of screens when `rvt-tour' ends, or nil.")
+
+(defun rvt--tour-step (last n secs)
+  "One step of `rvt-tour': scroll a screen, then come back when idle.
+LAST is point before the previous step, N the screens so far, SECS the
+idle time to wait between screens."
+  (setq rvt--tour-timer nil)
+  (when (buffer-live-p rvt--doc)
+    (with-current-buffer rvt--doc
+      (if (or (eobp) (eql (point) last) (>= n 500))
+          (let ((done rvt--tour-done))
+            (setq rvt--tour-done nil)
+            (message "rvt-tour: %d screens, stopped at %d of %d"
+                     n (point) (point-max))
+            (when done (funcall done n)))
+        (let ((here (point)))
+          (rvt-scroll-forward)
+          (setq rvt--tour-timer
+                (run-with-idle-timer secs nil #'rvt--tour-step
+                                     here (1+ n) secs)))))))
+
+(defun rvt-tour (&optional secs done)
+  "Scroll the viewer a screen at a time to the end of the document.
+Between screens Emacs goes idle for SECS (default 0.4), so the idle
+observers (which read the rows and teach the height estimator) run, as
+they do when you scroll by hand.  A loop with `sit-for' does not do
+this: idle timers do not run inside a command.  DONE, if given, is
+called with the number of screens when the tour ends.  Cancel with
+`rvt-tour-stop'."
+  (interactive)
+  (rvt-tour-stop)
+  (setq rvt--tour-done done)
+  (rvt--tour-step nil 0 (or secs 0.4)))
+
+(defun rvt-tour-stop ()
+  "Stop a running `rvt-tour'."
+  (interactive)
+  (when (timerp rvt--tour-timer) (cancel-timer rvt--tour-timer))
+  (setq rvt--tour-timer nil))
+
 (defun rvt--pos-at-screen-y (y x)
   "Return the document position at viewer-body pixel Y and window pixel X.
 Needs the page there to be in a page window (call `rvt--update' after
@@ -3482,6 +4034,7 @@ moment.  For finding out why `posn-at-x-y' and `vertical-motion' disagree."
                         (plist-get (pagination-snapshot rvt--table) :dirty-hi)
                         rvt--edit-target
                         rvt--vis-hi rvt-lookahead-pages)
+                (format "accuracy: %s\n" (rvt-accuracy-string))
                 (format "narrowing: on=%S calls=%d checks=%d diffs=%d\n"
                         rvt-narrow-measure rvt--narrow-calls
                         rvt--narrow-checks rvt--narrow-diffs)
@@ -3496,7 +4049,18 @@ moment.  For finding out why `posn-at-x-y' and `vertical-motion' disagree."
                                    '(fitted corrected metrics same skipped stale)
                                    " "))
                 (format "starts=%S\n"
-                        (plist-get (pagination-snapshot rvt--table) :starts)))
+                        (plist-get (pagination-snapshot rvt--table) :starts))
+                ;; TEMPORARY: the learned row heights, read in the document
+                ;; buffer (M-: in the viewer may run in another buffer).
+                (if (buffer-live-p rvt--doc)
+                    (with-current-buffer rvt--doc
+                      (format "learned heights (in %s): %d signatures, gen %d, stats %S\n"
+                              (buffer-name)
+                              (if pagination-heights--sigs
+                                  (hash-table-count pagination-heights--sigs) 0)
+                              pagination-heights--sig-gen
+                              pagination-heights--stats))
+                  ""))
         (when (frame-live-p rvt--viewer)
           (let ((w (frame-root-window rvt--viewer)))
             (insert (funcall fmt-frame "viewer" rvt--viewer)
@@ -3612,6 +4176,10 @@ moment.  For finding out why `posn-at-x-y' and `vertical-motion' disagree."
                             (plist-get e :body) (plist-get e :valid)))
             (when (plist-get e :slack)
               (insert (format "         slack read: %S\n" (plist-get e :slack))))))
+        (insert (format "\nheight-cache clears (newest first, seconds ago):\n"))
+        (let ((now (float-time)))
+          (dolist (e rvt--clear-log)
+            (insert (format "%7.2f  %s\n" (- now (car e)) (cdr e)))))
         (insert (format "\ntrace (newest first, seconds ago):\n"))
         (let ((now (float-time)))
           (dolist (e rvt--trace)
@@ -4159,6 +4727,7 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
         rvt--mf-fit-n 0 rvt--mf-diag nil rvt--mf-rows-diffs nil
         rvt--mf-rows-secs (list 0.0 0.0)
         rvt--prop-changes 0)
+  (clrhash rvt--first-seen)
   (with-current-buffer rvt--doc
     (setq rvt--chars-tick (buffer-chars-modified-tick)))
   (with-current-buffer rvt--doc
@@ -4220,6 +4789,8 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
   (add-to-list 'emulation-mode-map-alists 'rvt--emulation-alist)
   (dolist (f rvt--pass3-entry-points)
     (when (fboundp f) (advice-add f :around #'rvt--in-placeholder)))
+  (advice-add 'pagination-observe-fit :before #'rvt--note-prediction)
+  (advice-add 'pagination-heights-clear-caches :before #'rvt--note-cache-clear)
   (add-hook 'pre-redisplay-functions #'rvt--pre-redisplay)
   (add-hook 'delete-frame-functions #'rvt--on-delete-frame)
   (add-hook 'window-size-change-functions #'rvt--on-window-change)
@@ -4262,6 +4833,8 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
     (when (fboundp f) (advice-remove f #'rvt--in-placeholder)))
   (dolist (f rvt--evil-goto-commands)
     (when (fboundp f) (advice-remove f #'rvt--evil-goto)))
+  (advice-remove 'pagination-observe-fit #'rvt--note-prediction)
+  (advice-remove 'pagination-heights-clear-caches #'rvt--note-cache-clear)
   (remove-hook 'pre-redisplay-functions #'rvt--pre-redisplay)
   (remove-hook 'delete-frame-functions #'rvt--on-delete-frame)
   (remove-hook 'window-size-change-functions #'rvt--on-window-change)
