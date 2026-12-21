@@ -564,10 +564,12 @@ number is centred, its baseline half a margin above the sheet's edge."
          (key (list (rvt--max-h) rvt--margin-top rvt--margin-bottom
                     lines-px page rvt--width rvt--title rvt--bg rvt--fg
                     rvt--margins)))
+    ;; Always: something else (Olivetti's text-scale hook, a window
+    ;; reset) can zero the side margins without changing the key.
+    (rvt--apply-window-margins win)
     (unless (equal (aref slot 5) key)
       (let ((f (window-frame win))
             (frame-resize-pixelwise t))
-        (rvt--apply-window-margins win)
         (unless (eql (car (aref slot 5)) (car key))
           (set-frame-size f rvt--width (car key) t))
         (set-window-parameter win 'header-line-format
@@ -861,6 +863,99 @@ its text area.  Delete the others and show the document again."
             (rvt--apply-window-margins root)
             ;; Placed again by the next `rvt--update'.
             (aset s 1 nil) (aset s 2 nil) (aset s 5 nil)))))))
+
+;;;; Text scale
+;;
+;; `text-scale-mode' remaps `default' in the document buffer, so every
+;; window of the buffer (placeholder and pages) shows bigger or smaller
+;; text at once.  What it cannot do is resize the sheets: the page frames,
+;; their margins and the page height are in pixels, derived from the zoom
+;; (`rvt--zoom') when the viewer starts.  So a change of the zoom runs the
+;; geometry again (`rvt--rescale'), as the start does, and the pagination
+;; with it: the text and the sheet scale together, so the breaks should
+;; stay where they were, but the table is made again from the new row
+;; heights rather than assumed to.
+
+(defvar rvt--settle-timer)
+(defvar rvt--lazy-dirty)
+(defvar rvt--lazy-sig-gen)
+(defvar rvt--full-pass)
+
+(defvar rvt--zoom-applied 1.0
+  "The zoom (`rvt--zoom') the page geometry was last resolved for.")
+
+(defvar rvt--zoom-timer nil "Idle timer for `rvt--rescale', or nil.")
+
+(defun rvt--zoom-check ()
+  "Schedule `rvt--rescale' if the document's text scale changed.
+Run from `text-scale-mode-hook' and `post-command-hook' in the document."
+  (when (and rvt--table rvt--pool (buffer-live-p rvt--doc)
+             (not (timerp rvt--zoom-timer))
+             (> (abs (- (rvt--zoom) rvt--zoom-applied)) 1e-6))
+    ;; Idle, so a run of `text-scale-increase' presses is one rescale.
+    (setq rvt--zoom-timer (run-with-idle-timer 0.25 nil #'rvt--rescale))))
+
+(defun rvt--rescale ()
+  "Resolve the page geometry and the pagination again for the new text scale.
+Resizes every page frame and its margins, re-estimates (or fits again)
+the page table, rebuilds the host and shows the page holding point."
+  (setq rvt--zoom-timer nil)
+  (when (and rvt--table rvt--pool (frame-live-p rvt--viewer)
+             (buffer-live-p rvt--doc)
+             (> (abs (- (rvt--zoom) rvt--zoom-applied)) 1e-6))
+    (if (input-pending-p)
+        (setq rvt--zoom-timer (run-with-idle-timer 0.25 nil #'rvt--rescale))
+      (condition-case err
+          (let* ((z (rvt--zoom))
+                 (ratio (/ z rvt--zoom-applied))
+                 (pt (with-current-buffer rvt--doc (point)))
+                 (t0 (float-time))
+                 (laps nil)
+                 (last (float-time))
+                 (lap (lambda (name)
+                        (let ((now (float-time)))
+                          (push (format "%s %.2f" name (- now last)) laps)
+                          (setq last now)))))
+            (setq rvt--zoom-applied z)
+            (rvt--note "text scale: zoom now %.3f; geometry made again" z)
+            (when (timerp rvt--timer) (cancel-timer rvt--timer))
+            (setq rvt--timer nil)
+            (when (timerp rvt--settle-timer) (cancel-timer rvt--settle-timer))
+            (setq rvt--settle-timer nil)
+            (setq rvt--margins nil
+                  rvt--lazy-dirty nil
+                  ;; A space is `ratio' times as wide; `rvt--prepare-geometry'
+                  ;; replaces this with a measurement when it can.
+                  rvt--slack-px (and rvt--slack-px (round (* ratio rvt--slack-px)))
+                  rvt--width (rvt--resolve-width))
+            (clrhash rvt--text-width-cache)
+            ;; Every slot is placed, sized and given its margins again.
+            (dolist (s rvt--pool) (aset s 1 nil) (aset s 2 nil) (aset s 5 nil))
+            (rvt--prepare-geometry)
+            (funcall lap "geometry")
+            (rvt--relayout)
+            (funcall lap "relayout")
+            ;; The starts stay: the text and the sheet scale together, so a
+            ;; page break does not move.  Only the pixel heights change.
+            ;; Pages are laid out and read when they are displayed, and
+            ;; corrected then if the break did move (rounding).
+            (pagination-scale-heights rvt--table ratio)
+            ;; The model's caches were cleared by the relayout; that is not
+            ;; a reason to estimate the starts again.
+            (with-current-buffer rvt--doc
+              (setq rvt--lazy-sig-gen pagination-heights--sig-gen))
+            (funcall lap "table")
+            (rvt--build-host)
+            (funcall lap "host")
+            (rvt--show-point pt)
+            (funcall lap "show")
+            (face-extra-observe-request 'pagination rvt--doc)
+            (rvt--note "text scale: done in %.1f s (%s), %d pages, sheet %d x %d, margins %S"
+                       (- (float-time) t0)
+                       (mapconcat #'identity (nreverse laps) ", ")
+                       (pagination-count rvt--table)
+                       rvt--width (rvt--max-h) rvt--margins))
+        (error (message "rvt: text scale change failed: %S" err))))))
 
 (defun rvt--on-window-change (&rest _)
   "Keep the nested viewer on its placeholder after window changes."
@@ -4114,7 +4209,10 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
     (setq rvt-mode t)
     (add-hook 'kill-buffer-hook #'rvt--on-kill-buffer nil t)
     (add-hook 'after-change-functions #'rvt--after-change nil t)
-    (add-hook 'post-command-hook #'rvt--follow nil t))
+    (add-hook 'post-command-hook #'rvt--follow nil t)
+    (add-hook 'post-command-hook #'rvt--zoom-check nil t)
+    (add-hook 'text-scale-mode-hook #'rvt--zoom-check nil t))
+  (setq rvt--zoom-applied (rvt--zoom))
   (setq rvt--follow-state nil rvt--follow-page nil rvt--heals nil
         rvt--need-pos nil rvt--swallow-up nil)
   (dolist (f rvt--evil-goto-commands)
@@ -4175,6 +4273,8 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
   (setq display-buffer-alist (delete rvt--display-entry display-buffer-alist))
   (when (timerp rvt--reclaim-timer) (cancel-timer rvt--reclaim-timer))
   (setq rvt--reclaim-timer nil)
+  (when (timerp rvt--zoom-timer) (cancel-timer rvt--zoom-timer))
+  (setq rvt--zoom-timer nil)
   (setq emulation-mode-map-alists
         (delq 'rvt--emulation-alist emulation-mode-map-alists))
   (when (timerp rvt--timer) (cancel-timer rvt--timer))
@@ -4202,6 +4302,8 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
       (remove-hook 'after-change-functions #'rvt--after-change t)
       (remove-hook 'kill-buffer-hook #'rvt--on-kill-buffer t)
       (remove-hook 'post-command-hook #'rvt--follow t)
+      (remove-hook 'post-command-hook #'rvt--zoom-check t)
+      (remove-hook 'text-scale-mode-hook #'rvt--zoom-check t)
       (remove-hook 'post-command-hook #'rvt--on-post-command t)
       (when rvt--cursor-was
         (if (car rvt--cursor-was)

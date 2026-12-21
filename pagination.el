@@ -114,6 +114,19 @@ whose start, height or row count changed.")
   "Return the pixel height of the lines on PAGE, or nil if not fitted."
   (aref (pagination--t-heights table) page))
 
+(defun pagination-scale-heights (table ratio)
+  "Multiply the pixel heights recorded in TABLE by RATIO (a text scale change).
+Starts and row counts are kept: scaling the text and the page alike
+does not move a page break, so only the pixel figures change.  They are
+read again when a page is next displayed and observed."
+  (let ((h (pagination--t-heights table))
+        (s (pagination--t-row-sums table)))
+    (dotimes (i (length h))
+      (when (aref h i) (aset h i (round (* ratio (aref h i))))))
+    (dotimes (i (length s))
+      (when (and (numberp (aref s i)) (> (aref s i) 0))
+        (aset s i (round (* ratio (aref s i))))))))
+
 (defun pagination-rows (table page)
   "Return the number of visual lines on PAGE, 0 if not fitted."
   (aref (pagination--t-rows table) page))
