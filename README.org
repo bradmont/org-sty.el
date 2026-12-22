@@ -7,9 +7,43 @@ usable; they are wired together through =org-sty='s =:eval= escape hatch.
 
 [[file:screenshot.png]]
 
-* Files
+* LLM usage and philosophy
+Notice: This package is built with significant AI help, but in *an iterative and, I hope, principled way.*
 
-** =face-extra.el= — synthetic face-property engine
+My overall philosophy is that LLMs (I'm using Claude with eca-emacs) can accomplish a lot of work, quickly. Much more gets done this way than if I hand coded everything. But human planning, engineering and review are integral to building quality software.
+
+** Research and Prototyping (vibe-and-a-prayer branch)
+My general approach is highly iterative. For most major features, I'll let an agent research and build a prototype. In this package, a lot of work, especially performance work and accuracy, needs fine-tuning based on a deep understanding of emacs' display and windowing internals. Asking an agent to read the source and explain what's going on makes this possible; it wouldn't be otherwise. I still make the important decisions about approaches, norms, expectations and all of that.
+
+Features built in this way are housed in the [[https://github.com/bradmont/org-sty.el/tree/vibe-and-a-prayer][Vibe and a Prayer]] branch. If you're comfortable with that, go ahead and use it, but expect bugs. This is what I use for most of my day-to-day writing work as well, but I keep a stabilized worktree around in case I hit regressions.
+
+My general approach here is to keep these types of features as separate as possible, as optional modes and advice that are not built into the main system architecture.
+
+
+** Architecting and stabilization (hangar branch)
+Once a prototype is functioning, I'll do a human-first pass. Having figured out a way to get the job done, I'll think carefully about how to build it into the overall architecture, what system changes might be needed, what to build in an independent and reusable way. I review code much more closely in this phase and solidify decisions in [[ARCHITECTURE.org]].
+
+When features are sufficiently stable in this pass, they move to the main branch, which I'm calling [[https://github.com/bradmont/org-sty.el/tree/hangar][=hangar=]], to keep with the tongue in cheek aviation naming.
+
+
+At the moment the [[https://github.com/bradmont/org-sty.el/tree/vibe-and-a-prayer][vibe-and-a-prayer]] branch is significantly ahead of the [[https://github.com/bradmont/org-sty.el/tree/hangar][hangar]] branch. The oldest, and therefore most mature, are listed first. Its main improvements include:
+- Performance
+  Significant performance gains (in the area of 90% speed-ups) in the fontification machinery and justification; these are added as probes in the test/*-probe.el files (=fontify-narrow-probe.el=, =narrow-measure-probe.el= and =narrow-vm-probe.el=). They involve a lot of caching and replacement of expensive internal emacs calls (especially =vertical-motion= and =window-text-pixel-size= calls), which are hard to get right... as they say, the only hard things in CS are cache validation and naming things. So they occasionally (every N calls) will run the internal function and log undetected misses, allowing me to refine cache prediction and invalidation. If you're having performance issues, *try these modes*. They are the highest priority next step for stabilizing. 
+- Pagination
+  (A)I've built a recycler view like Android's for creating a paginated view using child frames. It's actually pretty cool, more documentation to come.
+- Page-local footnotes
+  Also using child frames, footnotes, while stored in a =* Footnotes= heading at the end of the document, are hidden from body text and displayed at the bottom of a page frame.
+
+This is getting pretty close to looking like an actual word processor. There's still a fair bit of precision and perf work to do on the pagination code.
+
+** Releases
+Eventually, I expect to move to a much more formal stable branch and [[https://github.com/bradmont/org-sty.el/tree/hangar][hangar]] will become a mid-point, for code that is currently undergoing the architecting process. But that's probably some ways off.
+
+* AI generated docs below:
+
+** Files
+
+*** =face-extra.el= — synthetic face-property engine
 
 Provides a generic mechanism for synthetic face attributes — display
 effects not expressible as standard Emacs face attributes (line-spacing
@@ -28,19 +62,19 @@ Properties are attached to faces globally or buffer-locally:
 =face-extra-mode-release= from dependent modes rather than toggling it
 directly.
 
-** =body-face.el= — body-face hierarchy
+*** =body-face.el= — body-face hierarchy
 
 =body-face-mode= installs a semantic body-face layer in a buffer. Content faces (headings, prose, blocks, links, …) receive =(:inherit body)= remaps, decoupling them from emacs' basic =default= face behaviour; metadata faces (drawers, keywords, block delimiters, …) remain anchored to =default=. This way, they can be styled separately from body text, for example, making variable-spacing mode possible and for allowing a buffer to use faces that are smaller than primary content, a significant drawback of the standard emacs approach which =default=. A pass-0 fontifier adds the =body= face on bare paragraph text that Org leaves unfaced. (org is a first-class citizen, it's our design target, but a simple, pluggable backend structure allows using this module for other major modes).
 
 =body= is intentionally neutral (=:inherit default=), but it can be styled completely independently of =default=.
 
-** =org-sty.el= — style dispatcher
+*** =org-sty.el= — style dispatcher
 
 Applies a visual "profile" to an Org buffer based on its =#+FILETAGS=.
 Define styles per tag in =org-sty-alist=; when a tagged file opens, the
 matching style(s) are merged and applied.
 
-*** Recognised plist keys
+**** Recognised plist keys
 
 | Key               | Effect                                                 |
 |-------------------+--------------------------------------------------------|
@@ -56,13 +90,13 @@ matching style(s) are merged and applied.
 the other modes in this collection, calling =org-sty-remap= for runtime
 face remaps, etc.
 
-*** Merge semantics
+**** Merge semantics
 
 If a buffer has multiple matching tags, their styles are merged in
 =org-sty-alist= order (later entries win). =org-sty-default= provides a
 baseline applied to every Org buffer before any tag-specific style.
 
-*** =:faces= and =org-sty-remap=
+**** =:faces= and =org-sty-remap=
 
 =:faces= accepts an alist of =(FACE . ATTRS)= and installs buffer-local
 face remaps tracked in =org-sty--face-remap-cookies=. For runtime logic
@@ -76,7 +110,7 @@ All remaps (including =:variable-spacing-ratio=, routed through
 =face-extra-add-relative=) are cleaned up automatically on style
 re-apply or buffer kill.
 
-*** Setup
+**** Setup
 
 #+begin_src emacs-lisp
 (add-hook 'org-mode-hook #'org-sty-mode)
@@ -97,13 +131,13 @@ re-apply or buffer kill.
                              (org-title-fold-mode 1))))))
 #+end_src
 
-** =variable-spacing.el= — proportional line spacing
+*** =variable-spacing.el= — proportional line spacing
 
 =variable-spacing-mode= applies proportional line spacing to buffer elements on a per-face basis. Spacing is implemented as pixel-height =line-prefix=/=wrap-prefix= display properties applied lazily via jit-lock. The pixel height is computed from the live rendered font so it tracks =text-scale-mode= correctly.
 
 Depends on =body-face-mode= (enabled automatically).
 
-*** Usage
+**** Usage
 
 Spacing ratios are attached to faces via the face-extra API:
 
@@ -116,7 +150,7 @@ Spacing ratios are attached to faces via the face-extra API:
 
 In practice, ratios are declared in an =org-sty= style plist under =:faces= and applied automatically via =org-sty-remap=.
 
-** =horizontal-layout.el= — margins, indent, text alignment
+*** =horizontal-layout.el= — margins, indent, text alignment
 
 =horizontal-layout-mode= provides synthetic face properties for
 horizontal text placement, implemented as face-extra pass-2 (margins)
@@ -141,13 +175,13 @@ in an org-sty =:faces= block:
 Justify adds per-space =display= properties so the display engine
 distributes slack across a line without changing buffer text.
 
-** =org-title-fold.el= — fold =#+KEYWORD:= lines below =#+TITLE:=
+*** =org-title-fold.el= — fold =#+KEYWORD:= lines below =#+TITLE:=
 
 Treats =#+TITLE:= as a pseudo-headline: TAB on that line folds/unfolds
 the contiguous run of =#+KEYWORD:= lines immediately below it. Built on
 =org-fold-core= (Org 9.6+). =#+TITLE:= does not need to be first.
 
-*** Usage
+**** Usage
 
 #+begin_src emacs-lisp
 (org-title-fold-mode 1)
@@ -156,20 +190,20 @@ the contiguous run of =#+KEYWORD:= lines immediately below it. Built on
 By default, enabling the mode immediately folds the metadata block.
 See =org-title-fold-fold-on-enable= to change this.
 
-** =org-block-appear.el= — hide block delimiters, reveal near point
+*** =org-block-appear.el= — hide block delimiters, reveal near point
 
 Hides =#+begin_=/=#+end_= block delimiter lines, revealing them only
 when point is inside the block. Hiding rides on font-lock/jit-lock;
 revealing is driven by =post-command-hook= with a cheap numeric range
 check. Handles nested blocks correctly.
 
-*** Usage
+**** Usage
 
 #+begin_src emacs-lisp
 (org-block-appear-mode 1)
 #+end_src
 
-** =org-footnote-extra.el= — paragraph-local footnote placement and rendering
+*** =org-footnote-extra.el= — paragraph-local footnote placement and rendering
 
 Adds a third footnote-definition placement strategy alongside Org's
 built-in options: set =org-footnote-section= to ="*paragraph*"= to place
@@ -180,14 +214,14 @@ hanging-indent gap, using face-extra pass-1 and =body-face=.
 
 Depends on =face-extra=, =body-face=, =horizontal-layout=.
 
-*** Usage
+**** Usage
 
 #+begin_src emacs-lisp
 (setq org-footnote-section "*paragraph*")
 (org-footnote-extra-mode 1)
 #+end_src
 
-** =org-cite-appear.el= — render =[cite:@key]= as formatted citations
+*** =org-cite-appear.el= — render =[cite:@key]= as formatted citations
 
 Hides raw =org-cite= markup and replaces each citation with a formatted
 display string such as =(Smith, 2020)= or =(Smith & Jones, 2019, p. 14)=.
@@ -197,13 +231,13 @@ Citations are covered by persistent overlays (not font-lock). An idle
 timer processes one pending overlay per firing, amortising citar lookup
 across idle time. Soft-depends on =citar=.
 
-*** Usage
+**** Usage
 
 #+begin_src emacs-lisp
 (org-cite-appear-mode 1)
 #+end_src
 
-** =page-metrics.el= — physical page geometry
+*** =page-metrics.el= — physical page geometry
 
 Translates a physical page model (page size and margins in mm/pt/in)
 into the Emacs parameters =olivetti-mode= needs to render a fixed-width
@@ -220,9 +254,9 @@ Soft-depends on =olivetti=.
 
 This module is largely a stub; it's eventual use will be to define measurements for page rendering.
 
-* Design notes
+** Design notes
 
-** Why =:eval= for spacing/folding/blocks?
+*** Why =:eval= for spacing/folding/blocks?
 
 =org-sty= intentionally knows nothing about spacing, alignment,
 title-folding, or block appearance. Each concern lives in its own file
@@ -230,7 +264,7 @@ with its own minor mode. =:eval= is the composition point — the style
 author wires up whatever combination makes sense for a given tag, without
 =org-sty= growing new keys for every feature.
 
-** Floor height and the =body= face model
+*** Floor height and the =body= face model
 
 =variable-spacing-mode= remaps =default= to a small floor height
 (=variable-spacing-floor-height=, default 60 = 6pt) buffer-locally.
@@ -239,7 +273,7 @@ by the =variable-spacing-ratio= synthetic property (e.g. =2.0= relative
 to =default=). The global =default= face is never touched; non-sty
 buffers are unaffected.
 
-** Rendering pipeline
+*** Rendering pipeline
 
 Face-extra dispatches four passes after Org's keyword fontification
 for each jit-lock chunk:
