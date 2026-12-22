@@ -26,8 +26,10 @@
 (require 'page-metrics)
 (require 'org-footnote-extra)
 (require 'variable-spacing)
-;; The recycler-view prototype.  Only loaded: `rvt-mode' is started by hand
-;; (`M-x rvt-mode', or `M-x rvt-accuracy-run' for a measured run).
+;; The recycler-view prototype.  The `wp-vibe' style (doc-styles/wp-vibe.el)
+;; starts it, with footnote zones, once the style is applied; for other
+;; styles it is started by hand (`M-x rvt-mode', or `M-x rvt-accuracy-run'
+;; for a measured run).
 (require 'recycler-test)
 
 ;; TEMPORARY (step 8 line-record check): where `face-extra-chain-sample'
@@ -256,7 +258,8 @@ quote font-lock keyword) are recalculated with the new theme."
 ;; ---------------------------------------------------------------------------
 ;; One style per file in `doc-styles/'.  Order matters: default.el sets
 ;; `org-sty-default', the base layer applied to every Org buffer; wp.el sets
-;; `org-sty-alist' (tag-specific styles stacked on top of it).  Both refer to
+;; `org-sty-alist' (tag-specific styles stacked on top of it); wp-vibe.el adds
+;; the `wp-vibe' entry to it, so it loads after wp.el.  All refer to
 ;; definitions above (`org-sty-config--inline-quote-keyword',
 ;; `org-sty-config--chain-log', the probe files, `org-sty-config-typography').
 
@@ -267,7 +270,7 @@ quote font-lock keyword) are recalculated with the new theme."
                             default-directory)))
   "Directory holding one org-sty style per source file.")
 
-(dolist (style '("default" "wp"))
+(dolist (style '("default" "wp" "wp-vibe"))
   (load (expand-file-name style org-sty-config-doc-styles-dir) nil t))
 
 ;; SPC m RET (Doom localleader) — wipe and rebuild the paragraph at point.
