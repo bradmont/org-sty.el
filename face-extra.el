@@ -4,7 +4,7 @@
 ;; Keywords: faces, display
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "27.1") (cl-lib "0.5"))
-;; URL: https://github.com/braddelong/org-sty
+;; URL: https://github.com/bradmont/org-sty.el
 
 ;;; Commentary:
 
