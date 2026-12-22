@@ -91,10 +91,18 @@ whose start, height or row count changed.")
   "Return the buffer TABLE paginates."
   (pagination--t-buffer table))
 
+(defvar-local pagination-end-function nil
+  "Function returning where the paginated text ends, or nil for the buffer's end.
+Called with no arguments in the paginated buffer, widened.  Text after
+that position belongs to no page (a trailing footnote section, say).")
+
 (defun pagination--doc-end (table)
-  "Return the end of TABLE's buffer, narrowed or not."
+  "Return the end of the paginated text of TABLE's buffer, narrowed or not."
   (with-current-buffer (pagination--t-buffer table)
-    (save-restriction (widen) (point-max))))
+    (save-restriction
+      (widen)
+      (or (and pagination-end-function (funcall pagination-end-function))
+          (point-max)))))
 
 (defun pagination-count (table)
   "Return the number of pages in TABLE, exact or estimated."
@@ -198,9 +206,22 @@ the change made room for."
 It takes effect at the next `pagination-extend-estimates'."
   (setf (pagination--t-anchor table) pos))
 
+(defvar-local pagination-position-function nil
+  "Function mapping a position outside the pages to one on a page, or nil.
+Called by `pagination-page-at' in the paginated buffer with POS; returns the
+position whose page POS belongs to, or nil (then POS is used as it is).  For
+text that no page holds but a page shows, such as a footnote in the
+trailing section, which belongs to the page of its first reference.")
+
 (defun pagination-page-at (table pos)
-  "Return the index of the last page of TABLE whose start is at or before POS."
+  "Return the index of the last page of TABLE whose start is at or before POS.
+A POS that `pagination-position-function' maps is replaced by its image."
   (let* ((starts (pagination--t-starts table))
+         (fn (buffer-local-value 'pagination-position-function
+                                 (pagination--t-buffer table)))
+         (pos (or (and fn (with-current-buffer (pagination--t-buffer table)
+                            (funcall fn pos)))
+                  pos))
          (lo 0) (hi (1- (length starts))))
     (while (< lo hi)
       (let ((mid (/ (+ lo hi 1) 2)))

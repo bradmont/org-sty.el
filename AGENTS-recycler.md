@@ -2492,8 +2492,308 @@ Other open items, from the TODO list and this session:
   has no ERT tests, only throw-away harnesses.
 - Learner: one vote per row position (first-sample pollution); title rows
   not centred / too small (owner's list).
-- Page-bottom footnotes: not designed for the recycler (footnotes render
-  inline, `org-footnote-extra`); the old overlay "footnote zone" design in
-  `AGENTS.md` is superseded (*inferred*, confirm).
+- Page-bottom footnotes: DESIGN DECIDED (2026-12-21); step 1 (the page fit
+  keeps room for the notes) IMPLEMENTED behind `rvt-footnote-zones`, the
+  footnote windows themselves are not; see "Page-bottom footnotes" below
+  and "Footnote-aware page fit".  The old overlay "footnote zone" design
+  in `AGENTS.md` is superseded.
 - Performance work is deferred by the owner until the module is functionally
   stable.
+
+## Page-bottom footnotes (design decided 2026-12-21; spike done, nothing implemented)
+
+**Decision (owner): footnote windows, footnotes in a trailing section.**
+Each page frame gets, below its body window, a footnote window (or several)
+showing the definitions of the notes referenced on that page, as live views of
+the SAME document buffer (the definitions sit in a trailing `* Footnotes`
+section, so body pages never reach them).  Rejected: physically moving
+definitions to page bottoms (lazy-on-render, ephemeral, with a continuation
+mark for broken paragraphs and notes).  Its remaining costs, after the owner's
+point that moves can be lazy (only on pages being rendered): the buffer is
+edited on scroll (modified flag, undo, save-time restore), our own moves look
+like edits to the pagination table, moved text is refontified and restamped,
+two kinds of continuation mark, and continuation is much simpler with windows
+(a window that starts at a mid-note row).  Owner's idea for a split note's
+continuation, kept for the record: the first half ends with a reference
+`[fn:5b]` to a second definition that holds the rest, the tag hidden.
+
+**Pagination (not circular).**  Measure a full-page-high window once (the rows
+are a superset of any page), then walk the rows: add each row's height; a row
+with a footnote reference adds the cached height of that note (plus the
+separator for the first); stop when the next row would overflow.  Note heights
+depend only on width: measure once, cache by content.  A note that does not
+fit is cut at a row boundary; the rest is carried over and takes the top of
+the next page's footnote zone.  The estimator does the same with estimated
+heights.
+
+**Spike (harness, throw-away `emacs -Q`, `/tmp/fw-rvt.el`, doc
+`/tmp/scrooge-end.org` = `scrooge-fn.org` with its 83 definitions moved to a
+trailing section; measured).**  A child frame like a page frame, two windows
+on the document buffer (body window over a footnote window):
+- Exact pixel sizes work: `(let ((window-resize-pixelwise t))
+  (split-window w1 (- w2-total) 'below t))`.  WITHOUT binding
+  `window-resize-pixelwise` the split snapped to multiples of the character
+  height (17 px; errors of up to 8 px, a visible sliver of the next row).
+  Exact: body 765/765, 666/666, 793/793; notes 66/66, 158/158, 45/45.
+  Resizing an existing split by ±37 px, 40 times with a redisplay each: 0
+  inexact, 0.039 s each (including the redisplay).
+- No sliver: `pos-visible-in-window-p` of the next body row and of the next
+  note is nil when the sizes are exact.
+- A header-line or mode-line cannot be smaller than a text line (about 17
+  px): a 2 px "gap" line came out 17 px.  So the slack between the last body
+  row and the zone (under one row) goes into the bottom margin line (zone
+  floats up by it), and the separator is a fixed 20 px header line of the
+  footnote window.
+- The note window renders as the body does (same faces, hanging indent,
+  justification): 0 of the sampled justified rows differed from a fresh
+  layout in either window (few rows: most notes are one row).
+- A window started mid-note (the second visual row of a long note) draws that
+  row with the hanging indent (x = 32 px, the same as in a window started at
+  the note's beginning), so continuation by `window-start` works.
+- Hiding the trailing section from the last body page: an overlay with
+  `invisible` `rvt-hidden` and the `window` property (the mask mechanism
+  already in `rvt--mask-sync`) leaves that window blank below its last row
+  while the note windows still show the definitions.
+- Images viewed: notes at the page bottom in the right style, blank where the
+  section was hidden, continuation row indented.
+
+**Separator and blank rows (spike 2, 2026-12-21; harness, measured).**
+Decided (owner): the separator is a header line of the footnote window;
+blank rows between notes are hidden, not removed (`org-footnote-normalize`
+writes each definition as newline, text, newline, i.e. a blank line between
+definitions, so removing them would mean overriding it).
+- A rule drawn as a stretch glyph with `:height 1` does NOT make a 1 px
+  rule: the glyph's background fills the whole header row (8 px header: 8
+  red rows).  A 1 px rule is a face `:overline` on a header-line stretch
+  glyph: `(propertize " " 'display '(space :width (W) :height (H) :ascent 50)
+  'face '(:overline COLOR :background BG))` gave exactly one pixel row, W
+  px wide, at the top row of the header (Emacs 30.2 pgtk, `pgtkterm.c`: the
+  overline is a 1 px rectangle at the row's top, drawn for stretch glyphs
+  too).  The header line starts at the window's left edge in this test (rule
+  x from 1, not from the 96 px fringe), so a left spacer of the margin is
+  needed.
+- The header line's minimum height is the height of the `header-line` face's
+  font.  With `header-line` `:height 20` set on the frame: 8 px and 6 px
+  headers were exact; 4 px came out 5 px (a sliver: the body was then 1 px
+  short).  Use at least 6 px with that face, or measure
+  `window-header-line-height` and size the split from it.
+- Blank rows: the blank line's newline carries a face that makes its row 19
+  px (a text row is 14 px).  Hiding it: `face (:height 0.1)` on that newline
+  gives 2 px rows (zone 122 px for notes 1,2,3,4,6,7); `invisible t` on it
+  removes the row (zone 110 px).  Both keep exact sizing.  Needs a real
+  implementation that survives font-lock (`font-lock-face` or a keyword in
+  `org-footnote-extra`; plain `face` is stripped by refontification).
+- Zone height: read it from the pixel row of the next note
+  (`posn-at-point` y of the first position past the zone in a tall window),
+  NOT from counting `vertical-motion` rows: with invisible blank newlines
+  the count was one row too many (the next note showed at the bottom of the
+  zone).
+- Order of notes in the test file is 1,2,3,4,6,7,5 (the scrooge file), so
+  "zone = definitions between D(1) and D(5)" covered six notes.
+
+**Not tested / open.**  The cursor and point (point in a note: the holder
+window is the note window, the page must stay; needs the position -> (page,
+note window) map and the overlay cursor in note windows); `window-min`
+effects with very short zones (smallest zone in the test was 45 px); several
+note windows per page (the test used one window per zone: consecutive
+definitions share one, a gap in the numbering needs another); pool recycling
+with the extra windows; whether page windows really never show rows past
+their page (only the last page was masked); what pass 3 stamps for rows of
+the section that no placeholder view reaches (the spike prefontified the
+section with `jit-lock-fontify-now` and found stamps); interaction of the note
+windows with `rvt--heal-foreign-windows`, `rvt--on-window-change` and the
+measuring frame; the estimator and the pagination fit with a footnote cost;
+nested notes and orphan or multiply referenced notes.
+
+## Footnote-aware page fit (2026-12-21; implemented behind `rvt-footnote-zones`, default nil; batch- and harness-checked, not run live)
+
+What it does: pages end earlier so each keeps room for the notes first
+referenced on it.  The notes are not displayed yet; the room shows as blank
+space between the last row and the bottom margin (footnote windows come
+next).  No trailing `* Footnotes` section, or the option off: nothing changes.
+
+**Pieces**
+- `pagination-footnotes.el` (new, standalone on `pagination-heights`):
+  index of the buffer (section = last heading `org-footnote-section`; a
+  non-trailing section disables the feature), validated by
+  `buffer-chars-modified-tick`: definition starts (`^[fn:LABEL]` in the
+  section) and the position of each label's FIRST reference in the body
+  (`[fn:LABEL]` not at BOL; `[fn::...]` and `[fn:x:...]` ignored).
+  `pagination-footnotes-zone win beg end` = separator
+  (`pagination-footnotes-separator-px`, 8) + the heights of the notes first
+  referenced in `beg..end`, 0 with none.  A note's height = its definition's
+  units in the layout window (`pagination-heights--unit`), memoised per
+  (tick, width, signature generation); blank lines between definitions count
+  `pagination-footnotes-blank-px` (0: they will be hidden in the note window).
+- `pagination-heights--page-end`: new buffer-local hooks
+  `pagination-heights-zone-function` (rows taken so far + zone must fit the
+  budget, checked per unit and per row) and `pagination-heights-end-function`
+  (the paginated text ends there).  The first row of an empty page is always
+  taken (a row with more notes than the page holds is not split; no cut notes
+  and no carry-over yet).
+- `pagination-end-function` (pagination.el): `pagination--doc-end` is the end
+  of the body, so the last page ends where the section starts.
+- recycler: `rvt-footnote-zones` (needs lazy pagination); `rvt--page-h` of a
+  page with no recorded height is the estimate's row height
+  (`rvt--footnote-page-h`, from `pagination-heights--page-end`), NOT the whole
+  budget, otherwise the window would show one more row whose notes nothing
+  reserved and the observation would move the next start (observation and
+  estimate then agree: a fixpoint).  `rvt--tail-mask-sync` hides
+  [body-end, point-max) in the window showing the last page.
+
+**Checks** (batch: `test/test-pagination-footnotes.el`, 13 tests; the 61
+`test-pagination` and 49 `test-pagination-heights` tests still pass.  Harness
+`/tmp/pf-rvt.el` on `/tmp/scrooge-end2.org` = the test doc with its 83
+definitions in a trailing section, nothing after it, each label referenced
+once; measured):
+- note heights: estimate vs the pixel distance between consecutive
+  definitions in a tall window, 40 notes, 0 differ (blank unit 19 px counted
+  as such for the check);
+- no page has rows + zone over the budget (all pages);
+- page count 107 without zones, 106 estimated / 107 after touring with zones
+  (the estimate is slightly off somewhere: one `corrected` observation during
+  the tour, not looked into);
+- touring 14 pages: each displayed window's body height = `rvt--page-h` =
+  recorded height, window end = next table start (stats: fitted 1, corrected
+  1, metrics 4 after the first observations, same 8; earlier touring of 30
+  pages: corrected 0);
+- last page: window end = body end, tail mask present, section not shown.
+
+**Known gaps / next**
+- Footnote windows (the display), point/cursor in a note, several notes per
+  page frame, cut notes with carry-over, hiding blank rows between notes.
+- Eager (non-lazy) fit paths (`rvt--mf-fit`, `rvt--fit-page`, `rvt-refresh`)
+  ignore zones; the option needs lazy pagination.
+- A page whose first row has more notes than fit goes over budget.
+- A section that is not the last heading (e.g. text after it) disables the
+  feature silently.
+- The test doc `/tmp/scrooge-end.org` had a `Local Variables` block and a
+  `* PREFACE` heading after the section; use `scrooge-end2.org`.
+
+## Footnote windows (2026-12-21; implemented behind `rvt-footnote-zones`; harness-checked, not run live)
+
+What it does: each page frame that has notes gets a second, child frame
+holding the notes of the page at the bottom of its text area, below a rule.
+The note frame is a live view of the document buffer (so it renders exactly
+like the section, edits in it are edits of the document).  Not committed
+(owner: "no don't commit").
+
+**Design (child frame per pool slot, child of the PAGE frame)**
+- Slot vector is now `[FRAME PAGE START X Y KEY NOTE-FRAME NOTE-KEY]` (8).
+  Splitting the page frame's root window was rejected: `frame-root-window`
+  semantics are used in ~30 places of the recycler.
+- Note frame: width `rvt--width`, height = the page's zone, left 0, top
+  `rvt--margin-top + rvt--page-px - zone` (bottom of the text area);
+  `child-frame-border-width` 0; mode line none; fringes = the page margins
+  (`rvt--apply-window-margins`); header line = the rule (`rvt--rule-line`,
+  window parameter `header-line-format`, 1 px overline of a stretch glyph,
+  height `pagination-footnotes-separator-px` = 8, face `header-line` with
+  `:height 20`: Emacs 30.2 has no `header-line-active` faces); the faces of
+  a page frame are painted on it (`rvt--paint-frame-faces`).
+  `window-start` = the first note's definition.  `rvt--place-notes` runs at
+  the end of `rvt--place`; a released slot hides its note frame
+  (`rvt--hide-notes`); teardown deletes them.
+- Blank lines between definitions are hidden by overlays with
+  `invisible 'rvt-fnblank` (`rvt--fn-blank-sync`, keyed on section length and
+  sxhash).
+
+**Measured while building (harness)**
+- `set-frame-size` needs `(window-min-height 1)` bound, or a frame under 4
+  lines tall comes out 68 px.
+- The left spacer glyph of the rule line needs `:ascent 50`, or the header
+  line is 10 px instead of 8.
+- With both: header 8 px, body = sum of the notes exactly, the next note not
+  visible, `window-start` right, on 8 sampled pages.
+- `x-export-frames` of a page frame does not include its child note frame;
+  export the note frame separately.
+- Child-frame `frame-edges` (native) are not usable to check positions (they
+  were off by whole pages); the audit compares the `top`/`left` parameters.
+
+**Point and cursor**
+- `pagination-position-function` (pagination.el, buffer-local): maps a
+  position outside the pages to one on a page; `pagination-page-at` uses it.
+  `pagination-footnotes-ref-position` = the first reference of the note holding
+  the position, so a position in a note belongs to the page of its first
+  reference, and an edit in a note moves the frontier to that page.
+  `pagination-footnotes-note-at pos` = index of the definition holding POS.
+- `rvt--sync-cursor`: when point is in a note of a holder page, the box
+  cursor overlay is placed in the note window (`window` property), the
+  window point of the note window is point, other note windows are parked
+  (cursor nil, point at window start), the page window is parked.
+- Observer `rvt-notes` (mode `pagination-mode`, windows = the shown note
+  windows): learns from the note windows' rows as page windows do; if the
+  zone differs from the frame height, the page is fitted again, at most 3
+  times in a row.
+- Typing in a note (real key events, `execute-kbd-macro`, harness): 1 char
+  and 300 chars grew the zone (167 -> 181 -> 206), the note frame and the
+  page window followed (page window body 684 -> 658 -> 639 = table height),
+  page count stayed 106, the next note not visible.  Screenshot of the
+  typed note frame viewed.
+
+**Not a bug (a harness artefact), recorded so nobody chases it again**: with
+`insert` called from Lisp (not the command loop) the note's justify stamps
+stayed stale; `vertical-motion` then gave a spurious 3-character row
+("boo|ks") and the stored unit had 9 rows against the display's 8.  Real key
+events (pre/post-command hooks of the live justify) leave the stamps right:
+unit 8 rows, zone = frame height.  A first attempt at a fix (forget the units
+of the section on idle after an edit of it) was removed; it was not needed.
+The same stale-stamps state could still arise from a non-typing change (undo,
+yank) in a note; not tested.
+
+**Audit** (harness `/tmp/pf5-rvt.el`, `/tmp/scrooge-end2.org`, compiled code;
+measured): touring pages 1, 5, 16, 17, 18, 30, 60, 90, 20, 105, 106, 3: a
+page's note frame is visible iff the page has notes, with the right height,
+`window-start`, `top`, `left` 0, width = `rvt--width`; 0 problems.  Same
+after text scale +1, -1, 0 and after goto 30, 16, 70.  `rvt-mode` off: only
+the main frame is left.  Option off (`rvt-footnote-zones` nil), mode on
+again: no note frames, 107 pages.  Note frames are created on demand: 4 live
+after the tour.
+
+**Known problem: text-scale change is ~10x slower with zones on**
+(measured, compiled code, `/tmp/pf6-pf11-rvt.el`): `rvt--rescale` 11 s with
+zones against 1.2 s without (geometry 7 s against 0.8 s, show 4 s against
+0.3 s).  Time is CPU in pass 3 (`text-align--stamp`, `window-text-pixel-size`
+7381 calls against 2116), all on BODY text in the main-frame windows, with
+about 3.7x as many lines stamped.  Ruled out: the number of layout-generation
+bumps (identical, 5 + 8 in both runs), note frames visible during the geometry
+step (they are now hidden at the start of `rvt--rescale`; no change), the
+signature generation in the `rvt--footnote-page-h` key (tried; no change,
+reverted).  Not found: why the estimate/fit stamps so much more with zones;
+suspects (unmeasured): `rvt--footnote-page-h` per placed page, stamps made
+for windows of different widths (measuring window, placeholder, page windows)
+undoing each other.  Page counts after a scale round trip drift (106 -> 109)
+with zones and also without (107 -> 130 -> 132 in one run): not related to
+notes.
+
+**Known gaps (not done)**
+- Several note windows per page or cut notes with carry-over; a page whose
+  first row has more notes than fit goes over budget.
+- Mouse clicks in note frames; orphan, multiply referenced and nested notes;
+  notes not consecutive in the section (then none shown, a trace line says so);
+  undo/yank inside a note (stale stamps, see above).
+- Eager fit paths ignore zones; point on the section heading or a blank row
+  maps to the last page (masked).
+- Doom live use, tab-bar and the mode-line page indicator with note frames.
+
+**`org-footnote-section` "*paragraph*" (2026-12-21, owner's live finding)**: with
+`org-footnote-extra`'s "*paragraph*" strategy in the buffer (set by
+`org-sty-config.el`), the section search looked for a heading named
+`*paragraph*` and the feature stayed off silently.  `rvt-mode` now sets
+`org-footnote-section` buffer-locally to "Footnotes" at start when
+`rvt-footnote-zones` is on and the value is "*paragraph*" (so
+`org-footnote-extra` does not put new definitions after their paragraph), and
+restores the previous value (local or not) when the mode stops.  Harness
+(measured): section "Footnotes" while running, body-end found, 2 note frames
+on page 16, "*paragraph*" local again after the mode is off.  Not run live.
+
+**Separator look (2026-12-21, owner's request)**: the rule is short and the
+separator has space above it.  `pagination-footnotes-separator-px` is now 12:
+a tab line of `rvt-footnote-rule-above` (6) px of blank (`rvt--rule-space`), then
+a header line (`rvt--rule-line`, 6 px) whose first pixel row is the rule, the
+overline of a stretch glyph `rvt-footnote-rule-width` (0.3) of the text width
+long, `rvt-footnote-rule-indent` (0) px from the left.  Two rows because a
+stretch glyph paints its whole row (a 1 px glyph made a black bar the height
+of the row) and an overline sits at the row's top.  Measured in the harness
+(page 15 and 16 note frames, exported PNG): tab 6 + header 6, body = the notes'
+sum exactly, the rule one pixel at y=6, x 96..281 (186 px = 0.3 of 620).  Not
+run live; the `tab-line` face is set to `:height 20` like the header-line faces.
