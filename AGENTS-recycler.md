@@ -2766,9 +2766,10 @@ with zones and also without (107 -> 130 -> 132 in one run): not related to
 notes.
 
 **Known gaps (not done)**
-- Several note windows per page or cut notes with carry-over; a page whose
-  first row has more notes than fit goes over budget.
-- Mouse clicks in note frames; orphan, multiply referenced and nested notes;
+- Several note windows per page; a page whose first row has more notes than
+  fit goes over budget.  (Cut notes with carry-over: see "Notes that continue
+  on the next page" below; mouse clicks in note frames: done, same section.)
+- Orphan, multiply referenced and nested notes;
   notes not consecutive in the section (then none shown, a trace line says so);
   undo/yank inside a note (stale stamps, see above).
 - Eager fit paths ignore zones; point on the section heading or a blank row
@@ -2797,3 +2798,369 @@ of the row) and an overline sits at the row's top.  Measured in the harness
 (page 15 and 16 note frames, exported PNG): tab 6 + header 6, body = the notes'
 sum exactly, the rule one pixel at y=6, x 96..281 (186 px = 0.3 of 620).  Not
 run live; the `tab-line` face is set to `:height 20` like the header-line faces.
+
+## Notes that continue on the next page (2026-12-21/22; harness-checked; OFF by default because of a crash, not run live)
+
+Switches (2026-12-22 policy; `pagination-footnotes.el`, `pagination-heights.el`):
+- `pagination-footnotes-split` (nil = a note is never cut: the old behaviour
+  and the default).  `pagination-footnotes-min-rows` is an obsolete alias, so
+  `(setq pagination-footnotes-min-rows 2)` still turns it on.
+- `pagination-footnotes-min-body-rows` (3; only with split): rows of text a page
+  keeps whatever its notes need.  Brad's case: *Sanctorum Communio*, pages
+  almost all notes; a maximum zone of more than half a page is intended.
+- `pagination-heights-min-body-rows` (0; number or function, buffer-local):
+  generic form of the same limit; the footnote module sets it to a function.
+
+**Policy (implemented 2026-12-22, replaces the old "first `min-rows` rows
+mandatory")**: notes stay WHOLE in the mandatory zone.  `--page-end` takes the
+first `min-body-rows` rows without asking for the zone, then caps the zone at
+the budget minus those rows' height (the last page is uncapped).  Only when
+the notes of a page need more than that are they cut (at a row) and the rest
+becomes the carry.  Measured reason (scrooge-end2, old policy, pf42): the zone
+was first 2 rows of the last note, so pages packed body first and 31 of the 35
+pages whose last own note had more than 2 rows were cut (30 or 31 of 106
+pages); there was no maximum zone, median zone 53 px, max 392 of 859.  With
+the new policy and the same document: 0 cuts (all notes fit whole).
+- The carry now stands for notes J.. through the last note first referenced
+  before the page's own notes (or before the page end): several own notes can
+  be pushed out together (`pagination-footnotes--carry-notes`); before, one
+  cursor was carried and such pages came out `(not-consecutive ...)`.
+- The sections must still be in order of first reference (as
+  `org-footnote-normalize` writes them); a test document that breaks that
+  produced missing rows and duplicates in the coverage check, which is why the
+  coverage harness needs a document with ordered notes.
+
+**Design (implemented in `pagination-footnotes.el`)**
+- A page's zone shows, in section order: the CARRY (the rest of a note cut on
+  the previous page), then the notes first referenced on the page.  Only the
+  last of them can be cut, at a row boundary; the rest is the carry of the
+  next page.  A place is a cursor `(J . R)`: row R of note J.
+- Fit.  `pagination-footnotes-zone` returns the MANDATORY zone: separator +
+  carry + all own notes, whole (superseded: it used to be the first `min-rows`
+  rows of the last own note; see Policy above).  New
+  hook `pagination-heights-after-page-function (win start next height bound)`
+  runs at the end of `pagination-heights--page-end`; `pagination-footnotes--
+  after-page` uses it to record what the page passes on: room = bound - height,
+  rows taken in order until the next one does not fit (the first is always
+  taken).  Carry tables: `pagination-footnotes--carry` = (KEY INS OUTS), hash
+  tables page start -> cursor in / out, dropped when (tick, layout-gen, layout
+  width) changes.  A missing entry is derived page by page from the page
+  table's heights (`--derive-in`); `unknown` when a height is missing.
+- Rows of a note come from `pagination-footnotes--note-rows` (starts and
+  heights of its rows from the heights units; blank lines hidden).
+- `pagination-footnotes-spec` gives (WSTART ZONE) of a page from the recorded
+  carry out (else from the room the page's rows leave).
+  `pagination-footnotes-ref-position` maps a position in a note to the start
+  of the page that SHOWS its row (the cut row is on the next page), so
+  `pagination-page-at` and `rvt--sync-cursor` put the cursor in the right note
+  window.  `rvt--pool-window-p` is true for note windows, so a click there
+  selects the placeholder and moves point (`rvt-click`).
+
+**Checked in the harness (measured, scrooge-end2.org, 83 notes, 343 note rows,
+106 pages, `min-rows` 2, old policy)**: 31 pages have a carry in and 31 a cut; every row
+of every shown note appears on exactly one page (342 of 343; the missing one
+is note 6 row 0, on a page whose notes `(6 4)` are not consecutive in the
+section, the old rule: none shown there) and no duplicates; on each page the
+note window starts at the carry row's start and the cut row is not visible
+(0 bad on 9 tours); frame geometry audit 0 problems after goto, text-scale
++1/-1/0 and option off; the cursor overlay follows a position in row 1 to page
+15's note window and a position in row 2/3 to page 16's; synthetic
+`down-mouse-1` events in a note window and in a page window select the
+placeholder, set point to the clicked position, set and clear `rvt--swallow-up`.
+ERT: 61 + 49 + 22 pass (new: long note continues, cut leaves a carry, first
+rows stay with the reference, last page takes every row, ref-position of a cut
+note, no cut by default).
+
+**Crash with cut notes (measured; cause only partly found)**: with
+`min-rows` 2, typing ONE character in a note that is cut across two pages
+(`execute-kbd-macro "x"` in the harness, point in row 1 of note 12, which
+continues on the next page) makes the harness Emacs segfault in most runs
+(exact counts not kept; passes were the minority, a few runs never finished).
+Without cuts (`min-rows` nil or 1000) 10 of 10 runs passed, and so did the
+committed code (`2b98308`) in all of about 11 runs of the same edit.  Static use
+with cuts (tours, goto, scale, mouse) never crashed.
+- C stack (gdb, stripped binary): `cairo_get_target` called from `pgtk_copy_bits`
+  (call sites 0x2a462f/0x2a4662 of `/usr/bin/emacs-pgtk`, the first one in
+  `pgtk_copy_bits`: `FRAME_CR_SURFACE (f)` = `cairo_get_target (FRAME_CR_CONTEXT
+  (f))`, `pgtkterm.c:3055`) from the redisplay scroll-copy path
+  (`scroll_run_hook`).  `FRAME_CR_CONTEXT` is NULL when the frame was resized
+  (`pgtk_cr_update_surface_desired_size` destroys it) and not redrawn yet.
+  *Read, not proved*: the redisplay that follows the edit scrolls a note window
+  of a frame whose context is NULL.
+- Last Lisp calls before a crash (ring of function entries written to a file
+  on every call): `rvt--sync-cursor`, `rvt--place-notes`/`rvt--hide-notes`,
+  then `face-extra--window-scroll` twice (a window's start changed in
+  redisplay).
+- Also seen after the edit (log of `rvt--place-notes` for page 16): the note
+  window's start is set to 198772 (carry row start after the edit), and
+  redisplay puts it back to 198642 (start of the previous row, `SCROLL` event)
+  on every cycle, so `rvt--place-notes` sets it again each time: a start in the
+  middle of a logical line that redisplay does not keep.  Not understood
+  (candidates, unmeasured: the row boundaries of the heights window and of the
+  note window differ after the edit because the justify stamps of the edited
+  note are made later; Emacs moves a window start whose line changed above it).
+- Tried and no effect: hiding the note frame while it is resized
+  (`make-frame-invisible` before `set-frame-size`): same crash rate.
+- Not tried: setting the note window's start at the note's first row and
+  hiding the earlier rows with `window-vscroll` (limited to the first row
+  in practice, so it cannot hide several rows); showing a cut note's later
+  rows in a window of its own that starts at a logical line (not a row);
+  `redraw-frame` after every start change of a note frame.
+- Repeated crashes at `/usr/bin/emacs-pgtk` exist before this work (coredumpctl:
+  SIGABRT/SIGSEGV on Dec 19, 20 and 21 13:38).
+
+**Known gaps**: the crash above (why the option is off); a carry larger than
+the page budget (rows are taken until the budget ends; a very long note
+simply goes on for several pages, each taking at least one row); widow/orphan
+control beyond `min-rows` (no rule for the rows left on the next page); the
+carry tables are dropped on every edit and re-derived from the table's
+heights (`unknown` for pages whose height is estimated: the page then shows no
+carry until it is fitted); a page that follows a page with non-consecutive
+notes still gets the carry that page would have passed on.
+
+### 2026-12-22: new policy, checks, and the crash reports
+
+**ERT** (batch): 61 + 49 + 25 pass (new: a note stays whole in the zone,
+a page keeps its minimum of body rows, min-body-rows ignored without split,
+several notes pushed out together with every row shown once in order).
+
+**Harness (measured; not run live)**, `/tmp/pf14b-rvt.el` coverage and carry
+audit with `pagination-footnotes-split` on, default min-body 3:
+- scrooge-end2.org: 106 pages, 343 of 343 rows, 0 duplicates, 0 cuts, audits 0
+  problems.  (The old policy cut 31 pages.)
+- `/tmp/bigfn.org` (generated, 60 paragraphs, 77 notes of 5 to 2000 words, so
+  many notes longer than a page): 71 pages, 3254 of 3254 rows, 0 duplicates, 38
+  pages with a carry in and 38 with a cut; every cut row is outside its note
+  window and the window start equals the carry row on every tour page (0 bad);
+  pages are mostly notes (note window body 768 px of an 859 px budget) with 3
+  body rows.  Frame audit 0 problems for goto and for text-scale +1/-1/0
+  (scrooge, split on and off), option-off audit: 1 "page has notes but frame
+  hidden" — expected from the audit itself, which asks the spec function
+  directly (inferred; not checked against the earlier commit).
+- Split OFF with `/tmp/bigfn.org` (notes taller than a page): zone frames up to
+  2263 px on a page of ~860 px (`geometry off` in the audit, negative top), and
+  the tour was too slow to finish in 300 s (cause not looked at).  This is the
+  old no-split behaviour with a document it was not meant for; with split off a
+  note taller than a page has no sensible display.  Not fixed.
+- Typing in a note (`/tmp/pf41-rvt.el`, default options): 3 of 3 runs finish;
+  the note frame grows on idle (e.g. 79 px after the keystroke + 1.5 s), no
+  crash.
+
+**Brad's live crash (2026-12-22)**: a segfault during a SCROLL, not typing.
+Typing in a note works for him without a crash.  Not known whether cutting was
+enabled in that session (he was told to set `pagination-footnotes-min-rows`);
+scrolling reuses slots and resizes note frames, so cutting may not be needed
+(inferred).  His decision: not resizing the note frame is an acceptable
+workaround for now.  Consequences in the code:
+- `rvt-grow-notes-while-typing` (nil by default): the immediate resize of the
+  note frame at the edit (`rvt--place-notes-at-point`, harness: frame already
+  79 of 79 px right after the keystroke) is opt-in; by default the frame
+  follows when Emacs is idle, as before.
+- Resizing frames happens in every scroll (a pool slot gets a note frame of
+  another size).  The crash is in resize followed by a scroll-copy
+  (`pgtk_copy_bits` with a NULL cairo context after `pgtk_cr_update_surface_
+  desired_size`).  Not understood further.
+
+**Brad's idea for next turn (his words, not designed)**: since the crash seems
+tied to RESIZING a frame and not to creating one, use the recycler (pool)
+frames: build a new page/note frame with the larger or smaller note area and
+swap it in, on idle.  Things to settle then: a pool of note frames per size
+instead of resizing; when to swap (idle only, never in a command or in
+redisplay); what to do with point/cursor and window start while swapping;
+whether the page frame needs the same.
+
+### 2026-12-22 (later): cut-off last row, off-coloured rule box, a livelock (fixed; harness-checked, not run live)
+
+Brad's report: the last row of some notes is cut off, and the rule above the
+notes sits in a lighter box (theme `foxglove-vellum-dark`).  Pixel check of
+his screenshot (measured): the rule glyph (156..402 px) has a 3 px border of
+(47,41,35) round a (37,33,26) interior, the page being (37,33,26); the frame
+holds 6 rows of 16.8 px but shows 5.
+- **Cause (read from the screenshot, reproduced in the harness with a box on
+  the `header-line` face): the header line.**  The separator is the header
+  line (the 6 px above the rule is the tab line).  Its height is that of its
+  base face's font at least, and a box of that face adds to it; the rule glyph
+  had no `:box nil`, so it inherited the theme's box, and the row came out
+  about 13 px taller than the separator, taking the room of the last row.
+  The frame-local `:height 20`/`:box nil` that `rvt--make-note-frame` set on
+  `header-line` is lost when a theme is loaded (a frame's faces are
+  recalculated); the harness test with the theme loaded BEFORE the frames
+  showed no box, which is why it never reproduced.  Measured in a bare frame:
+  a glyph's own `:box nil`/`:height` does NOT shrink the row (31 px either
+  way), only the base face does.
+- **Fix**: `rvt--style-note-frame` (paint + `:height 20 :box nil` on header-line
+  and tab-line faces, on the frame) and `rvt--ensure-note-faces` called from
+  every `rvt--place-notes`: repaints and re-sizes if the attributes were
+  reset.  The rule glyph also gets `:box nil :underline nil :foreground`.
+  Harness: box and height 160 put on the frame's header-line, next placement
+  gives hdr 6 px again, image clean.  Not run live; a theme change while the
+  mode is on is covered by the same check (not tested with a real
+  `load-theme`).
+- **Second cause of a cut last row (measured): the zone can be 1-2 px short.**
+  The model's rows are whole pixels, the display's are not (13.25 px rows
+  come out 13 and 14), so 5 to 12 rows can differ by 2 px, and the last row
+  is then partly hidden.  The observer only compared the zone with the frame
+  height, so it never saw it.  Same page, same document, different order of
+  visits: zone 93 in one run, 91 in another.  Now `rvt--note-measure-extra`
+  measures the zone's text with `window-text-pixel-size` (up to the `STOP` of
+  the spec) and records the missing pixels in `rvt--note-extra` (page start ->
+  px); the frame is `zone + extra` tall, the top stays where the fit put the
+  zone, so it grows downwards into the margin and covers no body text.
+  Harness (scrooge-end2, 9 gotos, 14 note windows): no cut row.  The fit does
+  not know about the extra (a page whose body fills its budget keeps it).
+- **`pagination-footnotes-spec` returns (WSTART ZONE STOP)** (a third element):
+  where the text of the zone ends (start of the first row not shown, else the
+  definition after the last note, else the buffer end).
+- **Livelock found on the way (measured; existed at `2b98308`): a frame cannot
+  be smaller than a line of its font plus the separator.**  `scrooge-end2.org`
+  page 12 has a one-row note: zone 26 px, frame 34 px (its window needs at
+  least one line of the frame's default font, 17 px here, plus the 6 px
+  header line and the tab line; `window--min-size-1`, pixelwise).  The
+  observer saw "zone != frame", re-fitted the page (at most 3 times) and
+  asked again; `rvt--notes-retries` was ONE counter that every page that
+  agreed reset, so pages 12 and 13 reset each other and it never stopped:
+  `rvt--observe-notes` and `rvt--schedule` about 10 times a second,
+  `pagination-footnotes--layout` 1000 times a second, Automatic GC 2/3 of the
+  samples, and the harness never got past `rvt-goto-page 12`.  Fix: the
+  counter is per page and restarts when the zone changes; `rvt--note-min-h`
+  remembers the height the frame refused to go below and a frame at that
+  height counts as agreeing.  With the user's larger font the least height is
+  larger, so this probably happened on every one-row-note page of his (not
+  confirmed; he reported no freeze).
+- **A frame taller than its zone shows the next note's first row** (image
+  checked): `rvt--hide-after-notes` puts an overlay with `invisible
+  rvt-fnstop` and a `window` property from STOP to the end of the buffer,
+  only for frames taller than the zone (`rvt-hide-after-notes`, default t).
+  Not `display`: a `display` overlay ignores the `window` property and hid
+  the text in every window (first try).  Hiding it for every frame changed
+  the learned heights (a 2 px shortfall in one page) so it is limited to the
+  oversize case.
+- ERT: 61 + 49 + 26.  Not done: the harness audit `pf--audit` still compares
+  the frame height with the zone (so "geometry off" by the extra px, 1 per
+  case); a real theme change in a running session; the stale `extra` of a
+  page whose text became shorter is replaced at the next observation.
+
+## 2026-12-22 (evening): notes taller than the page, a blank note frame, navigating into notes, PgUp/PgDn
+
+Labels: *measured* = harness run (`emacs -Q`, scrooge-end2 / bigfn), *read* =
+from code, *inferred* = unverified.  None of this was run live.
+
+### KNOWN BUG: notes taller than the page
+
+*Measured* (`/tmp/bigfn.org`, `pagination-footnotes-split` nil): a page whose
+notes are not cut (a note taller than the page) gets a zone up to 2263 px on
+an 859 px page.  The zone frame then has a negative top, the geometry
+audit fails, the view is wrong there and a tour through such pages is slow
+(each page is fitted again and again).  With notes allowed to take most of a
+page (`pagination-footnotes-split` t, the carry across pages) it needs a
+note longer than a page, which is very rare in real text; so it is
+documented, not fixed.
+
+Containment, *measured* (26 overflow pages of bigfn, split nil): in
+`rvt--place-notes` a zone taller than `rvt--page-px` is clamped to the page
+(frame height = page, top = the page's top margin), so a zone that keeps
+changing does not resize the frame again (the key holds the clamped zone);
+`rvt--note-measure-extra` and the observer's re-fit ignore such pages.
+Every such page showed a frame of 859 px at top 96.  What is still wrong
+(*inferred*): the text of the notes past the page's height is not
+reachable in the frame (it is cut), and the model still plans the page with
+the full zone.  A proper
+fix is part of the frame-swap/zone design (not started).
+
+### A note frame that stays blank until text in it is selected (not diagnosed)
+
+User report: occasionally a note frame shows no content until text in it is
+selected; the page text looks as if it ended early with a blank space below.
+*Inferred, not verified*: the frame was resized in place (`set-frame-size`)
+or its start changed, and pgtk did not redraw it (the surface is recreated
+on a resize; selecting text forces a redisplay).  Possibly newly visible
+since the observer started resizing the frame (`rvt--note-measure-extra`).
+Mitigation, not verified (could not reproduce in the harness):
+`rvt--note-redraw-later` calls `redraw-frame` on the frame 0.1 s idle after
+a resize, a start change or when it is made visible (one pending timer per
+frame, kept in the frame parameter `rvt-redraw`; `rvt-redraw-frames`
+nil switches it off).  If it still happens: note whether the frame was just
+resized, and try `(redraw-frame FRAME)` and `(force-window-update WINDOW)`
+by hand to see which one repairs it.
+
+### Moving point into another page's notes
+
+Point moving off the end of a notes frame with `j`/`k`/arrows lands in the
+note of the next/previous page.  The viewer showed that page top-aligned, so
+its notes (at the bottom of the page) were below the screen, and
+`rvt--cursor-geometry` returned nil for a position in a note (the note text
+is not in the page window), so `rvt--reveal` never corrected it.  Now:
+- `rvt--cursor-geometry` handles a position in a note through
+  `rvt--note-cursor-geometry`: the note window's `pos-visible-in-window-p`
+  plus the note frame's `top` parameter (the frame is a child of the page
+  frame, whose position is the page's top).  *Measured*: Y = page frame
+  native top (-172) + frame top 929 + 12 = 769, equal to what the function
+  returned.
+- `rvt--reveal`, when the page has no window yet and point is in a note,
+  uses `rvt--show-page` with NOTE: the page is bottom-aligned (same formula
+  as the maximum scroll of `rvt--set-scroll-px`), otherwise top-aligned as
+  before.  When the page is already shown the usual least scroll applies, now
+  also to notes (moving up from a lower page puts the notes at the top
+  margin).
+*Measured* (scrooge-end2): a jump into a note of page 42 from page 2 and
+back to page 12: the cursor row is inside the viewer both ways (Y 684 and
+716 of 848).
+
+### PgUp/PgDn with point in a note
+
+`rvt--scroll-view` (all the screen/half-screen/line scrolls) took point as
+the start: in a note it is at the end of the buffer, so cursor geometry and
+the new point came from the notes and the point could land among other
+notes (large jumps).  Now `rvt--body-point` replaces a point in a note by the
+last body position of the page that shows the note, and point is moved
+there before the scroll.  *Measured*: from note 17 (page 22), PgDn scrolled
+798 px (one screen less context) and point ended on page 23's body; PgUp
+ended on page 22's body.  Side effect: point leaves the note on the first
+scroll key.  The zero-moved branch (end of the document) still goes to
+`rvt--doc-end`, which is the end of the notes when the document has a footnote
+section.
+
+### Observed, not diagnosed: the document jumps to the bottom of the body text
+
+User report: a couple of times the document unexpectedly jumped to the
+bottom of the body text.  He thinks it may be the earlier behaviour
+recurring in a specific case; asked to document it and NOT to fix it.
+*Read, not verified, no evidence it is the cause*: `rvt--scroll-view`'s
+end-of-document branch (`goto-char (rvt--doc-end)` when a scroll moved the
+view by 0), and the cursor-unseen anchoring in `rvt--reveal`
+(`rvt--cursor-unseen` / `rvt--anchor-here`, which use `(point)`).  Next
+time: `M-x rvt-report` at once (the trace shows the last events: scroll-view,
+sync-cursor, cross lines) and note which command was last and whether point
+was in a note.
+
+### Page frame blank until text is selected (same symptom, reported 2026-12-22 with an `rvt-report`)
+
+A page just scrolled to is sometimes blank until text in it is selected
+(long-standing).  The report taken in that state shows nothing wrong in the
+model (*read* from the report: page windows have the right start and end, the
+table agrees, the pages are visible frames, the viewer scrolled in 48 px
+steps from 48 to 960 and page 1 came into view, page 2 had no measured
+rows yet).  So the text is in the window and what is missing is the
+painting: *inferred*, not verified, a page frame is kept visible but
+placed outside the viewer (prefetch, clipped by its parent), so pgtk never
+paints it, and Emacs, which believes it is up to date, does not redisplay it
+when it is moved in; selecting text forces a redisplay of that window.
+Mitigation, not verified (not reproduced in the harness): `rvt--place`
+calls `rvt--redraw-frame-later` (idle 0.1 s, `redraw-frame`, one timer per
+frame) when a page frame moves from outside the viewer to inside it and when
+it is made visible; the same function the note frames use.  If it still
+happens: before selecting anything run `(redraw-frame FRAME)` and
+`(force-window-update WINDOW)` of the blank page by hand and see which
+repairs it; if neither does, the cause is not painting.
+
+Clarification from Brad: selecting does NOT repaint the whole frame; only
+the selected text becomes visible.  That fits the painting hypothesis
+better than a model fault: a region redisplay redraws only the rows it
+changes, so the rows Emacs believes are already drawn stay unpainted, and the
+window's content (checked in the report) is right.  `redraw-frame`
+garbages the frame and redraws every row, so it should bring all of it back.
+An alternative not excluded: text drawn in the background colour (a frame
+whose default face colours are wrong, the highlight having its own);
+`rvt-report` already prints the frame's default bg/fg.  New command
+`M-x rvt-redraw` redraws every page and note frame at once, to try when it
+happens: it repairs painting, and does nothing for a colour fault.

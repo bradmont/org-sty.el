@@ -3170,15 +3170,21 @@ revert at once), and not twice in a second with the same result."
                     (eq win (selected-window)))
           (set-window-point win start))))
     (unless (and (eql (aref slot 3) x) (eql (aref slot 4) y))
-      (aset slot 3 x)
-      (aset slot 4 y)
-      ;; `(+ N)' is the documented spelling for a possibly negative
-      ;; absolute position (a bare negative means "from the far edge").
-      (modify-frame-parameters f `((left . (+ ,x)) (top . (+ ,y)))))
+      (let ((old-y (aref slot 4)))
+        (aset slot 3 x)
+        (aset slot 4 y)
+        ;; `(+ N)' is the documented spelling for a possibly negative
+        ;; absolute position (a bare negative means "from the far edge").
+        (modify-frame-parameters f `((left . (+ ,x)) (top . (+ ,y))))
+        ;; A frame that moves into the viewer from outside it may not be
+        ;; painted (see `rvt-redraw-frames').
+        (when (and (rvt--y-in-view-p y f) (not (rvt--y-in-view-p old-y f)))
+          (rvt--redraw-frame-later f))))
     ;; Non-nil when the frame was just made visible (it may then have
     ;; been stacked above the strips).
     (prog1 (unless (frame-visible-p f)
              (make-frame-visible f)
+             (rvt--redraw-frame-later f)
              t)
       (condition-case err
           (rvt--place-notes slot page)
@@ -3201,12 +3207,26 @@ revert at once), and not twice in a second with the same result."
 (defvar rvt--fn-blank-ovs nil "Overlays hiding the blank lines of the footnote section.")
 (defvar rvt--fn-blank-key nil "Key of the last `rvt--fn-blank-sync'.")
 
+(defvar rvt--note-extra (make-hash-table :test #'eql)
+  "Page start -> pixels the footnote frame is made taller than its zone.
+The zone comes from the height model, whose rows are whole pixels while the
+display's are not (13.25 px rows come out 13 and 14); the notes of a page
+can then need a few pixels more than the zone, and the last row would be
+cut.  `rvt--observe-notes' measures the text and records the difference;
+the frame grows downwards (its top stays where the fit put the zone).")
+
+(defvar rvt--note-min-h nil
+  "Least height in pixels a footnote frame was found to take, or nil.
+A zone below it (one short note) cannot be given to the frame.")
+
 (defun rvt--fn-blank-clear ()
   "Delete the overlays hiding blank lines in the footnote section."
   (mapc #'delete-overlay rvt--fn-blank-ovs)
   (setq rvt--fn-blank-ovs nil rvt--fn-blank-key nil)
   (when (buffer-live-p rvt--doc)
     (with-current-buffer rvt--doc
+      (remove-overlays nil nil 'rvt-stop t)
+      (remove-from-invisibility-spec 'rvt-fnstop)
       (remove-from-invisibility-spec 'rvt-fnblank))))
 
 (defun rvt--fn-blank-sync ()
@@ -3283,13 +3303,32 @@ revert at once), and not twice in a second with the same result."
     (rvt--apply-window-margins win)
     (set-window-parameter win 'tab-line-format 'none)
     (set-window-parameter win 'mode-line-format 'none)
-    (rvt--paint-frame-faces f)
-    ;; The separator is the header line; its height is that of the
-    ;; `header-line' face's font at least, so keep that small.
-    (dolist (face '(header-line header-line-active header-line-inactive
-                    tab-line))
-      (when (facep face) (set-face-attribute face f :height 20)))
+    (rvt--style-note-frame f)
     f))
+
+(defun rvt--style-note-frame (f)
+  "Give the note frame F the faces its separator needs, on F only.
+The separator is the header line (and the tab line above it); the height of
+such a line is that of its base face's font at least, and a box of that face
+adds to it, so both are set here: small, no box.  Frame-local attributes
+are lost when a theme is loaded or enabled (the frame's faces are
+recalculated), hence `rvt--ensure-note-faces'."
+  (rvt--paint-frame-faces f)
+  (setq rvt--note-min-h nil)
+  (dolist (face '(header-line header-line-active header-line-inactive
+                  tab-line))
+    (when (facep face) (set-face-attribute face f :height 20 :box nil))))
+
+(defun rvt--ensure-note-faces (slot)
+  "Repaint the note frame of SLOT if its faces were reset (a theme change).
+Return non-nil if it did; the frame then has to be sized again."
+  (let ((nf (aref slot 6)))
+    (when (and (frame-live-p nf)
+               (not (and (eql (face-attribute 'header-line :height nf) 20)
+                         (null (face-attribute 'header-line :box nf)))))
+      (rvt--style-note-frame nf)
+      (aset slot 7 nil)
+      t)))
 
 (defcustom rvt-footnote-rule-width 0.3
   "Length of the rule above a page's footnotes, as a fraction of the text width."
@@ -3336,29 +3375,36 @@ row), `rvt-footnote-rule-width' of the text width long and
      ;; taller than SEP (measured: 10 px for 8).
      (rvt--gap :width (list (+ l ind)) :height (list h) :ascent 50)
      (propertize " " 'display `(space :width (,rw) :height (,h) :ascent 50)
+                 ;; `:box nil' etc. are explicit: the face is merged over the
+                 ;; header line's own face, and a theme that gives that a box
+                 ;; (it did: a 3 px box in a lighter colour round the rule)
+                 ;; also makes the header line taller than SEP, which takes
+                 ;; the room of the last row of the notes.
                  'face `(:overline ,(or rvt-footnote-rule-color rvt--fg)
-                         :background ,rvt--bg))
+                         :background ,rvt--bg :foreground ,rvt--fg
+                         :box nil :underline nil :strike-through nil))
      (rvt--gap :align-to (list rvt--width)))))
 
 (defun rvt--note-spec (page)
   "Return (WSTART ZONE) for the footnotes of PAGE, or nil.
-WSTART is where the footnote window starts (the first note's definition),
-ZONE the pixel height of the footnote frame, separator included."
+WSTART is where the footnote window starts (the first row shown),
+ZONE the pixel height of the footnote frame, separator included.  The notes
+shown are the carry from the previous page, then the page's own; the last
+may be cut (`pagination-footnotes-spec')."
   (with-current-buffer rvt--doc
     (let ((win (rvt--heights-window)))
       (when (and win rvt--table (< page (pagination-count rvt--table)))
         (save-restriction
           (widen)
-          (let* ((start (pagination-start rvt--table page))
-                 (end (pagination-end rvt--table page))
-                 (notes (pagination-footnotes-notes start end)))
-            (when notes
-              (if (not (pagination-footnotes-contiguous-p notes))
-                  (progn (rvt--note "page %d: notes %S are not consecutive; none shown"
-                                    (1+ page) notes)
-                         nil)
-                (list (pagination-footnotes-note-start (car notes))
-                      (pagination-footnotes-zone win start end))))))))))
+          (let ((spec (pagination-footnotes-spec
+                       win (pagination-start rvt--table page)
+                       (pagination-end rvt--table page)
+                       rvt--page-px (rvt--page-h page))))
+            (if (eq (car spec) 'not-consecutive)
+                (progn (rvt--note "page %d: notes %S are not consecutive; none shown"
+                                  (1+ page) (cadr spec))
+                       nil)
+              spec)))))))
 
 (defun rvt--hide-notes (slot)
   "Hide the footnote frame of SLOT."
@@ -3372,39 +3418,143 @@ ZONE the pixel height of the footnote frame, separator included."
     (if (null spec)
         (rvt--hide-notes slot)
       (rvt--fn-blank-sync)
-      (pcase-let ((`(,wstart ,zone) spec))
+      (pcase-let ((`(,wstart ,zone ,stop) spec))
         (let* ((nf (let ((f (aref slot 6)))
                      (if (frame-live-p f) f
                        (aset slot 7 nil)
                        (aset slot 6 (rvt--make-note-frame (aref slot 0))))))
-               (win (frame-root-window nf))
+               (win (progn (rvt--ensure-note-faces slot)
+                           (frame-root-window nf)))
                (sep pagination-footnotes-separator-px)
+               ;; Notes taller than the page (a known bug, see
+               ;; AGENTS-recycler.md): the frame is never taller than the
+               ;; page, so a zone that keeps changing does not resize it.
+               (over (> zone rvt--page-px))
+               (zone (if over rvt--page-px zone))
                (y (+ rvt--margin-top (- rvt--page-px zone)))
+               (extra (if over 0
+                        (gethash (pagination-start rvt--table page)
+                                 rvt--note-extra 0)))
                (rvt--bg (face-background 'default nf))
                (rvt--fg (face-foreground 'default nf))
-               (key (list zone y rvt--width rvt--margins sep rvt--bg rvt--fg
+               (key (list zone extra y rvt--width rvt--margins sep rvt--bg rvt--fg
                           rvt-footnote-rule-width rvt-footnote-rule-indent
                           rvt-footnote-rule-above rvt-footnote-rule-color)))
           (rvt--apply-window-margins win)
           (unless (equal (aref slot 7) key)
             (aset slot 7 key)
+            (when over
+              (rvt--note "notes of page %d: zone %d is taller than the page (%d); frame kept at the page"
+                         (1+ page) (cadr spec) rvt--page-px))
             ;; A frame is not made smaller than `window-min-height' lines.
             (let ((frame-resize-pixelwise t) (window-min-height 1))
-              (set-frame-size nf rvt--width zone t))
+              (set-frame-size nf rvt--width (+ zone extra) t))
+            (rvt--note-redraw-later nf)
+            ;; The frame may refuse to be that small: its window needs a
+            ;; line of the frame's font besides the separator.  Remember
+            ;; the least it takes (`rvt--note-min-h').
+            (when (and (= extra 0) (> (frame-pixel-height nf) zone))
+              (setq rvt--note-min-h (max (or rvt--note-min-h 0)
+                                         (frame-pixel-height nf))))
             (modify-frame-parameters nf `((left . (+ 0)) (top . (+ ,y))))
             (set-window-parameter win 'header-line-format (rvt--rule-line win sep))
             (set-window-parameter win 'tab-line-format (or (rvt--rule-space sep) 'none))
             (face-extra-observe-request 'rvt-notes rvt--doc))
           (unless (eq (window-buffer win) rvt--doc)
             (set-window-buffer win rvt--doc))
+          ;; Only a frame taller than its zone shows other pages' text.  (Not
+          ;; always: with the text hidden, a note whose last row the model
+          ;; underestimated lost 2 px of that row in the harness.)
+          (rvt--hide-after-notes win (and (> (frame-pixel-height nf) zone) stop))
           ;; The point of the window is `rvt--sync-cursor''s: the cursor,
           ;; or parked at the start.
           (unless (eql (window-start win) wstart)
             (set-window-point win wstart)
             (set-window-start win wstart t)
-            (face-extra-observe-request 'rvt-notes rvt--doc))
+            (face-extra-observe-request 'rvt-notes rvt--doc)
+            (rvt--note-redraw-later nf))
           (unless (frame-visible-p nf)
-            (make-frame-visible nf)))))))
+            (make-frame-visible nf)
+            (rvt--note-redraw-later nf)))))))
+
+(defcustom rvt-redraw-frames t
+  "Non-nil: redraw a page or footnote frame a moment after it came into view.
+Both were seen blank (a page just scrolled to; a note frame with a blank
+space below the page text) until text in them was selected.  Not verified:
+the causes are assumed to be (footnote frames) the surface being recreated
+by `set-frame-size' without a redraw, and (page frames) a frame that was
+placed outside the viewer, clipped, and so never painted, being moved in."
+  :type 'boolean :group 'rvt)
+
+(defun rvt--y-in-view-p (y f)
+  "Non-nil if page frame F, its top at Y in the viewer, overlaps the viewer body."
+  (and y (frame-live-p rvt--viewer)
+       (pcase-let ((`(,_l ,top ,_r ,b)
+                    (window-body-pixel-edges (frame-root-window rvt--viewer))))
+         (and (< y b) (> (+ y (frame-pixel-height f)) top)))))
+
+(defun rvt-redraw ()
+  "Redraw every page and footnote frame at once.
+For a page that shows blank until text in it is selected: if this brings
+it back, the cause is painting (see `rvt-redraw-frames'); if not, look at
+the colours (`rvt-report' prints the frame's default foreground and
+background)."
+  (interactive)
+  (dolist (s rvt--pool)
+    (dolist (f (list (aref s 0) (and (> (length s) 6) (aref s 6))))
+      (when (and (frame-live-p f) (frame-visible-p f))
+        (redraw-frame f)))))
+
+(defun rvt--redraw-frame-later (f)
+  "Redraw the frame F once Emacs has been idle a moment (see `rvt-redraw-frames')."
+  (rvt--note-redraw-later f))
+
+(defun rvt--note-redraw-later (nf)
+  "Redraw the frame NF once Emacs has been idle a moment.
+One pending redraw per frame (a frame parameter holds its timer)."
+  (when (and rvt-redraw-frames (frame-live-p nf))
+    (let ((tm (frame-parameter nf 'rvt-redraw)))
+      (unless (and (timerp tm) (memq tm timer-idle-list))
+        (set-frame-parameter
+         nf 'rvt-redraw
+         (run-with-idle-timer
+          0.1 nil
+          (lambda (f)
+            (when (frame-live-p f)
+              (set-frame-parameter f 'rvt-redraw nil)
+              (when (frame-visible-p f)
+                (condition-case nil (redraw-frame f) (error nil)))))
+          nf))))))
+
+(defcustom rvt-hide-after-notes t
+  "Non-nil: hide the text after the notes in a frame taller than its zone.
+A frame has a least height (`rvt--note-min-h'), so the zone of a short note
+is smaller than the frame, and the window would show the next note."
+  :type 'boolean :group 'rvt)
+
+(defun rvt--hide-after-notes (win stop)
+  "In the footnote window WIN, hide the document text from STOP on.
+What follows the notes of the page belongs to other pages; a frame that is
+taller than its zone (see `rvt--note-min-h') would show it.  The overlay
+is for WIN only (its `window' property, which `invisible' honours)."
+  (let ((ov (window-parameter win 'rvt-stop-ov)))
+    (cond
+     ((or (null stop) (not rvt-hide-after-notes) (>= stop (with-current-buffer rvt--doc (point-max))))
+      (when (overlayp ov) (delete-overlay ov)))
+     ((and (overlayp ov) (eq (overlay-buffer ov) rvt--doc))
+      (unless (and (= (overlay-start ov) stop)
+                   (= (overlay-end ov) (with-current-buffer rvt--doc (point-max))))
+        (move-overlay ov stop (with-current-buffer rvt--doc (point-max)) rvt--doc)))
+     (t
+      (setq ov (with-current-buffer rvt--doc
+                 (make-overlay stop (point-max) rvt--doc)))
+      (overlay-put ov 'window win)
+      ;; `invisible', not `display': a display overlay ignores `window'.
+      (overlay-put ov 'invisible 'rvt-fnstop)
+      (overlay-put ov 'rvt-stop t)
+      (with-current-buffer rvt--doc
+        (add-to-invisibility-spec 'rvt-fnstop))
+      (set-window-parameter win 'rvt-stop-ov ov)))))
 
 (defun rvt--note-windows ()
   "Return (PAGE . WINDOW) for each shown footnote frame."
@@ -3413,8 +3563,39 @@ ZONE the pixel height of the footnote frame, separator included."
            when (and (aref s 1) (frame-live-p nf) (frame-visible-p nf))
            collect (cons (aref s 1) (frame-root-window nf))))
 
-(defvar rvt--notes-retries 0
-  "Observations of the footnote windows asked for since the zone last agreed.")
+(defvar rvt--notes-retries (make-hash-table :test #'eql)
+  "Page -> (TIMES . ZONE): fitted again TIMES for ZONE since it last agreed.
+Per page: one counter for all of them was reset by every page that agreed,
+so two pages that took turns (one whose frame cannot be as small as its
+zone) kept each other going for ever.")
+
+(defun rvt--note-measure-extra (page window)
+  "Make the frame of WINDOW (the notes of PAGE) as tall as its text needs.
+Measure the text of the zone (`window-text-pixel-size', whole rows or not)
+and compare it with what the zone plans for it; a text that is taller is
+recorded in `rvt--note-extra' and the frame is placed again.  Never signal."
+  (condition-case err
+      (let* ((spec (rvt--note-spec page))
+             (stop (nth 2 spec))
+             (start (pagination-start rvt--table page))
+             (old (gethash start rvt--note-extra 0)))
+        (when (and spec stop (window-live-p window)
+                   (<= (cadr spec) rvt--page-px))
+          (let* ((planned (- (cadr spec) pagination-footnotes-separator-px))
+                 (need (with-current-buffer rvt--doc
+                         (cdr (window-text-pixel-size
+                               window (car spec) (max (car spec) (1- stop))
+                               nil nil 100000))))
+                 (new (if need (max 0 (- need planned)) old)))
+            (unless (= new old)
+              (if (> new 0)
+                  (puthash start new rvt--note-extra)
+                (remhash start rvt--note-extra))
+              (rvt--note "notes of page %d: text needs %d px, zone plans %d; frame +%d"
+                         (1+ page) need planned new)
+              (let ((slot (cl-find page rvt--pool :key (lambda (s) (aref s 1)))))
+                (when slot (rvt--place-notes slot page)))))))
+    (error (setq rvt--mf-last-error err) nil)))
 
 (defun rvt--observe-notes (page window rows)
   "Observer function: learn from the footnote WINDOW of PAGE (ROWS read).
@@ -3426,13 +3607,24 @@ if the zone then differs from the frame's height, the page is fitted again
   (when (and rvt--table (< page (pagination-count rvt--table)))
     (rvt--heights-learn window rows)
     (setq pagination-footnotes--memo nil)
+    (rvt--note-measure-extra page window)
     (let* ((spec (rvt--note-spec page))
-           (have (frame-pixel-height (window-frame window))))
+           (have (- (frame-pixel-height (window-frame window))
+                    (gethash (pagination-start rvt--table page)
+                             rvt--note-extra 0)))
+           (rec (gethash page rvt--notes-retries))
+           ;; A new zone (an edit) starts the count again.
+           (tries (if (and rec spec (eql (cdr rec) (cadr spec))) (car rec) 0)))
       (cond
-       ((or (null spec) (= (cadr spec) have))
-        (setq rvt--notes-retries 0))
-       ((< rvt--notes-retries 3)
-        (cl-incf rvt--notes-retries)
+       ((or (null spec) (= (cadr spec) have)
+            ;; Taller than the page: the frame is not resized (known bug).
+            (> (cadr spec) rvt--page-px)
+            ;; A frame cannot be smaller than `rvt--note-min-h'.
+            (and rvt--note-min-h (< (cadr spec) rvt--note-min-h)
+                 (= have rvt--note-min-h)))
+        (remhash page rvt--notes-retries))
+       ((< tries 3)
+        (puthash page (cons (1+ tries) (cadr spec)) rvt--notes-retries)
         (rvt--note "notes of page %d: zone %d, frame %d; page fitted again"
                    (1+ page) (cadr spec) have)
         (pagination-forget-metrics rvt--table page)
@@ -3633,14 +3825,10 @@ document's point."
              (holder nil)
              ;; Point in a footnote: the cursor goes to the footnote window
              ;; of its page, if that shows the note.
+             ;; (`page' is already the page that shows the note: see
+             ;; `pagination-footnotes-ref-position'.)
              (note-j (and (rvt--footnotes-on-p)
-                          (pagination-footnotes-note-at pt)))
-             (page-notes (and note-j
-                              (save-restriction
-                                (widen)
-                                (pagination-footnotes-notes
-                                 (pagination-start rvt--table page)
-                                 (pagination-end rvt--table page))))))
+                          (pagination-footnotes-note-at pt))))
         (setq-local cursor-in-non-selected-windows t)
         (dolist (s rvt--pool)
           (let* ((w (frame-root-window (aref s 0)))
@@ -3648,7 +3836,7 @@ document's point."
                  (nf (and (> (length s) 6) (aref s 6)))
                  (nw (and (frame-live-p nf) (frame-visible-p nf)
                           (frame-root-window nf)))
-                 (note-holder (and nw (eql p page) note-j (memq note-j page-notes))))
+                 (note-holder (and nw (eql p page) note-j)))
             (when nw
               (if note-holder
                   (progn
@@ -3920,15 +4108,46 @@ is in a page window; nil also when it lies below that window's text."
   (let* ((page (pagination-page-at rvt--table pt))
          (w (rvt--slot-window page))
          (pv (and w (pos-visible-in-window-p pt w t))))
-    (when pv
+    (if (and (rvt--footnotes-on-p) (pagination-footnotes-note-at pt))
+        (rvt--note-cursor-geometry pt page)
+      (when pv
       ;; Y of `pos-visible-in-window-p' counts from the window's top,
       ;; header line included (checked); the window is one border pixel
       ;; inside its frame.
+        (list (nth 0 pv)
+              (- (+ (rvt--page-top page) (nth 1 (window-pixel-edges w))
+                    (nth 1 pv))
+                 (nth 2 (rvt--viewer-geometry)))
+              (rvt--row-px page))))))
+
+(defun rvt--note-cursor-geometry (pt page)
+  "Return (X Y ROWH) of PT, a position in a note shown on PAGE, or nil.
+Like `rvt--cursor-geometry', for the footnote frame of PAGE's window: the
+frame is a child of the page frame at its `top' parameter."
+  (let* ((s (cl-find page rvt--pool :key (lambda (s) (aref s 1))))
+         (nf (and s (> (length s) 6) (aref s 6)))
+         (nw (and (frame-live-p nf) (frame-visible-p nf) (frame-root-window nf)))
+         (pv (and nw (pos-visible-in-window-p pt nw t)))
+         (top (and nw (frame-parameter nf 'top))))
+    (when (and pv (consp top)) (setq top (cadr top)))
+    (when (and pv (integerp top))
       (list (nth 0 pv)
-            (- (+ (rvt--page-top page) (nth 1 (window-pixel-edges w))
+            (- (+ (rvt--page-top page) top (nth 1 (window-pixel-edges nw))
                   (nth 1 pv))
                (nth 2 (rvt--viewer-geometry)))
             (rvt--row-px page)))))
+
+(defun rvt--body-point (pt)
+  "Return PT, or if it is in a footnote the last body position of its page.
+The page is the one that shows the note.  Screen scrolling is relative to
+the document's pages, not to the notes (which sit at the end of the buffer)."
+  (if (and (rvt--footnotes-on-p) rvt--table
+           (pagination-footnotes-note-at pt))
+      (let* ((page (pagination-page-at rvt--table pt))
+             (be (or (pagination-footnotes-body-end) (point-max)))
+             (e (min (1- (pagination-end rvt--table page)) (1- be))))
+        (max (point-min) (pagination-start rvt--table page) e))
+    pt))
 
 (defvar rvt--trace nil
   "The last `rvt--trace-max' events of the viewer, newest first (debugging).
@@ -4108,19 +4327,29 @@ Return non-nil if the view was changed to show it meanwhile."
     (rvt--schedule-soon 0.1)
     (rvt--anchor-here)))
 
+(defun rvt--show-page (win page note)
+  "Scroll the viewer WIN to show PAGE: its top at the top of the view, or
+with NOTE (point is in a footnote, at the bottom of the page) its bottom
+at the bottom of the view, so that the notes are on the screen."
+  (rvt--set-scroll-px
+   win (if note
+           (- (+ (rvt--page-top page) (rvt--max-h) (rvt--hdr) (rvt--ftr))
+              (window-body-height win t))
+         (rvt--page-top page)))
+  (rvt--update win))
+
 (defun rvt--reveal (pt)
   "Scroll the viewer the least amount that shows the cursor row at PT."
   (let* ((win (frame-root-window rvt--viewer))
-         (page (pagination-page-at rvt--table pt)))
+         (page (pagination-page-at rvt--table pt))
+         (note (and (rvt--footnotes-on-p) (pagination-footnotes-note-at pt))))
     (unless (rvt--slot-window page)
-      (rvt--set-scroll-px win (rvt--page-top page))
-      (rvt--update win))
+      (rvt--show-page win page note))
     (let ((cg (or (rvt--cursor-geometry pt)
                   (and (rvt--cursor-unseen)
                        (progn (setq page (pagination-page-at rvt--table pt))
                               (unless (rvt--slot-window page)
-                                (rvt--set-scroll-px win (rvt--page-top page))
-                                (rvt--update win))
+                                (rvt--show-page win page note))
                               (rvt--cursor-geometry pt))))))
       (when cg
         (let* ((hv (nth 1 (rvt--viewer-geometry)))
@@ -4172,6 +4401,25 @@ scrolls when point leaves it."
        (rvt--note "  redisplayed %d->%d | %s | %s" from to
                   (rvt--page-state from) (rvt--page-state to))))))
 
+(defcustom rvt-grow-notes-while-typing nil
+  "Non-nil: resize the footnote frame at once when the note at point changes.
+Nil: the frame follows when Emacs is idle, as the pages are fitted again.
+Resizing a child frame during a command crashed Emacs 30.2 (pgtk) in a
+test harness (see AGENTS-recycler.md), so this stays off."
+  :type 'boolean :group 'rvt)
+
+(defun rvt--place-notes-at-point ()
+  "Size the footnote frame of the note holding point to the text just typed.
+The pages are fitted again only when Emacs is idle, and the frame follows
+then; until that point a row the edit added to the note would be below the
+frame's edge, and the cursor with it.  Only with `rvt-grow-notes-while-typing'."
+  (when (and rvt-grow-notes-while-typing
+             (rvt--footnotes-on-p) rvt--table
+             (pagination-footnotes-note-at (point)))
+    (let* ((page (pagination-page-at rvt--table (point)))
+           (slot (cl-find page rvt--pool :key (lambda (s) (aref s 1)))))
+      (when slot (rvt--place-notes slot page)))))
+
 (defun rvt--follow (&optional force)
   "Make the viewer show point; `post-command-hook' function of the document.
 Does nothing if neither point nor the text changed since the last call
@@ -4186,6 +4434,8 @@ Does nothing if neither point nor the text changed since the last call
               (when (and rvt--follow-page (/= tp rvt--follow-page))
                 (rvt--trace-crossing rvt--follow-page tp))
               (setq rvt--follow-page tp))
+            (when (and old (not (eql tick (cdr old))))
+              (rvt--place-notes-at-point))
             (when (frame-visible-p rvt--viewer)
               (rvt--ensure-exact pt (and old (not (eql tick (cdr old)))))
               (rvt--reveal (point)))))
@@ -4203,7 +4453,10 @@ before (screen scrolling); otherwise it stays where it is unless that
 leaves the viewer, and then goes to the nearest row.  At either end of
 the document point goes to the end (or signals if it is there)."
   (let* ((win (frame-root-window rvt--viewer))
-         (pt (point))
+         ;; Point in a footnote: scroll relative to the page's body text.
+         (pt (let ((b (rvt--body-point (point))))
+               (unless (= b (point)) (goto-char b))
+               b))
          (t0 (float-time))
          (s0 rvt--starts-set)
          (cg (rvt--cursor-geometry pt))
@@ -4345,8 +4598,12 @@ while; nothing to wait for once the background pass has finished."
   "Non-nil after `rvt-click' took a down event: the up event is ignored.")
 
 (defun rvt--pool-window-p (win)
-  "Non-nil if WIN is one of the page windows."
-  (cl-some (lambda (s) (eq win (frame-root-window (aref s 0)))) rvt--pool))
+  "Non-nil if WIN is one of the page windows or a footnote window."
+  (cl-some (lambda (s)
+             (or (eq win (frame-root-window (aref s 0)))
+                 (let ((nf (and (> (length s) 6) (aref s 6))))
+                   (and (frame-live-p nf) (eq win (frame-root-window nf))))))
+           rvt--pool))
 
 (defun rvt-click (event)
   "Click in a page window: put point there but keep the keys on the placeholder.

@@ -534,9 +534,25 @@ no page (the footnote section of `pagination-footnotes').")
   "Function giving the pixels a page reserves besides its rows, or nil.
 Called with (WIN BEG END): the layout window, the start of the page and the
 end of the rows taken so far.  Returns the height of what the page must
-also hold for those rows (the footnotes first referenced in BEG..END; see
-`pagination-footnotes-zone').  The rows and this height together must fit
-the page budget.  Must be cheap and must not move point.")
+also hold for those rows (the least room the footnotes first referenced in
+BEG..END need; see `pagination-footnotes-zone').  The rows and this height
+together must fit the page budget.  Must be cheap and must not move point.")
+
+(defvar-local pagination-heights-min-body-rows 0
+  "Rows a page keeps whatever its zone needs: a number, or a function.
+A function is called with no arguments and returns the number.  The first
+rows of a page are taken without asking the zone; after them the zone is
+limited to what is left of the budget, so a zone that wants more than that
+\(footnotes that fill the page) cannot push the rows off it.  The last page
+\(no page follows to take what does not fit) is not limited.")
+
+(defvar-local pagination-heights-after-page-function nil
+  "Function called when `pagination-heights--page-end' has fitted a page, or nil.
+Called with (WIN START NEXT HEIGHT BOUND): the page's start, where the
+next one starts (nil for the last page), the height of its rows and the
+budget.  For what a page passes on to the next (see `pagination-footnotes':
+the part of a note that did not fit).  Must be cheap and must not move
+point.")
 
 (defun pagination-heights--limit ()
   "End of the paginated text: `pagination-heights-end-function' or `point-max'."
@@ -550,51 +566,75 @@ Return (NEXT ROWS HEIGHT): where the next page starts (nil if this page
 reaches the end of the buffer, or DEADLINE passed first), the rows on the
 page and their height (without the zone of `pagination-heights-zone-function'
 which, added, also fits BOUND).  The symbol `timeout' replaces ROWS when
-DEADLINE passed.  Needs no layout once the units are stored: the row starts
-are in them.  Must run with the buffer widened."
+DEADLINE passed.  The first `pagination-heights-min-body-rows' rows are taken
+without asking the zone, which is then limited to what they leave of BOUND
+\(except on the last page).  Needs no layout once the units are stored: the
+row starts are in them.  Must run with the buffer widened."
   (let* ((loc (pagination-heights--locate win start))
          (bol (or (car loc) start)) (i (or (cdr loc) 0))
          (limit (pagination-heights--limit))
          (zf pagination-heights-zone-function)
+         (minb (let ((m pagination-heights-min-body-rows))
+                 (max 0 (or (if (functionp m) (funcall m) m) 0))))
+         ;; Height of the first MINB rows, nil until they are taken.
+         (hn (and (= minb 0) 0))
          (acc 0) (rows 0) next (done nil) (timeout nil))
-    (unless loc
-      ;; START is not a row start the unit knows (an estimate that fell
-      ;; inside a row): take the rows from the unit's start as they are.
-      (setq bol (save-excursion (goto-char start) (line-beginning-position))
-            i 0))
-    (while (and (not done) (< bol limit))
-      (if (and deadline (> (float-time) deadline))
-          (setq done t next nil timeout t)
-        (pcase-let ((`(,len ,_measured ,n ,hs ,offs) (pagination-heights--unit win bol)))
-          (let ((total (pagination-heights--hs-sum hs i n)))
-            (cond
-             ((<= (+ acc total (if zf (funcall zf win start (+ bol len)) 0))
-                  bound)
-              (setq acc (+ acc total) rows (+ rows (- n i)) bol (+ bol len) i 0))
-             (t
-              ;; The page ends inside this unit: take the rows that fit
-              ;; (at least one on an empty page).
-              (let ((k 0) (h 0))
-                (while (and (< (+ i k) n)
-                            (<= (+ acc h (pagination-heights--hs-ref hs (+ i k))
-                                   (if zf
-                                       (funcall zf win start
-                                                (if (>= (+ i k 1) n)
-                                                    (+ bol len)
-                                                  (pagination-heights--row-start
-                                                   bol offs (+ i k 1))))
-                                     0))
-                                bound))
-                  (setq h (+ h (pagination-heights--hs-ref hs (+ i k))) k (1+ k)))
-                (when (and (= k 0) (= acc 0) (< i n))
-                  (setq k 1 h (pagination-heights--hs-ref hs i)))
-                (setq acc (+ acc h) rows (+ rows k)
-                      next (if (>= (+ i k) n)
-                               (+ bol len)
-                             (pagination-heights--row-start bol offs (+ i k)))
-                      done t))))))))
-    (list (and done next (> next start) (< next limit) next)
-          (if timeout 'timeout rows) acc)))
+    (cl-flet ((zone (end)
+                (if zf
+                    (let ((z (funcall zf win start end)))
+                      (if (>= end limit) z (min z (max 0 (- bound hn)))))
+                  0)))
+      (unless loc
+        ;; START is not a row start the unit knows (an estimate that fell
+        ;; inside a row): take the rows from the unit's start as they are.
+        (setq bol (save-excursion (goto-char start) (line-beginning-position))
+              i 0))
+      (while (and (not done) (< bol limit))
+        (if (and deadline (> (float-time) deadline))
+            (setq done t next nil timeout t)
+          (pcase-let ((`(,len ,_measured ,n ,hs ,offs) (pagination-heights--unit win bol)))
+            (let ((total (pagination-heights--hs-sum hs i n)))
+              (cond
+               ((null hn)
+                ;; The first rows of the page: the zone is not asked.
+                (let ((k 0) (h 0))
+                  (while (and (< (+ i k) n) (< (+ rows k) minb)
+                              (<= (+ acc h (pagination-heights--hs-ref hs (+ i k)))
+                                  bound))
+                    (setq h (+ h (pagination-heights--hs-ref hs (+ i k))) k (1+ k)))
+                  (when (and (= k 0) (= acc 0) (< i n))
+                    (setq k 1 h (pagination-heights--hs-ref hs i)))
+                  (setq acc (+ acc h) rows (+ rows k))
+                  (when (>= rows minb) (setq hn acc))
+                  (cond ((>= (+ i k) n) (setq bol (+ bol len) i 0))
+                        (hn (setq i (+ i k)))
+                        (t (setq next (pagination-heights--row-start bol offs (+ i k))
+                                 done t)))))
+               ((<= (+ acc total (zone (+ bol len))) bound)
+                (setq acc (+ acc total) rows (+ rows (- n i)) bol (+ bol len) i 0))
+               (t
+                ;; The page ends inside this unit: take the rows that fit
+                ;; (at least one on an empty page).
+                (let ((k 0) (h 0))
+                  (while (and (< (+ i k) n)
+                              (<= (+ acc h (pagination-heights--hs-ref hs (+ i k))
+                                     (zone (if (>= (+ i k 1) n)
+                                               (+ bol len)
+                                             (pagination-heights--row-start
+                                              bol offs (+ i k 1)))))
+                                  bound))
+                    (setq h (+ h (pagination-heights--hs-ref hs (+ i k))) k (1+ k)))
+                  (when (and (= k 0) (= acc 0) (< i n))
+                    (setq k 1 h (pagination-heights--hs-ref hs i)))
+                  (setq acc (+ acc h) rows (+ rows k)
+                        next (if (>= (+ i k) n)
+                                 (+ bol len)
+                               (pagination-heights--row-start bol offs (+ i k)))
+                        done t)))))))))
+    (let ((final (and done next (> next start) (< next limit) next)))
+      (when (and pagination-heights-after-page-function (not timeout))
+        (funcall pagination-heights-after-page-function win start final acc bound))
+      (list final (if timeout 'timeout rows) acc))))
 
 (defun pagination-heights-estimate-starts (win from bound &optional max-pages)
   "Estimate the page starts after the page that starts at FROM.

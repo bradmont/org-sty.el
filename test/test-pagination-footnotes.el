@@ -181,5 +181,194 @@
       (should (< (pagination-page-at table (pf-test--pos 11))
                  (pagination-page-at table (pf-test--pos 13)))))))
 
+;;;; Notes that continue on the next page
+
+(defun pf-test--long-doc ()
+  "Twelve body lines; notes 1..4 of 5, 1, 3 and 1 rows, referenced on lines 1, 3, 5, 7."
+  (append
+   (cl-loop for i below 12
+            collect (pcase i
+                      (1 "body 1[fn:1]") (3 "body 3[fn:2]")
+                      (5 "body 5[fn:3]") (7 "body 7[fn:4]")
+                      (_ (format "body %d" i))))
+   (list "* Footnotes"
+         (concat "[fn:1] " (make-string 93 ?a))
+         "[fn:2] two"
+         (concat "[fn:3] " (make-string 53 ?b))
+         "[fn:4] four")))
+
+(defun pf-test--pages (win bound)
+  "Fit every page in order; return a list of (START END HEIGHT SPEC)."
+  (save-restriction
+    (widen)
+    (let ((start (point-min)) out (go t))
+      (while go
+        (pcase-let ((`(,next ,_rows ,h) (pagination-heights--page-end win start bound)))
+          (let ((end (or next (pagination-footnotes-body-end))))
+            (push (list start end h) out)
+            (if next (setq start next) (setq go nil)))))
+      (setq out (nreverse out))
+      (mapcar (lambda (p)
+                (append p (list (pagination-footnotes-spec win (nth 0 p) (nth 1 p)))))
+              out))))
+
+(defun pf-test--shown (win spec)
+  "List of (J R) rows a SPEC (WSTART ZONE) shows."
+  (when (and spec (integerp (car spec)))
+    (let* ((j (pagination-footnotes-note-at (car spec)))
+           (starts (car (pagination-footnotes--note-rows win j)))
+           (r (cl-position (car spec) starts))
+           (n (/ (- (cadr spec) pagination-footnotes-separator-px) 14))
+           out)
+      (dotimes (_ n)
+        (while (>= r (length starts))
+          (setq j (1+ j) r 0
+                starts (car (pagination-footnotes--note-rows win j))))
+        (push (list j r) out)
+        (setq r (1+ r)))
+      (nreverse out))))
+
+(ert-deftest pf/long-note-continues-on-the-next-page ()
+  (pf-test-with-doc (pf-test--long-doc)
+    (pagination-footnotes-enable)
+    (let* ((pagination-footnotes-split t)
+           (pages (pf-test--pages win 100))
+           (shown (cl-mapcan (lambda (p) (pf-test--shown win (nth 3 p))) pages))
+           (all (cl-loop for j below 4
+                         append (cl-loop for r below
+                                         (length (nth 1 (pagination-footnotes--note-rows win j)))
+                                         collect (list j r)))))
+      (should (> (length pages) 1))
+      ;; Every row of every note is shown once, in order.
+      (should (equal shown all))
+      ;; Rows and zone fit every page.
+      (dolist (p pages)
+        (let ((spec (nth 3 p)))
+          (should (<= (+ (nth 2 p) (if (integerp (car spec)) (cadr spec) 0)) 100)))))))
+
+(ert-deftest pf/a-cut-note-leaves-its-rest-as-the-carry ()
+  (pf-test-with-doc (pf-test--long-doc)
+    (pagination-footnotes-enable)
+    (let* ((pagination-footnotes-split t)
+           (pages (pf-test--pages win 100)))
+      ;; Some page passes a cursor on: the page after it starts with that row.
+      (should (cl-some (lambda (p) (pagination-footnotes--page-in (nth 0 p)))
+                       (cdr pages)))
+      (let* ((p (cl-find-if (lambda (p) (pagination-footnotes--page-in (nth 0 p)))
+                            (cdr pages)))
+             (in (pagination-footnotes--page-in (nth 0 p))))
+        (should (> (cdr in) 0))
+        (should (= (car (nth 3 p)) (pagination-footnotes--cursor-start win in)))))))
+
+(ert-deftest pf/a-note-stays-whole-in-the-zone ()
+  (pf-test-with-doc (pf-test--long-doc)
+    (pagination-footnotes-enable)
+    (dolist (split '(nil t))
+      (let ((pagination-footnotes-split split))
+        ;; Note 1 (5 rows) is referenced in line 1: the zone holds all of it.
+        (should (= (pagination-footnotes-zone win 1 (pf-test--pos 2))
+                   (+ 8 (* 14 5))))))))
+
+(ert-deftest pf/a-page-keeps-its-minimum-of-body-rows ()
+  (pf-test-with-doc (pf-test--long-doc)
+    (pagination-footnotes-enable)
+    (let ((pagination-footnotes-split t))
+      (dolist (minb '(2 3))
+        (let* ((pagination-footnotes-min-body-rows minb)
+               (pages (pf-test--pages win 100)))
+          (should (> (length pages) 1))
+          ;; Every page but the last has at least MINB rows of text, and
+          ;; rows and zone still fit the page.
+          (dolist (p (butlast pages))
+            (should (>= (nth 2 p) (* 14 minb)))
+            (let ((spec (nth 3 p)))
+              (should (<= (+ (nth 2 p) (if (integerp (car spec)) (cadr spec) 0))
+                          100)))))))))
+
+(ert-deftest pf/spec-says-where-the-text-of-the-zone-ends ()
+  (pf-test-with-doc (pf-test--long-doc)
+    (pagination-footnotes-enable)
+    ;; Note 1 (5 rows) is referenced in line 1: the zone ends where note 2
+    ;; (the next definition) starts; the last note's zone ends at the end.
+    (let ((spec (pagination-footnotes-spec win (pf-test--pos 0) (pf-test--pos 2))))
+      (should (= (nth 2 spec) (pagination-footnotes-note-start 1))))
+    (let ((spec (pagination-footnotes-spec win (pf-test--pos 6) (pf-test--pos 8))))
+      (should (= (nth 2 spec) (point-max))))
+    ;; A cut zone ends at the start of the first row it does not show.
+    (let* ((pagination-footnotes-split t)
+           (pages (pf-test--pages win 100))
+           (p (cl-find-if (lambda (p) (consp (pagination-footnotes--page-out (nth 0 p))))
+                          pages)))
+      (should p)
+      (should (= (nth 2 (nth 3 p))
+                 (pagination-footnotes--cursor-start
+                  win (pagination-footnotes--page-out (nth 0 p))))))))
+
+(ert-deftest pf/min-body-rows-is-ignored-without-split ()
+  (pf-test-with-doc (pf-test--long-doc)
+    (pagination-footnotes-enable)
+    (let ((pagination-footnotes-min-body-rows 5))
+      (should (= (pagination-footnotes--min-body-rows) 0))
+      (should (= (pagination-footnotes-zone win 1 (pf-test--pos 2))
+                 (+ 8 (* 14 5)))))))
+
+(ert-deftest pf/several-notes-are-pushed-out-together ()
+  (pf-test-with-doc (pf-test--long-doc)
+    (pagination-footnotes-enable)
+    (let* ((pagination-footnotes-split t)
+           (pagination-footnotes-min-body-rows 3)
+           (pages (pf-test--pages win 60)))
+      ;; Whatever the page size, every page shows consecutive rows: a page
+      ;; never skips a note, and the carry passes on the rest.
+      (let ((shown (cl-mapcan (lambda (p) (pf-test--shown win (nth 3 p))) pages))
+            (all (cl-loop for j below 4
+                          append (cl-loop for r below
+                                          (length (nth 1 (pagination-footnotes--note-rows win j)))
+                                          collect (list j r)))))
+        (should (equal shown all))))))
+
+(ert-deftest pf/a-position-in-a-cut-note-maps-to-the-page-that-shows-its-row ()
+  (pf-test-with-doc (pf-test--long-doc)
+    (pagination-footnotes-enable)
+    (let* ((pagination-footnotes-split t)
+           (pages (pf-test--pages win 100))
+           (table (pagination-make (current-buffer))))
+      (setf (pagination--t-starts table) (vconcat (mapcar #'car pages))
+            (pagination--t-heights table) (vconcat (mapcar (lambda (p) (nth 2 p)) pages)))
+      (setq pagination--table table)
+      (let* ((k (cl-position-if
+                 (lambda (p) (consp (pagination-footnotes--page-out (nth 0 p))))
+                 pages))
+             (out (pagination-footnotes--page-out (nth 0 (nth k pages))))
+             (cut (pagination-footnotes--cursor-start win out))
+             (first (pagination-footnotes--cursor-start win (cons (car out) 0))))
+        (should k)
+        ;; The row where the note is cut is on the next page; the rows
+        ;; before it, with the reference, on this one.
+        (should (= (pagination-footnotes-ref-position (1+ cut))
+                   (nth 0 (nth (1+ k) pages))))
+        (should (= (pagination-footnotes-ref-position first)
+                   (nth 0 (nth k pages))))
+        (should (= (pagination-page-at table (1+ cut)) (1+ k)))
+        (should (= (pagination-page-at table first) k))))))
+
+(ert-deftest pf/no-note-is-cut-by-default ()
+  (pf-test-with-doc (pf-test--long-doc)
+    (pagination-footnotes-enable)
+    (should (null pagination-footnotes-split))
+    (let ((pages (pf-test--pages win 100)))
+      (dolist (p pages)
+        (should-not (pagination-footnotes--page-in (nth 0 p))))
+      ;; The zone of a page needs every row of its last note.
+      (should (= (pagination-footnotes-zone win 1 (pf-test--pos 2)) (+ 8 (* 14 5)))))))
+
+(ert-deftest pf/the-last-page-takes_every_row ()
+  (pf-test-with-doc (pf-test--long-doc)
+    (pagination-footnotes-enable)
+    (let ((pagination-footnotes-split t))
+    ;; At the end of the body no page follows: all of the notes are needed.
+    (should (= (pagination-footnotes-zone win 1 (pagination-footnotes-body-end))
+               (+ 8 (* 14 (+ 5 1 3 1))))))))
+
 (provide 'test-pagination-footnotes)
 ;;; test-pagination-footnotes.el ends here
