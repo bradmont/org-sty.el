@@ -16,8 +16,10 @@
 ;; values (e.g. background colours derived from the current theme) use
 ;; `org-sty-remap' from within `:eval'.
 ;;
-;; The default style :eval handles only mode toggles; the wp-style :eval
-;; handles only mode enables and the body spacing ratio.
+;; The styles themselves live one per file in `doc-styles/' (default.el and
+;; wp.el), loaded from here.  The default style :eval handles only mode
+;; toggles; the wp-style :eval handles only mode enables and the body
+;; spacing ratio.
 
 ;;; Code:
 
@@ -250,317 +252,23 @@ quote font-lock keyword) are recalculated with the new theme."
 (advice-add 'load-theme :after #'org-sty-config--on-theme-change)
 
 ;; ---------------------------------------------------------------------------
-;; Default style (applies to all Org buffers as a base layer)
+;; Document styles
 ;; ---------------------------------------------------------------------------
-;; `org-sty-default' is always applied first; tag-specific styles stack on
-;; top.  It is not a fallback for untagged buffers only.
-;;
-;; Note on heading heights: the float values (2.4, 2.2 …) are relative to
-;; each face's effective parent at display time.  In WP buffers where
-;; variable-spacing-mode is active, org-level faces inherit body via a
-;; buffer-local remap; the interaction between that inherited height and the
-;; float multiplier here may need tuning.  Verify heading sizes interactively.
-;;
-;; Note on org-quote/org-verse: :slant italic is set here as a default.  In
-;; WP buffers the (:inherit body) remap may bring in :slant normal from
-;; the default chain and override it.  If that happens, add an explicit
-;; :slant override in the wp-style :faces below.
+;; One style per file in `doc-styles/'.  Order matters: default.el sets
+;; `org-sty-default', the base layer applied to every Org buffer; wp.el sets
+;; `org-sty-alist' (tag-specific styles stacked on top of it).  Both refer to
+;; definitions above (`org-sty-config--inline-quote-keyword',
+;; `org-sty-config--chain-log', the probe files, `org-sty-config-typography').
 
-(setq org-sty-default
-      `(:font "Iosevka Aile"
-        :faces
-        (;; Headings: weight and scale only.  Font family is handled by
-         ;; `--apply-font' via heading-remap-cookies so that tag-specific
-         ;; :font overrides (e.g. "Times New Roman" for WP buffers) are
-         ;; respected.  Never specify :family/:font here.
-         ;; :text-align 0 suppresses justify/center/right inherited from
-         ;; body through the face-extra resolver.  Headings must
-         ;; never be justified.
-         (org-level-1         . (:weight bold :height 1.4 :text-align 0))
-         (org-level-2         . (:weight bold :height 1.3 :text-align 0))
-         (org-level-3         . (:weight bold :height 1.2 :text-align 0))
-         (org-level-4         . (:weight bold :height 1.1 :text-align 0))
-         (org-level-5         . (:weight bold :height 1.0 :text-align 0))
-         (org-level-6         . (:weight bold :height 1.0 :text-align 0))
-         (org-level-7         . (:weight bold :height 1.0 :text-align 0))
-         (org-level-8         . (:weight bold :height 1.0 :text-align 0))
-         ;; org-document-title: no :text-align suppressor here.  WP styles
-         ;; add 'center via their own :faces layer (runs after :eval, so it
-         ;; wins over the face-extra-add-relative calls in :eval).  Non-WP
-         ;; buffers get no text-align at all, which is correct.
-         (org-document-title  . (:weight bold :height 1.6))
-         ;; Structural / metadata: fixed-pitch.  Floor-size entries
-         ;; (:height 60) only make sense in WP buffers where
-         ;; variable-spacing-mode shrinks `default' to 6pt; they live in
-         ;; wp-faces below, not here.
-         (org-drawer          . (:inherit fixed-pitch :height 1.0))
-         (org-property-value  . (:inherit fixed-pitch))
-         (org-special-keyword . (:inherit fixed-pitch))
-         ;; Code / data: fixed-pitch.
-         (org-table           . (:inherit fixed-pitch))
-         (org-formula         . (:inherit fixed-pitch))
-         (org-code            . (:inherit (shadow fixed-pitch)))
-         (org-verbatim        . (:inherit (shadow fixed-pitch)))
-         ;; Prose blocks: italic.  Background is theme-relative so it is
-         ;; set via `org-sty-remap' in :eval below.
-         ;(org-quote           . (:slant italic))
-         ;; (org-verse           . (:slant italic))
-         )
-        :eval
-        ((org-sty-remap
-          'org-block
-          :inherit 'fixed-pitch
-          :background (color-darken-name (face-background 'default) 15)
-          :extend t)
-         (org-sty-remap
-          'org-quote
-          :background (color-darken-name (face-background 'default) 5)
-          :extend t)
-         (org-sty-remap
-          'org-verse
-          :background (color-darken-name (face-background 'default) 5)
-          :extend t)
-         ;; Inline quoted spans — same background as org-quote blocks.
-         ;; Covers guillemets «»,  typographic double "…", typographic single '…'.
-         ;; Content group (1) excludes newlines so unmatched quotes don't run on.
-         ;; `prepend' means Org's own faces (links, emphasis) win on foreground
-         ;; while the background still shows through.
-         (when org-sty-config--inline-quote-keyword
-           (font-lock-remove-keywords nil org-sty-config--inline-quote-keyword))
-         (let* ((bg (color-darken-name (face-background 'default) 5))
-                (kw `(("[«\u201C\u2018]\\([^»\u201D\u2019\n]*\\)[»\u201D\u2019]"
-                       (1 '(:background ,bg) prepend)))))
-           (setq-local org-sty-config--inline-quote-keyword kw)
-           (font-lock-add-keywords nil kw 'append)
-           (font-lock-flush))
-         (hl-line-mode -1))))
+(defconst org-sty-config-doc-styles-dir
+  (expand-file-name
+   "doc-styles/"
+   (file-name-directory (or load-file-name buffer-file-name
+                            default-directory)))
+  "Directory holding one org-sty style per source file.")
 
-;; ---------------------------------------------------------------------------
-;; Tag-specific styles
-;; ---------------------------------------------------------------------------
-;; All WP document tags share the same base style.  Define it once and map
-;; it over the tag list.
-
-(let* ((wp-eval '(progn
-                   ;; ── Page geometry ───────────────────────────────────────
-                   ;; Sets page-metrics-page-size and all four margin vars
-                   ;; atomically from page-metrics-size-margins.  Must come
-                   ;; before page-metrics-mode is enabled below.
-                   (set-window-scroll-bars (selected-window) 4 'right)
-                   (page-metrics-set-page 'letter)
-                   ;; Fancy olivetti: fringes for the desktop area,
-                   ;; margins for the in-page left/right gutter.
-                   (setq-local olivetti-style 'fancy)
-                   ;; ── Mode enables ────────────────────────────────────────
-                   (hl-line-mode 0)
-                   ;(lsp-ltex-plus-mode 1)
-                   (org-block-appear-mode 1)
-                   (org-cite-appear-mode 1)
-                   (valign-mode)
-                   ;; Suppress inherited body ratio on block/quote faces
-                   ;; BEFORE variable-spacing-mode enables.  variable-spacing-mode
-                   ;; may trigger a fontification cycle; if the suppressors arrive
-                   ;; later (via :faces) the cache is built without them and spacers
-                   ;; are stamped on these faces before the suppressor can block it.
-                   ;; Those stale spacers are never cleared by the span-only clear
-                   ;; loop in variable-spacing--apply-ratio.
-                   (org-sty-remap 'org-quote :variable-spacing-ratio 0)
-                   (org-sty-remap 'org-verse :variable-spacing-ratio 0)
-                   (org-sty-remap 'org-block :variable-spacing-ratio 0)
-                   (variable-spacing-mode 1)
-                   ;; org-footnote-extra-mode must come AFTER variable-spacing-mode
-                   ;; so that install-styling sees variable-spacing-mode active and
-                   ;; installs the (:inherit body) remap on org-footnote.
-                   (org-footnote-extra-mode 1)
-
-                   ;; Superscripts & subscripts: 0.8x the height of the face
-                   ;; on the character.  A plain-number (height N) display spec
-                   ;; is a multiple of `default', so it gives the same absolute
-                   ;; size in body and in smaller contexts like footnotes.  The
-                   ;; expression form is evaluated with `height' bound to the
-                   ;; current face's height, so it scales with the context.
-                   (setq-local org-script-display
-                               '(((raise -0.3) (height (* 0.8 height)))
-                                 ((raise 0.3) (height (* 0.8 height)))
-                                 ((raise -0.5)) ((raise 0.5))))
-                   
-                   (horizontal-layout-mode 1)
-                   ;; ── Pass 3 test: midpoint marker ─────────────────────────
-                   ;; text-align-mode wires face-extra--dispatch-pass3 via
-                   ;; jit-lock-register.  The test stub highlights the char at
-                   ;; the midpoint of each visual line in hot pink to confirm
-                   ;; the linewise pass fires.  Remove once centering is real.
-                   (text-align-mode 1)
-                   ;(face-extra-add-relative 'body 'text-align 'right)
-                   (face-extra-add-relative 'body 'text-align 'justify)
-                   ;; TEMPORARY: validate every 20th line-record hop,
-                   ;; typing narrowing and CUR-COL call against a real
-                   ;; layout and log mismatches (with context) and
-                   ;; counter summaries to test/chain-log.txt.
-                   (setq face-extra-chain-log-file org-sty-config--chain-log)
-                   (setq-local face-extra-chain-sample 20)
-                   ;; Stop-gap: wipe and refontify the paragraph(s) around
-                   ;; point after RET, to clear stale display artefacts.
-                   (face-extra-reset-on-return-mode 1)
-                   ;; emojify KILLS TYPING PERFORMANCE here.  Its
-                   ;; `emojify-after-change-extend-region-function' sits on
-                   ;; `jit-lock-after-change-extend-region-functions' and
-                   ;; widens the refontify after every edit to the whole
-                   ;; logical line, i.e. the whole paragraph in soft-wrapped
-                   ;; prose (measured with an after-change logger: a
-                   ;; one-character edit left 82847..84816 unfontified; with
-                   ;; emojify off and the probe on, 2 characters).  Keep it
-                   ;; off in WP buffers.  If a hook enables it after this
-                   ;; form runs, it will win; check `emojify-mode'.
-                   (when (fboundp 'emojify-mode)
-                     (emojify-mode -1))
-                   ;; TEMPORARY: refontify only the word around plain typing
-                   ;; (see `org-sty-config--fnp-file' above).  Needs emojify
-                   ;; off, or its extender re-widens the region.
-                   (when (fboundp 'fontify-narrow-probe-mode)
-                     (fontify-narrow-probe-mode 1))
-                   ;; TEMPORARY: narrowed pixel measurements (see
-                   ;; `org-sty-config--nmp-file' above).
-                   (when (fboundp 'narrow-measure-probe-mode)
-                     (narrow-measure-probe-mode 1))
-                   ;; TEMPORARY: `face-extra--vm1' from a narrowed row start
-                   ;; (see `org-sty-config--vmp-file' above).
-                   (when (fboundp 'narrow-vm-probe-mode)
-                     (narrow-vm-probe-mode 1))
-                   (org-sty-config-typography)
-                   ;; org-document-title centering is declared in :faces below
-                   ;; so it runs in the :faces phase (after :eval) and wins
-                   ;; cleanly over any base-style suppressor.
-                   (org-title-fold-mode 1)
-                   (auto-save-mode)
-                   (guillemet-nbsp-mode 1)
-                   ;; page-metrics-mode enables olivetti-mode and calls
-                   ;; page-metrics-apply, which derives olivetti-body-width
-                   ;; and olivetti-margin-width from the physical page model
-                   ;; above.  Must come after variable-spacing-mode so the
-                   ;; font remap is in place and frame-char-width is correct.
-                   (page-metrics-mode 1)
-                   ;; ── Frame width guard ───────────────────────────────────
-                   ;; If the frame is narrower than the olivetti body width
-                   ;; (plus a small margin for fringes/borders), widen it to
-                   ;; 104 columns so the page is fully visible on first open.
-                   (when (and (boundp 'olivetti-body-width)
-                              olivetti-body-width
-                              (< (frame-width) 100))
-                     (set-frame-width (selected-frame) 104))
-                   ;; ── Heading numbers ─────────────────────────────────────
-                   (setq-local org-num-format-function
-                               (lambda (numbering)
-                                 (propertize
-                                  (concat (mapconcat #'number-to-string numbering ".") " ")
-                                  'face (intern (format "org-level-%d"
-                                                        (min (length numbering) 8))))))
-                   (when (bound-and-true-p org-num-mode)
-                     (org-num-mode -1)
-                     (org-num-mode 1))
-                   (flyspell-mode -1)
-                   (jinx-mode 1)
-                   (setq org-pretty-entities t)
-                   ;(org-toggle-pretty-entities)
-                   ;; ── Typographic quote chars in emphasis pre/post ─────────
-                   ;; Org's emphasis regexp only allows ASCII pre-characters by
-                   ;; default.  Typographic apostrophes and quotes (e.g. l'Ancien)
-                   ;; must be added explicitly so /italic/ etc. fontify correctly
-                   ;; after them.  org-set-font-lock-defaults re-bakes the
-                   ;; keyword with the updated org-emph-re; font-lock-flush
-                   ;; re-fontifies the buffer.
-                   (let ((pre (car org-emphasis-regexp-components)))
-                     (unless (string-match-p "\u2019" pre)
-                       (setf (car org-emphasis-regexp-components)
-                             (concat pre "\u2018\u2019\u201C\u201D\u00AB\u00BB"))
-                       (org-set-emph-re 'org-emphasis-regexp-components
-                                        org-emphasis-regexp-components)
-                       (org-element-update-syntax)
-                       (org-set-font-lock-defaults)
-                       (font-lock-flush)))
-                   (setq-local org-footnote-section "*paragraph*")
-                   (setq-local org-footnote-auto-adjust 'renumber))
-               )
-       (wp-faces '(;; ── Variable spacing ────────────────────────────────────
-                   ;; body ratio and block suppressors live here, not in
-                   ;; org-sty-default :faces, because the shallow plist merge
-                   ;; in org-sty--merge replaces :faces wholesale — anything
-                   ;; in org-sty-default :faces is clobbered by the WP :faces.
-                   ;; Setting the ratio here also makes it buffer-local (via
-                   ;; face-extra-add-relative) rather than global (put), so it
-                   ;; is cleaned up correctly on re-apply or mode disable.
-                   (body           . (:height 2.0 :variable-spacing-ratio 1.6))
-                   ;; Slant for quote/verse.  Each wp-faces entry must carry
-                   ;; ALL standard-face attrs for that face because the shallow
-                   ;; :faces merge means this entry replaces the org-sty-default
-                   ;; entry entirely.  The :variable-spacing-ratio 0 suppressor
-                   ;; is installed in :eval (before variable-spacing-mode) to
-                   ;; avoid a premature-cache timing bug; it is not repeated here.
-                   ;(org-quote           . (:slant italic))
-                   ;(org-verse           . (:slant italic))
-                   ;; ── Text alignment ──────────────────────────────────────
-                   ;; :text-align left on headings suppresses justify/center/right
-                   ;; inherited from body via the face-extra resolver.
-                   ;; Must live here (after :eval) not in org-sty-default :faces,
-                   ;; because horizontal-layout.el — which registers 'text-align
-                   ;; with face-extra — is only loaded when text-align-mode is
-                   ;; enabled in :eval above.  If placed in org-sty-default :faces,
-                   ;; face-extra-registered-p('text-align) returns nil and
-                   ;; org-sty-remap silently drops the key.
-                   (org-level-1         . (:text-align left))
-                   (org-level-2         . (:text-align left))
-                   (org-level-3         . (:text-align left))
-                   (org-level-4         . (:text-align left))
-                   (org-level-5         . (:text-align left))
-                   (org-level-6         . (:text-align left))
-                   (org-level-7         . (:text-align left))
-                   (org-level-8         . (:text-align left))
-                   ;; Metadata faces at floor size — only correct in WP buffers
-                   ;; where variable-spacing-mode remaps `default' to 6pt.
-                   (org-property-value  . (:height 60))
-                   (org-special-keyword . (:height 60))
-                   ;; Footnote definitions: ~8pt (0.67 × 12pt body).
-                   ;; The (:inherit body) remap is installed by
-                   ;; org-footnote-extra-mode; this height sits on top of
-                   ;; it as a relative multiplier.  :underline nil suppresses
-                   ;; the link-style underline org-footnote carries by default.
-                   (org-footnote        . (:height 0.67
-                                           :variable-spacing-ratio 0
-                                           :underline nil))
-                   ;; Center the document title.  Declared here (in :faces)
-                   ;; rather than via face-extra-add-relative in :eval so
-                   ;; that it runs in the :faces phase — after :eval — and
-                   ;; cannot be clobbered by a base-style suppressor.
-                   (org-document-title . (:text-align center))
-                   ;; Quote / verse blocks: left indent.  Must live here
-                   ;; (after :eval) for the same reason as :text-align on
-                   ;; headings — horizontal-layout.el registers
-                   ;; horizontal-layout-margin-left with face-extra only
-                   ;; when horizontal-layout-mode is enabled in :eval above.
-                   ;; Placing this in org-sty-default :faces causes
-                   ;; org-sty-remap to silently drop the key.
-                   (org-quote . (;; :slant italic
-                                 :horizontal-layout-margin-left 4 ;; :horizontal-layout-margin-right 4
-                                        ))
-                   (org-verse . (:horizontal-layout-margin-left 4 ;; :horizontal-layout-margin-right 4
-                                                                ))
-                   ;; Footnote definition indent: all continuation lines get a
-                   ;; full left margin of 4 canonical char-widths.  The label
-                   ;; line suppresses line-prefix via
-                   ;; `horizontal-layout-suppress-line-prefix' (stamped by
-                   ;; `org-footnote-extra--fontify-definitions') so the
-                   ;; superscript label sits at column 0 while wrap-prefix
-                   ;; still aligns any wrapped label-line text with the body.
-                   (org-footnote . (:horizontal-layout-margin-left 4))))
-       (wp-style `(
-                :font "Times New Roman"
-                   ;:font "Times Sans Serif"
-                   :num-level 3 :indent nil
-                   :faces ,wp-faces
-                   :eval ,wp-eval)))
-  (setq org-sty-alist
-        (mapcar (lambda (tag) (cons tag wp-style))
-                '("thesis" "book" "article" "sermon" "test" "chapter"))))
+(dolist (style '("default" "wp"))
+  (load (expand-file-name style org-sty-config-doc-styles-dir) nil t))
 
 ;; SPC m RET (Doom localleader) — wipe and rebuild the paragraph at point.
 ;; Guarded so the file still loads outside Doom, where `map!' is absent.
