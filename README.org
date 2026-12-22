@@ -48,7 +48,7 @@ Eventually, I expect to move to a much more formal stable branch and [[https://g
 Provides a generic mechanism for synthetic face attributes — display
 effects not expressible as standard Emacs face attributes (line-spacing
 ratios, text alignment, etc.). Properties are registered once at load
-time with a pass number (1–3) and apply/clear callbacks; the dispatch
+time with a pass number (0–3) and apply/clear callbacks; the dispatch
 is hooked into jit-lock via advice on
 =font-lock-fontify-keywords-region=.
 
@@ -61,6 +61,29 @@ Properties are attached to faces globally or buffer-locally:
 =face-extra-mode= is ref-counted: use =face-extra-mode-require= /
 =face-extra-mode-release= from dependent modes rather than toggling it
 directly.
+
+On this branch =face-extra.el= has also grown the machinery that makes
+pass 3 (justification and alignment) fast enough to type in:
+
+- *Line records.* For each visual line it stores where the line ends, a
+  content hash and a few widths, so the pass-3 walk can hop over lines that
+  have not changed instead of laying each one out with =vertical-motion=.
+- *Wrap prediction.* A single-character insert or delete is checked
+  against cached character widths to predict whether a word will wrap down
+  or flow back up, so only the lines that can change are restamped.
+- *Sampled self-checks.* Hops, the typing narrowing and the cursor-column
+  shortcut are validated against a real layout every Nth call
+  (=face-extra-chain-sample=). Mismatches go to a log file
+  (=face-extra-chain-log-file=).  Set the sample to nil to turn the checks
+  off.
+- *Observation.* A module can register an observer
+  (=face-extra-observe-attach=) that reads the windows it names after
+  redisplay, and ask for a reading with =face-extra-observe-request=.
+  =pagination.el= uses this to check its page table against what is shown.
+- *Escape hatches.* =M-x face-extra-reset-paragraph= wipes and rebuilds
+  the paragraph at point.  =face-extra-reset-on-return-mode= does this after
+  RET, as a stop-gap for display artefacts whose causes are still being
+  tracked down.
 
 *** =body-face.el= — body-face hierarchy
 
@@ -175,6 +198,16 @@ in an org-sty =:faces= block:
 Justify adds per-space =display= properties so the display engine
 distributes slack across a line without changing buffer text.
 
+Alignment is switched on separately from margins: enable
+=text-align-mode= (as well as =horizontal-layout-mode=) to get
+=text-align=.
+
+Justification is kept live while you type.  A running "space ring" for the
+line at point lets a keystroke take back (or hand out) the width of the
+character just typed without measuring the line again; when a word wraps
+or flows back, the lines below are restamped.  This is the part of the
+package that most needs real-world testing.
+
 *** =org-title-fold.el= — fold =#+KEYWORD:= lines below =#+TITLE:=
 
 Treats =#+TITLE:= as a pseudo-headline: TAB on that line folds/unfolds
@@ -209,8 +242,16 @@ Adds a third footnote-definition placement strategy alongside Org's
 built-in options: set =org-footnote-section= to ="*paragraph*"= to place
 each definition immediately after the paragraph containing its reference.
 
-Also renders =[fn:N]= references as raised small-caps labels with a
-hanging-indent gap, using face-extra pass-1 and =body-face=.
+Also renders =[fn:N]= references as raised labels (the =[fn:= and =]=
+delimiters are hidden) and gives definitions a hanging-indent gap after the
+label, using face-extra and =body-face=.
+
+Copy and cut carry footnotes along: =kill-ring-save= and =kill-region=
+splice the definitions of any references in the text into inline form
+=[fn:: ...]=, and a cut removes definitions that no longer have a
+reference.  =org-footnote-extra-sort= moves existing definitions to follow
+their paragraphs, and =org-footnote-extra-migrate= converts inline
+footnotes first.
 
 Depends on =face-extra=, =body-face=, =horizontal-layout=.
 
@@ -252,7 +293,87 @@ page. Provides unit-conversion helpers used by other modules:
 All functions accept an optional frame argument for multi-monitor use.
 Soft-depends on =olivetti=.
 
-This module is largely a stub; it's eventual use will be to define measurements for page rendering.
+The recycler-view prototype (below) reads page size and margins from this
+module.  Beyond that it is still small; physical-unit page rendering is its
+eventual job.
+
+*** =face-extra-render-ahead.el= — pre-fontify ahead of the window
+
+=face-extra-render-ahead-mode= uses an idle timer to fontify the buffer in
+chunks past =window-end=, which runs the whole face-extra pipeline (passes
+0–3) on text you have not scrolled to yet. Scrolling into new text is then
+instant, and off-screen line heights are available to the pagination code.
+Requires =jit-lock-mode=.
+
+#+begin_src emacs-lisp
+(add-hook 'org-mode-hook #'face-extra-render-ahead-mode)
+#+end_src
+
+*** =pagination.el=, =pagination-heights.el=, =pagination-footnotes.el= — page table
+
+Experimental.  =pagination.el= keeps a table of where each page of the
+buffer starts, which starts are exact and which are estimates, and how an
+edit shifts them.  Views read it through the =pagination-= API;
+=pagination-mode= attaches it to the buffer.  =pagination-heights.el=
+predicts where a page ends from the heights of its rows, without a
+window, so pages that have not been shown yet get real starts instead of
+average-length guesses.  =pagination-footnotes.el= works out how much room a
+page must keep at the bottom for the notes first referenced on it.  Each
+has an ERT suite in =test/=.
+
+*** =recycler-test.el= — recycler-view pagination (prototype)
+
+A paged, word-processor-style view of one Org buffer, in the manner of
+Android's RecyclerView.  A small pool of child frames, one per visible
+page, all show the document buffer itself (not narrowed, not an indirect
+buffer).  A read-only host buffer, with one fixed-height line per page
+row, supplies the scroll bar and scrolling.  Page-bottom footnote windows
+are available (=rvt-footnote-zones=, off by default).
+
+This is a throw-away experiment, not a package, and nothing else requires
+it.
+
+#+begin_example
+M-x rvt-start   ; in an Org buffer
+M-x rvt-stop
+#+end_example
+
+Known gaps: no editing across page boundaries, no focus routing between
+frames.  The design notes are in =AGENTS-recycler.md=.
+
+*** =face-extra-debug.el= — inspect what the pipeline stamped
+
+Interactive reports of the display, face and spacing properties at point or
+in the region: =face-extra-debug-display=, =-faces=, =-spacing=, =-layout=
+and =-all=.  The first thing to reach for when a paragraph renders wrong.
+
+*** =test/*-probe.el= — performance probes
+
+Three throwaway modes that cut the cost of the expensive Emacs calls in the
+justify path.  They are optional (=org-sty-config.el= loads them if the
+files exist), and they check themselves against the plain calls every
+Nth use.
+
+| Mode                          | File                          | Change                                              |
+|-------------------------------+-------------------------------+-----------------------------------------------------|
+| =fontify-narrow-probe-mode=   | =fontify-narrow-probe.el=     | Refontify the typed word, not the paragraph         |
+| =narrow-measure-probe-mode=   | =narrow-measure-probe.el=     | Narrow to the row for =window-text-pixel-size=      |
+| =narrow-vm-probe-mode=        | =narrow-vm-probe.el=          | Run =vertical-motion= from a narrowed row start     |
+
+The probes are temporary.  Once they have proved themselves they will be
+rewritten as real =face-extra= code and the probe files removed.
+
+Turn =emojify-mode= off in these buffers: its change extender re-widens
+the refontified region to the whole paragraph.
+
+*** =doc-styles/= and =org-sty-config.el= — personal styles
+
+=doc-styles/= holds one style per file: =default.el= sets
+=org-sty-default= and =wp.el= sets the word-processor style for the tags
+=thesis=, =book=, =article=, =sermon=, =test= and =chapter=.
+=wp-vibe.el= is a copy of =wp.el= for trying changes under the tag
+=wp-vibe=.  =org-sty-config.el= loads them (default first), and holds the
+helpers they use.  It is a personal configuration, not a package.
 
 ** Design notes
 
@@ -285,5 +406,8 @@ for each jit-lock chunk:
 | 2    | Horizontal bounds: margins and indent (horizontal-layout) |
 | 3    | Line-break-dependent: justification and alignment (horizontal-layout) |
 
-Pass 3 is debounced: it narrows to point's visual line during typing and
-defers a full paragraph re-justify to an idle timer (default 2 s).
+Pass 3 is debounced: during typing it narrows to point's visual line and
+leaves the rest of the paragraph alone, and a full paragraph re-justify runs
+after a short idle delay (=face-extra--pass3-flush-delay=, 0.05 s).
+Single-character inserts and deletes take a faster path through the space
+ring; anything else falls back to re-walking the paragraph.
