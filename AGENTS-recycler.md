@@ -50,6 +50,20 @@ narrowing or indirect buffers:
   (`raise-frame` after any page frame becomes visible); pages scroll under
   them.  The footer shows "Page X of N".  These are *viewer* chrome, pinned
   to the viewport — not page headers/footers (see TODO).
+  **Off by default (`rvt-strips` nil); code kept.**  The page number is now
+  "p.X/N" (a ✓ after N once complete) in the document buffer's mode line,
+  *in place of the line number*: a buffer-local copy of `mode-line-position`
+  with its `line-number-mode` element replaced by ours (fallback if no such
+  element: appended to `mode-line-misc-info`).  `rvt-modeline-page`, default
+  t; `rvt--update-modeline` is called from `rvt--update`,
+  `force-mode-line-update` only when the text changes; `rvt--stop` kills the
+  local copy (the line number comes back).  The nested viewer covers only the placeholder
+  window's body, so its mode line stays visible; page windows use
+  window-parameter mode lines and are unaffected.  Harness-checked
+  (default mode line; text updates on scroll, local variable restored on
+  stop); not run live in the user's Doom setup, where the mode line is
+  rendered in the tab bar by `header-modeline` (the tab bar is redrawn on
+  `force-mode-line-update`, read in `xdisp.c`, not tested).
 - **Pagination (crude):** a page is `rvt-page-lines` (40) visual lines,
   found with `vertical-motion` in a pool frame's window; line height is
   ignored; page frame height is fixed (`rvt-page-height-px`).
@@ -2460,10 +2474,20 @@ Other open items, from the TODO list and this session:
 - Robustness: text-scale, theme change, monitor change, non-pgtk (9);
   desktop colour following the theme (11).
 - Pixel-accurate page margins (6; also owner's TODO: margins in pixels, not
-  columns).  Today the page windows' left/right margins are WINDOW MARGINS
-  in whole columns (`rvt--margin-cols`, `rvt--apply-window-margins`), each
-  off by up to half a column of the frame font (about 4 px); only the
-  hidden placeholder uses fringes (pixel-exact).  Read in the code.
+  columns).  DONE 2026-12-21, harness-checked only (not run live, not
+  committed yet): the page windows' left/right margins are now persistent
+  window FRINGES in pixels (`rvt--margin-px`, `rvt--apply-window-margins`),
+  the `fringe` face of the page frames is painted in the page colour.  They
+  were window margins in whole columns, each off by up to half a column (about
+  4 px).  The test document's margins were exactly 12 columns = 96 px, so
+  nothing moves there; a document whose margin is not a whole number of
+  columns now gets its exact value.  Harness: 7 windows, page windows
+  fringes (96 96), body 620 px as before, 6878 sampled justified lines, 0
+  mismatches.  Side effect wanted by the owner: fringe indicators (diff-hl,
+  flymake, ...) now show in the page side margins; at export time disable
+  the packages that add them.  Seen in a page export (both old and new
+  code): the header-line title starts at x=193, twice the margin; the page
+  number was not visible in the exported page.  Not looked into.
 - Promote `recycler-test.el` out of the `rvt-` prototype (10); the recycler
   has no ERT tests, only throw-away harnesses.
 - Learner: one vote per row position (first-sample pollution); title rows

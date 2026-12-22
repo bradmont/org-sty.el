@@ -35,7 +35,8 @@
 ;;   floating over the viewer's top-left and bottom-left corners, each only
 ;;   as wide as its text, kept above the page frames with `raise-frame'.
 ;;   (They started as full-width strips; the notes below were written for
-;;   that stage.)
+;;   that stage.)  Off by default now: "Page X of N" is shown in the
+;;   document's mode line instead (`rvt-modeline-page'); the code is kept.
 ;;   A child frame is always painted above its parent's own content, so
 ;;   pages cannot be put "under" the parent's chrome; making the chrome
 ;;   child frames too (siblings of the pages) lets pages scroll under it.
@@ -85,7 +86,7 @@
 Derived: the `page-metrics' paper width times the text-scale zoom when
 `page-metrics-mode' is on in the document, else
 `rvt-fallback-page-width-px'.  The page's left and right margins are
-window margins inside it (see `rvt--margin-cols')."
+window fringes inside it, exact to the pixel (see `rvt--margin-px')."
   :type '(choice (const :tag "From page-metrics" nil) integer))
 
 (defcustom rvt-fallback-page-width-px 816
@@ -197,10 +198,20 @@ frame (native tab bar, mode line and minibuffer stay usable).
 `frame': a separate top-level frame."
   :type '(choice (const nested) (const frame)))
 
-(defcustom rvt-strips t
+(defcustom rvt-strips nil
   "Non-nil to show the title and page-number badges over the viewer.
 The title floats at the top left and the page number at the bottom left,
-each only as wide as its text."
+each only as wide as its text.  Off by default: the page number is in the
+mode line instead (`rvt-modeline-page').  Takes effect at the next start."
+  :type 'boolean)
+
+(defcustom rvt-modeline-page t
+  "Non-nil to show \"p.X/N\" in the document buffer's mode line.
+It replaces the line number in a buffer-local copy of `mode-line-position'
+\(or, when that has no line-number element, is added to
+`mode-line-misc-info').  X is the page under the middle of the viewport;
+N is an estimate until pagination is complete, then it is followed by a
+check mark.  Takes effect at the next start."
   :type 'boolean)
 
 (defcustom rvt-header-px 22
@@ -247,6 +258,10 @@ text height applied.")
 (defvar rvt--width 1000 "Page frame width in pixels, resolved at start.")
 (defvar rvt--header nil "Header strip: vector [FRAME X Y W H TEXT].")
 (defvar rvt--footer nil "Footer strip: vector [FRAME X Y W H TEXT].")
+(defvar rvt--modeline-string nil
+  "The \"Page X of N\" text shown in the mode line, or nil.")
+(defconst rvt--modeline-element '(:eval (rvt--modeline-page))
+  "The `mode-line-misc-info' element that shows `rvt--modeline-string'.")
 (defvar rvt--timer nil
   "Idle timer for the background pagination (`rvt--work').")
 (defvar rvt--initial-secs 0.0 "Seconds the initial pagination took.")
@@ -267,7 +282,7 @@ text height applied.")
 (defun rvt--resolve-width ()
   "Return the sheet width in pixels (see `rvt-page-width-px').
 With a page model it is the paper width scaled by the text-scale zoom;
-the window margins (`rvt--margin-cols') then leave the text area its
+the window fringes (`rvt--margin-px') then leave the text area its
 width, so nothing else has to be reserved."
   (or rvt-page-width-px
       (with-current-buffer rvt--doc
@@ -279,22 +294,23 @@ width, so nothing else has to be reserved."
                    rvt-fallback-page-width-px)
           (or paper rvt-fallback-page-width-px)))))
 
-(defun rvt--margin-cols (frame)
-  "Return (LEFT . RIGHT) window margins in columns of FRAME's default font.
+(defun rvt--margin-px (&optional _frame)
+  "Return (LEFT . RIGHT) side margins of a page, in pixels.
 From the `page-metrics' left and right margins scaled by the zoom, else
-`rvt-fallback-margin-px'.  Window margins are whole columns, so each is
-off by up to half a column; fringes would be pixel-exact."
+`rvt-fallback-margin-px'.  They are shown as window FRINGES, which are
+exact to the pixel; window margins are whole columns (up to half a column
+of error on each side).  Optional _FRAME is ignored (it was the frame
+whose column width the old column version divided by)."
   (with-current-buffer rvt--doc
     (let* ((pm (and (bound-and-true-p page-metrics-mode)
                     (fboundp 'page-metrics-mm-to-px)))
            (z (rvt--zoom))
-           (cw (max 1 (frame-char-width frame)))
-           (cols (lambda (var)
-                   (let ((mm-px (and pm (boundp var)
-                                     (page-metrics-mm-to-px (symbol-value var)))))
-                     (round (/ (* z (or mm-px rvt-fallback-margin-px)) cw))))))
-      (cons (funcall cols 'page-metrics-margin-left)
-            (funcall cols 'page-metrics-margin-right)))))
+           (px (lambda (var)
+                 (let ((mm-px (and pm (boundp var)
+                                   (page-metrics-mm-to-px (symbol-value var)))))
+                   (max 0 (round (* z (or mm-px rvt-fallback-margin-px))))))))
+      (cons (funcall px 'page-metrics-margin-left)
+            (funcall px 'page-metrics-margin-right)))))
 
 (defun rvt--hdr ()
   "Pixel padding above page 0 (the badges float over the pages)."
@@ -468,17 +484,27 @@ undoes fontification done before the frame existed)."
           (set-face-attribute face f
                               :inherit nil :background bg :foreground fg
                               :box nil :overline nil :underline nil
-                              :weight 'normal :slant 'normal))))
+                              :weight 'normal :slant 'normal)))
+      ;; The side margins are fringes: they must show the page colour,
+      ;; not the desktop colour of the `fringe' face.
+      (dolist (face '(fringe olivetti-fringe))
+        (when (facep face)
+          (set-face-attribute face f :background bg))))
     f))
 
 (defvar rvt--margins nil
-  "Page window margins (LEFT . RIGHT) in columns; see `rvt--margin-cols'.")
+  "Page side margins (LEFT . RIGHT) in pixels; see `rvt--margin-px'.")
 
 (defun rvt--apply-window-margins (win)
-  "Give page window WIN the page's left and right margins (Olivetti is off)."
-  (let ((m (or rvt--margins (setq rvt--margins (rvt--margin-cols (window-frame win))))))
-    (unless (equal (window-margins win) m)
-      (set-window-margins win (car m) (cdr m)))))
+  "Give page window WIN the page's left and right margins (Olivetti is off).
+They are fringes (pixel-exact), persistent so that `set-window-buffer'
+does not reset them; any window margin is cleared."
+  (let ((m (or rvt--margins (setq rvt--margins (rvt--margin-px)))))
+    (unless (equal (seq-take (window-fringes win) 2) (list (car m) (cdr m)))
+      (set-window-fringes win (car m) (cdr m) nil t))
+    (let ((wm (window-margins win)))
+      (when (or (> (or (car wm) 0) 0) (> (or (cdr wm) 0) 0))
+        (set-window-margins win 0 0)))))
 
 (defun rvt--string-px (string)
   "Return the pixel width of STRING as shown in the document buffer.
@@ -522,8 +548,8 @@ It is painted in the page colours."
         (buffer-name))))
 
 (defun rvt--left-margin-px (win)
-  "Pixel width of WIN's left window margin (where the text area starts)."
-  (* (or (car (window-margins win)) 0) (frame-char-width (window-frame win))))
+  "Pixel width of WIN's left fringe (where the text area starts)."
+  (or (car (window-fringes win)) (car rvt--margins) 0))
 
 (defun rvt--top-margin-line (win)
   "Header-line format for the top margin of WIN: the document title.
@@ -1510,7 +1536,7 @@ Sizes the pool frames, their window margins and the placeholder (see
                    (or (/= (frame-text-width f) rvt--width)
                        (/= (frame-text-height f) (rvt--max-h))))
           (set-frame-size f rvt--width (rvt--max-h) t)))))
-  (setq rvt--margins (rvt--margin-cols (aref (car rvt--pool) 0)))
+  (setq rvt--margins (rvt--margin-px))
   (dolist (s rvt--pool)
     (rvt--apply-window-margins (frame-root-window (aref s 0))))
   ;; A text-scale change changes the space width; keep the old value if
@@ -3087,6 +3113,76 @@ Return non-nil if its frame was just made visible."
     (when (and c (frame-live-p (aref c 0)))
       (raise-frame (aref c 0)))))
 
+(defun rvt--page-label (page &optional short)
+  "Return the \"Page PAGE of N\" text for the current table.
+The total is not marked while it is an estimate (it nearly always is); a
+check mark says it is exact.  For an eager table the number in
+parentheses is the frontier page (1-based): the first page not fitted yet.
+With SHORT, return the compact \"p.PAGE/N\" form for the mode line (the
+check mark only)."
+  (if short
+      (format "p.%d/%d%s" page (pagination-count rvt--table)
+              (if (pagination-complete-p rvt--table) "✓" ""))
+    (format "Page %d of %d%s" page
+            (pagination-count rvt--table)
+            (cond ((pagination-complete-p rvt--table) " ✓")
+                  ((and (not (rvt--lazy-p))
+                        (< (pagination-valid rvt--table)
+                           (pagination-count rvt--table)))
+                   (format " (%d)" (pagination-valid rvt--table)))
+                  (t "")))))
+
+(defun rvt--modeline-page ()
+  "Return the mode-line text for the page indicator, or nil."
+  (and rvt--modeline-string
+       (concat " " (propertize rvt--modeline-string
+                               'help-echo "Page under the middle of the view"))))
+
+(defun rvt--update-modeline (page)
+  "Show \"p.PAGE/N\" in the document's mode line.
+Asks for a mode-line update only when the text changes."
+  (when (and rvt-modeline-page (buffer-live-p rvt--doc))
+    (let ((s (rvt--page-label page t)))
+      (unless (equal s rvt--modeline-string)
+        (setq rvt--modeline-string s)
+        (force-mode-line-update t)))))
+
+(defun rvt--modeline-install ()
+  "Show the page indicator in the document's mode line.
+It replaces the line-number element of `mode-line-position' (a buffer-local
+copy).  If that element is not found, the indicator is added to the end of
+`mode-line-misc-info' instead."
+  (when (and rvt-modeline-page (buffer-live-p rvt--doc))
+    (with-current-buffer rvt--doc
+      (let ((pos (cl-position-if
+                  (lambda (e) (eq (car-safe e) 'line-number-mode))
+                  (default-value 'mode-line-position))))
+        (if pos
+            (let ((copy (copy-sequence (default-value 'mode-line-position))))
+              (setf (nth pos copy) rvt--modeline-element)
+              (setq-local mode-line-position copy))
+          (unless (member rvt--modeline-element mode-line-misc-info)
+            (setq-local mode-line-misc-info
+                        (append mode-line-misc-info
+                                (list rvt--modeline-element)))))))))
+
+(defun rvt--modeline-remove ()
+  "Remove the page indicator from the document's mode line."
+  (setq rvt--modeline-string nil)
+  (when (buffer-live-p rvt--doc)
+    (with-current-buffer rvt--doc
+      ;; `mode-line-position' is our own copy with the element substituted
+      ;; for the line number: drop the copy.
+      (when (and (local-variable-p 'mode-line-position)
+                 (member rvt--modeline-element mode-line-position))
+        (kill-local-variable 'mode-line-position))
+      (when (local-variable-p 'mode-line-misc-info)
+        (setq mode-line-misc-info
+              (delete rvt--modeline-element mode-line-misc-info))
+        (when (equal mode-line-misc-info (default-value 'mode-line-misc-info))
+          (kill-local-variable 'mode-line-misc-info)))
+      (force-mode-line-update t))))
+
 (defvar rvt--cursor-was nil
   "(LOCAL-P . VALUE) of `cursor-in-non-selected-windows' in the document.")
 
@@ -3222,8 +3318,13 @@ coordinate of the window top: the scroll offset less the header height."
                    (lo (max 0 (1+ (rvt--page-at-y (- v0 (rvt--max-h))))))
                    (hi (rvt--page-at-y (+ v0 (- b top) -1)))
                    (x (+ l (max 0 (/ (- r l rvt--width) 2))))
+                   ;; The page under the middle of the viewport.
+                   (page (max 1 (min (pagination-count rvt--table)
+                                     (1+ (rvt--page-at-y
+                                          (+ v0 (/ (- b top) 2)))))))
                    (shown nil))
         (setq rvt--vis-hi hi)
+        (rvt--update-modeline page)
         ;; Release frames whose page is neither in view nor prefetched.
         (let* ((n (max 0 rvt-prefetch-pages))
                (plo (max 0 (- lo n)))
@@ -3265,23 +3366,10 @@ coordinate of the window top: the scroll offset less the header height."
         ;; left, "Page X of N" (the page under the middle of the viewport)
         ;; at the bottom left.  Each is only as wide as its text.
         (when (and rvt--header rvt--footer)
-          (let* ((page (max 1 (min (pagination-count rvt--table)
-                                   (1+ (rvt--page-at-y (+ v0 (/ (- b top) 2)))))))
-                 (inset rvt-badge-inset-px)
+          (let* ((inset rvt-badge-inset-px)
                  (maxw (max 1 (- r l (* 2 inset))))
                  (title (buffer-name rvt--doc))
-                 ;; The total is not marked while it is an estimate (it
-                 ;; nearly always is); a check mark says it is exact.  For
-                 ;; an eager table the number in parentheses is the
-                 ;; frontier page (1-based): the first page not fitted yet.
-                 (num (format "Page %d of %d%s" page
-                              (pagination-count rvt--table)
-                              (cond ((pagination-complete-p rvt--table) " ✓")
-                                    ((and (not (rvt--lazy-p))
-                                          (< (pagination-valid rvt--table)
-                                             (pagination-count rvt--table)))
-                                     (format " (%d)" (pagination-valid rvt--table)))
-                                    (t "")))))
+                 (num (rvt--page-label page)))
             (when (rvt--chrome-place rvt--header
                                      (+ l inset) (+ top inset)
                                      (min maxw (rvt--text-width title))
@@ -4720,6 +4808,7 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
   (when rvt-strips
     (setq rvt--header (rvt--make-chrome " *rvt-header*")
           rvt--footer (rvt--make-chrome " *rvt-footer*")))
+  (rvt--modeline-install)
   (setq rvt--narrow-calls 0 rvt--narrow-checks 0 rvt--narrow-diffs 0
         rvt--vis-hi 0)
   (clrhash rvt--mf-stats)
@@ -4863,6 +4952,7 @@ Runs with `gc-cons-threshold' raised to `rvt-start-gc-threshold'."
   (when (timerp rvt--lazy-verify-timer) (cancel-timer rvt--lazy-verify-timer))
   (setq rvt--lazy-verify-timer nil rvt--lazy-verifies nil)
   (when rvt--table (pagination-set-anchor rvt--table nil))
+  (rvt--modeline-remove)
   (when (buffer-live-p rvt--doc)
     (with-current-buffer rvt--doc
       (remove-hook 'pagination-observed-hook #'rvt--on-observed t)
